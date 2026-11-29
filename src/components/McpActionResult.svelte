@@ -111,7 +111,7 @@
         {@render toggleButton?.()}
     </div>
     {#if show && hasOutput && card.status !== 'cancelled'}<pre
-            style="margin: 8px 0 0 0; padding: 10px 12px; border-radius: 6px; background: rgba(0,0,0,0.15); border: 1px solid var(--border); color: var(--text-primary); font-family: var(--mono-font-family); font-size: var(--ui-font-size); max-height: 320px; overflow-y: auto; white-space: pre-wrap; word-break: break-all">{(card.stdout ||
+            style="margin: 8px 0 0 0; padding: 10px 12px; border-radius: 6px; background: rgba(0,0,0,0.15); border: 1px solid var(--border); color: var(--text-primary); font-family: var(--mono-font-family); font-size: var(--ui-font-size); max-height: 320px; overflow-y: auto; white-space: pre-wrap; word-break: break-all; -webkit-user-select: text; user-select: text; cursor: text">{(card.stdout ||
                 '') +
                 (nonEmptyLines(card.stderr).length > 0
                     ? (card.stdout?.trim() ? '\n\n[stderr]\n' : '[stderr]\n') + card.stderr
