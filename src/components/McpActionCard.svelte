@@ -256,11 +256,9 @@
             </button>{/if}
     </div>
 
+    <!-- Keep content adjacent: whitespace inside pre is rendered literally. -->
     {#if preview}<pre
-            style="margin: 8px 14px 4px 14px; padding: 8px 12px; border-radius: 6px; background: var(--hover-surface); color: var(--text-primary); font-family: var(--mono-font-family); font-size: var(--ui-font-size); max-height: 180px; overflow-y: auto; white-space: pre-wrap; word-break: break-all">
-                    {#if isExec}<span style="color: var(--text-secondary)">$&nbsp;</span>{/if}
-                    {preview}
-                </pre>{/if}
+            style="margin: 8px 14px 4px 14px; padding: 8px 12px; border-radius: 6px; background: var(--hover-surface); color: var(--text-primary); font-family: var(--mono-font-family); font-size: var(--ui-font-size); max-height: 180px; overflow-y: auto; white-space: pre-wrap; word-break: break-all; -webkit-user-select: text; user-select: text; cursor: text">{#if isExec}<span style="color: var(--text-secondary)">$&nbsp;</span>{/if}{preview}</pre>{/if}
 
     <div style="padding: 4px 14px 12px 14px">
         {#if card.status === 'pending'}<div
