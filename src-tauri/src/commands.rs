@@ -125,8 +125,6 @@ pub async fn save_config(
     Ok(())
 }
 
-/// `maximized` берётся у окна: на момент первого сохранения геометрия ещё не выправлена.
-
 /// Сверка MCP с конфигом выполняется только если MCP вообще использовался:
 /// пока сервер выключен и ни один сервер не открыт, сверять нечего.
 async fn sync_mcp_after_save(app: &AppHandle, state: &State<'_, AppState>, previous: &AppConfig, next: &AppConfig) {
@@ -141,7 +139,7 @@ async fn sync_mcp_after_save(app: &AppHandle, state: &State<'_, AppState>, previ
     let configured: Vec<&String> = next.favorites.iter().filter_map(|favorite| favorite.id.as_ref()).collect();
     for server_id in &previous.mcp_allowed_server_ids {
         let still_allowed = next.mcp_allowed_server_ids.contains(server_id);
-        let still_configured = configured.iter().any(|id| *id == server_id);
+        let still_configured = configured.contains(&server_id);
         if !still_allowed || !still_configured {
             mcp::revoke_by_server_id(&state.mcp, server_id).await;
         }
@@ -306,7 +304,7 @@ pub async fn vault_unlock(app: AppHandle, recovery_key_input: String) -> AppResu
     if encryption.salt.is_empty() {
         return Ok(false);
     }
-    if vault::unlock_async(&recovery_key, &encryption.salt).await.is_err() {
+    if vault::unlock_async(recovery_key, &encryption.salt).await.is_err() {
         vault::lock();
         return Ok(false);
     }

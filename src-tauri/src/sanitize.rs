@@ -249,7 +249,7 @@ fn replace_sensitive_params(text: &str) -> Cow<'_, str> {
         let mut best: Option<(usize, usize)> = None; // (start, len) вхождения ключа
         for key in KEYS {
             if let Some(pos) = lower.find(key) {
-                if best.map_or(true, |(start, _)| pos < start) {
+                if best.is_none_or(|(start, _)| pos < start) {
                     best = Some((pos, key.len()));
                 }
             }

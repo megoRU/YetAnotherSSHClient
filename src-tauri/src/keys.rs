@@ -482,9 +482,7 @@ fn parse_pkcs1_rsa(der: &[u8]) -> Result<PrivateKey, PrivateKeyError> {
 /// местами не дала бы ошибки компиляции — ключ получился бы «не тот».
 fn read_pkcs1_numbers(der: &[u8]) -> Option<[Mpint; 8]> {
     let outer = der_next(der)?;
-    if der_expect(&outer, DER_SEQUENCE).is_none() {
-        return None;
-    }
+    der_expect(&outer, DER_SEQUENCE)?;
 
     // Первое поле — версия, она не входит в результат.
     let mut cursor = der_next(outer.contents)?.rest;

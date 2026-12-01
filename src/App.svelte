@@ -700,15 +700,6 @@
     );
 
     $effect(() => {
-        void [titleBarTheme];
-        return untrack(() => {
-            if (ipcRenderer?.platform !== 'linux' || !menuRef.current) return;
-            const color = getComputedStyle(menuRef.current).getPropertyValue('--text-primary').trim();
-            if (color) ipcRenderer.setWindowCaptionColor(color);
-        });
-    });
-
-    $effect(() => {
         void [appSettings.config];
         return untrack(() => {
             configRef.current = appSettings.config;

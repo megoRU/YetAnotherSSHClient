@@ -983,7 +983,7 @@ fn list_connections() -> (String, bool) {
             favorite
                 .id
                 .as_ref()
-                .map(|id| allowed.iter().any(|value| *value == id))
+                .map(|id| allowed.contains(&id))
                 .unwrap_or(false)
         })
         .map(|favorite| {

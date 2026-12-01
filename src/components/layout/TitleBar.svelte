@@ -8,6 +8,7 @@
     import { createI18n } from '../../utils/i18n';
 
     import { onMount } from 'svelte';
+    import AltTooltip from '../AltTooltip.svelte';
 
     import {
         activateOnKeydown,
@@ -440,18 +441,20 @@
     };
 </script>
 
+<AltTooltip />
+
 <div
     role="presentation"
-    class={`title-bar${isWindowFocused ? '' : ' inactive'}`}
+    class={`title-bar${isLinux ? ' linux' : ''}${isWindowFocused ? '' : ' inactive'}`}
     data-theme={theme}
     data-tauri-drag-region="deep"
     ondblclick={handleTitleBarDoubleClick}
     style={inlineStyle({
-        height: isLinux ? 'var(--linux-titlebar-height, 40px)' : '40px',
+        height: '40px',
         display: 'flex',
         alignItems: 'center',
         paddingLeft: isMac ? '76px' : '8px',
-        paddingRight: isLinux ? 'calc(var(--linux-caption-width, 132px) + 8px)' : isMac ? '8px' : '0px',
+        paddingRight: isMac ? '8px' : '0px',
         WebkitAppRegion: 'drag',
         background: 'var(--background)',
         borderBottom: '1px solid var(--border)',
@@ -616,17 +619,18 @@
         {#if isOnboarding}<div style="flex: 1"></div>{/if}
     </div>
 
-    {#if !isMac && !isLinux}<div class="window-controls-container" data-tauri-drag-region="false">
+    {#if !isMac}<div class="window-controls-container" data-tauri-drag-region="false">
             <button
                 class={`window-control-btn${isMinimizeHovered ? ' hovered' : ''}`}
-                title={t('window.minimize')}
                 aria-label={t('window.minimize')}
                 onclick={(e) => {
                     (e.currentTarget as HTMLElement)?.blur();
                     ipcRenderer?.minimize?.();
                 }}
             >
-                <svg
+                {#if isLinux}
+                    <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="m4 6 4 4 4-4" /></svg>
+                {:else}<svg
                     width="16"
                     height="16"
                     viewBox="0 0 16 16"
@@ -636,11 +640,10 @@
                     aria-hidden="true"
                 >
                     <line x1="3.5" y1="8.5" x2="12.5" y2="8.5"></line>
-                </svg>
+                </svg>{/if}
             </button>
             <button
                 class={`window-control-btn${isCaptionHovered ? ' hovered' : ''}`}
-                title={t(isMaximized ? 'window.restore' : 'window.maximize')}
                 aria-label={t(isMaximized ? 'window.restore' : 'window.maximize')}
                 aria-pressed={isMaximized}
                 onclick={(e) => {
@@ -648,7 +651,11 @@
                     ipcRenderer?.maximize?.();
                 }}
             >
-                {#if isMaximized}<svg
+                {#if isLinux}
+                    <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
+                        {#if isMaximized}<path d="m4 8 4-4 4 4-4 4Z" />{:else}<path d="m4 10 4-4 4 4" />{/if}
+                    </svg>
+                {:else if isMaximized}<svg
                         width="16"
                         height="16"
                         viewBox="0 0 16 16"
@@ -674,14 +681,18 @@
             </button>
             <button
                 class={`window-control-btn close${isCloseHovered ? ' hovered' : ''}`}
-                title={t('window.close')}
                 aria-label={t('window.close')}
                 onclick={(e) => {
                     (e.currentTarget as HTMLElement)?.blur();
                     ipcRenderer?.close?.();
                 }}
             >
-                <svg
+                {#if isLinux}
+                    <svg width="20" height="20" viewBox="0 0 20 20" aria-hidden="true">
+                        <circle cx="10" cy="10" r="9" fill="currentColor" />
+                        <path d="m6 6 8 8m-8 0 8-8" fill="none" stroke="var(--close-mark, var(--background))" stroke-width="1.25" />
+                    </svg>
+                {:else}<svg
                     width="16"
                     height="16"
                     viewBox="0 0 16 16"
@@ -691,7 +702,7 @@
                     aria-hidden="true"
                 >
                     <path d="M3 3l10 10M13 3l-10 10"></path>
-                </svg>
+                </svg>{/if}
             </button>
         </div>{/if}
 </div>

@@ -111,6 +111,7 @@ impl LocalTerminalManager {
     ///
     /// `output_channel` — канал сырого вывода из рендерера; обязателен, другого
     /// пути доставки вывода нет.
+    #[expect(clippy::too_many_arguments, reason = "Сохраняем существующий интерфейс вызова")]
     pub async fn start(
         &self,
         app: &AppHandle,

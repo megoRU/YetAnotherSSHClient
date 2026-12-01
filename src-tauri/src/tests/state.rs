@@ -15,24 +15,19 @@ fn окно_показывается_только_после_готовност�
 
 #[test]
 fn состояние_окна_ждёт_всех_трёх_событий() {
-    let mut state = WindowState::default();
-
     // Только страница загрузилась — рендерер ещё не отрисовал кадр.
-    state.page_loaded = true;
+    let state = WindowState { page_loaded: true, ..Default::default() };
     assert!(!state.renderer_content_ready);
     assert!(!state.shown);
 
     // Только рендерер готов — страница ещё грузится.
-    let mut state = WindowState::default();
-    state.renderer_content_ready = true;
+    let state = WindowState { renderer_content_ready: true, ..Default::default() };
     assert!(!state.page_loaded);
     assert!(!state.shown);
 
     // Рендерер готов и страница загружена, но размер окна ещё не доведён до
     // сохранённого: показать можно только после `prepare_startup_size`.
-    let mut state = WindowState::default();
-    state.page_loaded = true;
-    state.renderer_content_ready = true;
+    let state = WindowState { page_loaded: true, renderer_content_ready: true, ..Default::default() };
     assert!(!state.startup_size_applied);
     assert!(!state.shown, "показ выполняет сама команда, а не конструктор");
 

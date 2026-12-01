@@ -25,7 +25,6 @@ tauri-plugin-opener = "2"
 tauri-plugin-clipboard-manager = "2"
 tauri-plugin-single-instance = "2"
 drag = { path = "vendor/drag", features = ["serde"] }
-yassh-dragout = { path = "vendor/dragout" }
 
 # ── Сериализация / время ───────────────────────────────────────────────────────
 serde = { version = "1", features = ["derive"] }
@@ -89,7 +88,8 @@ keyring = { version = "4", default-features = false, features = [
 ], optional = true }
 tauri-plugin-drag = "2.1.0"
 
-# GtkHeaderBar поверх WebView для системных кнопок окна. GTK уже используется Tauri.
+# Нативная клиентская рамка GTK и геометрия окна Linux.
+# GTK уже используется Tauri.
 [target.'cfg(target_os = "linux")'.dependencies]
 gtk = "0.18"
 
@@ -98,6 +98,7 @@ gtk = "0.18"
 # `windows-sys` уже в графе транзитивно (`tauri`, `muda`), поэтому прямой
 # зависимостью граф и время сборки в CI не меняются.
 [target.'cfg(windows)'.dependencies]
+yassh-dragout = { path = "vendor/dragout" }
 png = "0.18.1"
 windows-sys = { version = "0.61.2", features = [
   "Win32_Foundation",
@@ -139,6 +140,8 @@ panic = "abort"
 strip = true
 
 [patch.crates-io]
+# RPM: native dependency resolution and actionable installer errors.
+tauri-plugin-updater = { path = "vendor/tauri-plugin-updater" }
 drag = { path = "vendor/drag" }
 
 # Трансферы SFTP вынесены в отдельный поток; профили для релизной сборки

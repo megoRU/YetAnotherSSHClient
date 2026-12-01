@@ -181,7 +181,7 @@ pub async fn delete_remote_tree(sftp: &SftpSession, root: &str, concurrency: usi
     use futures::stream::{self, StreamExt};
 
     let mut paths = collect_tree(sftp, root).await?;
-    paths.sort_by(|left, right| depth_of(&right.0).cmp(&depth_of(&left.0)));
+    paths.sort_by_key(|entry| std::cmp::Reverse(depth_of(&entry.0)));
 
     let mut results = stream::iter(paths.into_iter().map(|(path, is_dir)| {
         async move {

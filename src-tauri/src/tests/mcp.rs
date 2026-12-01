@@ -191,7 +191,7 @@ fn буфер_не_растёт_при_скрытой_вкладке() {
 
     buffer_log(&mut inner, CONN, start_item("call1", 1));
     assert!(
-        inner.logs.get(CONN).is_none(),
+        !inner.logs.contains_key(CONN),
         "при скрытой вкладке журнал не должен расти"
     );
 
