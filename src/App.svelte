@@ -515,25 +515,16 @@
                 return;
             }
 
-            let firstAnimationFrameId = 0;
-            let secondAnimationFrameId = 0;
             let cancelled = false;
 
-            firstAnimationFrameId = window.requestAnimationFrame(() => {
-                secondAnimationFrameId = window.requestAnimationFrame(() => {
-                    void notifyContentReady(ipcRenderer.rendererContentReady, () => cancelled);
-                });
-            });
+            // $effect выполняется после обновления DOM. Окно пока скрыто:
+            // WebKitGTK может приостановить requestAnimationFrame до показа,
+            // а показ сам ждёт rendererContentReady. Ждём только шрифты,
+            // чтобы готовность не зависела от кадров невидимого окна.
+            void notifyContentReady(ipcRenderer.rendererContentReady, () => cancelled);
 
             return () => {
                 cancelled = true;
-                if (firstAnimationFrameId !== 0) {
-                    window.cancelAnimationFrame(firstAnimationFrameId);
-                }
-
-                if (secondAnimationFrameId !== 0) {
-                    window.cancelAnimationFrame(secondAnimationFrameId);
-                }
             };
         });
     });
@@ -707,15 +698,6 @@
             ? appSettings.resolvedTerminalTheme
             : appSettings.resolvedTheme,
     );
-
-    $effect(() => {
-        void [titleBarTheme];
-        return untrack(() => {
-            if (ipcRenderer?.platform !== 'linux' || !menuRef.current) return;
-            const color = getComputedStyle(menuRef.current).getPropertyValue('--text-primary').trim();
-            if (color) ipcRenderer.setWindowCaptionColor(color);
-        });
-    });
 
     $effect(() => {
         void [appSettings.config];

@@ -114,10 +114,7 @@ impl AuthPlan {
 pub fn with_server_hash_alg(plan: AuthPlan, supported: Result<Option<Option<HashAlg>>, russh::Error>) -> AuthPlan {
     match plan {
         AuthPlan::Key { key, .. } => {
-            let hash_alg = match supported {
-                Ok(value) => value,
-                Err(_) => None,
-            };
+            let hash_alg = supported.unwrap_or_default();
             AuthPlan::Key { key, hash_alg }
         }
         other => other,

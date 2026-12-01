@@ -91,6 +91,7 @@ impl SessionRegistry {
     /// Рекурсия по отпечатку ключа хоста (подтверждение → повторное подключение)
     /// требует явного `Box`: без него future не помещается в свой же размер.
     #[allow(clippy::manual_async_fn)]
+    #[expect(clippy::too_many_arguments, reason = "Сохраняем существующий интерфейс вызова")]
     pub fn connect<'a>(
         &'a self,
         app: &'a AppHandle,
@@ -104,6 +105,7 @@ impl SessionRegistry {
         Box::pin(self.connect_inner(app, id, config, cols, rows, session, attempt))
     }
 
+    #[expect(clippy::too_many_arguments, reason = "Сохраняем существующий интерфейс вызова")]
     async fn connect_inner(
         &self,
         app: &AppHandle,
@@ -514,6 +516,7 @@ impl SessionRegistry {
     // ── Перенаправление портов ───────────────────────────────────────────────
 
     /// Поднимает локальный слушатель и пробрасывает соединения на удалённый адрес.
+    #[expect(clippy::too_many_arguments, reason = "Сохраняем существующий интерфейс вызова")]
     pub async fn forward_start(
         &self,
         app: &AppHandle,
@@ -595,6 +598,7 @@ impl SessionRegistry {
     }
 
     /// Поднимает слушатель перенаправления на уже открытом соединении.
+    #[expect(clippy::too_many_arguments, reason = "Сохраняем существующий интерфейс вызова")]
     pub async fn forward_listen(
         &self,
         id: &str,

@@ -207,7 +207,7 @@ fn favorite(partial: SshConfig) -> SshConfig {
 fn favorites_последнее_поле_конфига() {
     let json = serde_json::to_value(default_config()).expect("config serializes");
     let object = json.as_object().expect("config is object");
-    let last = object.keys().last().expect("config is not empty");
+    let last = object.keys().next_back().expect("config is not empty");
     assert_eq!(last, "favorites");
 }
 
@@ -308,12 +308,11 @@ fn подготовка_к_записи_вырезает_секреты() {
     assert!(saved.password.is_none(), "пароль не должен попасть на диск");
     assert!(saved.key_passphrase.is_none(), "парольная фраза не должна попасть на диск");
     // Открытый ключ либо шифруется, либо удаляется — открытым он не остаётся.
-    match &saved.private_key {
-        Some(value) => assert!(
+    if let Some(value) = &saved.private_key {
+        assert!(
             serde_json::from_value::<EncryptedSecret>(value.clone()).is_ok(),
             "на диск попал незашифрованный ключ: {value}"
-        ),
-        None => {}
+        );
     }
     // Исходный конфиг не изменён: снимок — копия.
     assert_eq!(original.favorites[0].password.as_deref(), Some(crate::tests::fixtures::FAKE_PASSWORD));

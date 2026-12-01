@@ -22,7 +22,7 @@ fn атрибуты_сериализуются_как_ожидает_фронт�
         atime: 0,
         mtime: 1_700_000_000,
     };
-    let json = serde_json::to_value(&attrs).expect("json");
+    let json = serde_json::to_value(attrs).expect("json");
     assert_eq!(json["mode"], 0o040_755);
     assert_eq!(json["mtime"], 1_700_000_000u64);
 }

@@ -126,7 +126,7 @@ fn запись_в_pty_не_паникует() {
 fn размер_pty_не_бывает_нулевым() {
     // Нулевые колонки/строки недопустимы для PTY: терминал обязан
     // подставлять минимум, иначе запуск падает на некоторых платформах.
-    let clamped = PtySize { rows: 0u16.max(1), cols: 0u16.max(1), pixel_width: 0, pixel_height: 0 };
+    let clamped = PtySize { rows: 1, cols: 1, pixel_width: 0, pixel_height: 0 };
     assert_eq!(clamped.rows, 1);
     assert_eq!(clamped.cols, 1);
 }

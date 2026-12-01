@@ -119,8 +119,6 @@ pub fn run() {
             commands::window_maximize,
             commands::window_close,
             commands::window_flash,
-            #[cfg(target_os = "linux")]
-            window::linux_caption::window_set_caption_color,
             // SSH
             commands::ssh_connect,
             commands::ssh_auth_response,
@@ -177,15 +175,14 @@ pub fn run() {
         ])
         .build(tauri::generate_context!())
         .expect("error while building Tauri application")
-        .run(|app, event| match event {
+        .run(|app, event| {
             // Задачи, которые не должны конкурировать с первым рендером.
-            tauri::RunEvent::Ready => {
+            if let tauri::RunEvent::Ready = event {
                 let handle = app.clone();
                 tauri::async_runtime::spawn(async move {
                     start_post_show_tasks(handle).await;
                 });
             }
-            _ => {}
         });
 }
 

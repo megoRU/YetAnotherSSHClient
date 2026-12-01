@@ -37,15 +37,17 @@ fn секреты_хранятся_по_идентификатору_серве�
 #[tokio::test]
 async fn отпечаток_сохраняется_и_удаляется_из_избранного() {
     let (path, _restore) = config::test_path::temp_config("fingerprint");
-    let mut config = AppConfig::default();
-    config.favorites = vec![SshConfig {
+    let config = AppConfig {
+        favorites: vec![SshConfig {
         id: Some("srv-1".to_owned()),
         name: "server".to_owned(),
         user: "root".to_owned(),
         host: "example.com".to_owned(),
         port: 22,
         ..SshConfig::default()
-    }];
+    }],
+        ..AppConfig::default()
+    };
     config::save(&config).expect("стартовый конфиг");
 
     let target = config.favorites[0].clone();
@@ -126,8 +128,8 @@ async fn отпечаток_сервера_без_id_не_сохраняется
 #[tokio::test]
 async fn копия_сервера_не_наследует_отпечаток() {
     let (path, _restore) = config::test_path::temp_config("fingerprint-copy");
-    let mut config = AppConfig::default();
-    config.favorites = vec![SshConfig {
+    let config = AppConfig {
+        favorites: vec![SshConfig {
         id: Some("srv-1".to_owned()),
         name: "server".to_owned(),
         user: "root".to_owned(),
@@ -135,7 +137,9 @@ async fn копия_сервера_не_наследует_отпечаток() 
         port: 22,
         fingerprint: Some("SHA256:оригинала".to_owned()),
         ..SshConfig::default()
-    }];
+    }],
+        ..AppConfig::default()
+    };
     config::save(&config).expect("стартовый конфиг");
 
     let copy = SshConfig {
@@ -164,8 +168,8 @@ async fn копия_сервера_не_наследует_отпечаток() 
 #[test]
 fn отпечаток_для_подключения_берётся_из_хранилища() {
     let (path, _restore) = config::test_path::temp_config("fingerprint-resolve");
-    let mut config = AppConfig::default();
-    config.favorites = vec![SshConfig {
+    let config = AppConfig {
+        favorites: vec![SshConfig {
         id: Some("srv-1".to_owned()),
         name: "server".to_owned(),
         user: "root".to_owned(),
@@ -173,7 +177,9 @@ fn отпечаток_для_подключения_берётся_из_хран
         port: 22,
         fingerprint: Some("SHA256:сохранённый".to_owned()),
         ..SshConfig::default()
-    }];
+    }],
+        ..AppConfig::default()
+    };
     config::save(&config).expect("стартовый конфиг");
 
     // Снимок рендерера отпечатка не знает — значение всё равно подставляется.

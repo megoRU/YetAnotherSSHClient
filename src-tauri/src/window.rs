@@ -30,7 +30,9 @@ use crate::config::AppConfig;
 use crate::logger;
 
 #[cfg(target_os = "linux")]
-pub(crate) mod linux_caption;
+mod linux_frame;
+#[cfg(target_os = "linux")]
+mod linux_geometry;
 
 /// Нативное меню привязки Windows 11 над кнопкой развёртывания.
 #[cfg(target_os = "windows")]
@@ -69,6 +71,7 @@ pub const TRAFFIC_LIGHT_X: f64 = 12.0;
 pub const TRAFFIC_LIGHT_Y: f64 = 8.0;
 
 /// Состояние окна между вызовами обработчиков.
+#[derive(Default)]
 pub struct WindowState {
     /// Рендерер сообщил о готовности контента.
     pub renderer_content_ready: bool,
@@ -82,17 +85,6 @@ pub struct WindowState {
     pub save_pending: bool,
 }
 
-impl Default for WindowState {
-    fn default() -> Self {
-        WindowState {
-            renderer_content_ready: false,
-            page_loaded: false,
-            startup_size_applied: false,
-            shown: false,
-            save_pending: false,
-        }
-    }
-}
 
 /// Рабочая область монитора в физических пикселях.
 #[derive(Debug, Clone, Copy)]
@@ -332,13 +324,35 @@ async fn save_window_state(app: &AppHandle) {
     state.window.lock().await.save_pending = true;
 }
 
+/// Снимок геометрии в физических пикселях. В Wayland позиция недоступна.
+struct WindowGeometry {
+    minimized: bool,
+    maximized: bool,
+    position: Option<PhysicalPosition<i32>>,
+    size: Option<PhysicalSize<u32>>,
+}
+
+#[cfg(not(target_os = "linux"))]
+async fn read_window_geometry(window: &tauri::WebviewWindow) -> Option<WindowGeometry> {
+    Some(WindowGeometry {
+        minimized: window.is_minimized().unwrap_or(false),
+        maximized: window.is_maximized().unwrap_or(false),
+        position: window.outer_position().ok(),
+        size: window.inner_size().ok(),
+    })
+}
+
+#[cfg(target_os = "linux")]
+use linux_geometry::read as read_window_geometry;
+
 async fn persist_window_state(app: &AppHandle) {
     let Some(window) = app.get_webview_window(MAIN_WINDOW) else { return };
-    if window.is_minimized().unwrap_or(false) {
+    let Some(geometry) = read_window_geometry(&window).await else { return };
+    if geometry.minimized {
         return;
     }
 
-    let is_maximized = window.is_maximized().unwrap_or(false);
+    let is_maximized = geometry.maximized;
 
     let mut config = crate::config::load();
     let mut changed = config.maximized != is_maximized;
@@ -351,22 +365,17 @@ async fn persist_window_state(app: &AppHandle) {
         // клиентской области (её же восстанавливает `set_size`): у frameless-окна
         // на Windows внешний размер (`outer_size`) на 16×9 px больше клиентской, и
         // при подмене одного другим окно каждый запуск раздувалось.
-        let geometry = window
-            .outer_position()
-            .ok()
-            .zip(window.inner_size().ok());
-        if let Some((position, size)) = geometry {
-            if config.x != position.x
-                || config.y != position.y
-                || config.width != size.width
-                || config.height != size.height
-            {
-                config.x = position.x;
-                config.y = position.y;
-                config.width = size.width;
-                config.height = size.height;
-                changed = true;
-            }
+        // Позиция и размер сохраняются независимо: Wayland не предоставляет
+        // глобальную позицию окна, но это не должно мешать сохранению размера.
+        if let Some(position) = geometry.position {
+            changed |= config.x != position.x || config.y != position.y;
+            config.x = position.x;
+            config.y = position.y;
+        }
+        if let Some(size) = geometry.size {
+            changed |= config.width != size.width || config.height != size.height;
+            config.width = size.width;
+            config.height = size.height;
         }
     }
 
@@ -395,10 +404,26 @@ pub struct MaximizedState {
 pub fn attach_listeners(app: &AppHandle) {
     let Some(window) = app.get_webview_window(MAIN_WINDOW) else { return };
 
+    #[cfg(target_os = "linux")]
+    if let Err(error) = linux_geometry::attach(&window) {
+        logger::warn("Window", &format!("Failed to observe GTK geometry: {error}"));
+    }
+
     let app = app.clone();
     window.on_window_event(move |event| {
         let app = app.clone();
         match event {
+            #[cfg(target_os = "linux")]
+            WindowEvent::CloseRequested { api, .. } => {
+                // Дебаунс мог ещё не записать последнее изменение размера.
+                api.prevent_close();
+                tauri::async_runtime::spawn(async move {
+                    persist_window_state(&app).await;
+                    if let Some(window) = app.get_webview_window(MAIN_WINDOW) {
+                        let _ = window.destroy();
+                    }
+                });
+            }
             WindowEvent::Resized(_) => {
                 // `Resized` — единственное событие, приходящее при всех путях
                 // развёртывания: и от кнопки, и от двойного клика по шапке,
@@ -429,10 +454,10 @@ pub fn attach_listeners(app: &AppHandle) {
                     },
                 );
                 let icon_app = app.clone();
-                let _ = tauri::async_runtime::spawn_blocking(move || {
+                drop(tauri::async_runtime::spawn_blocking(move || {
                     let icons = paths.iter().map(|path| system_file_icon(path)).collect();
                     let _ = icon_app.emit("yash-drag-drop-icons", DragDropIcons { paths, icons });
-                });
+                }));
             }
             WindowEvent::DragDrop(tauri::DragDropEvent::Over { position }) => {
                 let _ = app.emit(
@@ -640,8 +665,6 @@ pub fn create_main_window(app: &AppHandle) -> tauri::Result<()> {
     let url = frontend_url(app);
     let mcp_executable = serde_json::json!(crate::mcp::client_executable());
     let page_app = app.clone();
-    #[cfg(target_os = "linux")]
-    let use_system_decorations = linux_caption::use_system_decorations();
     // Границы читает подгонка размера, запускаемая из `on_page_load` на
     // `PageLoadEvent::Started`. Ставим их до `build()`, чтобы событие не могло
     // прийти раньше, чем они появятся: иначе подгонка молча вышла бы по
@@ -687,10 +710,6 @@ pub fn create_main_window(app: &AppHandle) -> tauri::Result<()> {
                     });
                 }
                 tauri::webview::PageLoadEvent::Finished => {
-                    #[cfg(target_os = "linux")]
-                    if !use_system_decorations {
-                        linux_caption::apply_layout(&_window);
-                    }
                     tauri::async_runtime::spawn(async move {
                         app.state::<crate::state::AppState>().window.lock().await.page_loaded = true;
                         show_if_ready(&app).await;
@@ -714,28 +733,16 @@ pub fn create_main_window(app: &AppHandle) -> tauri::Result<()> {
         .hidden_title(true)
         .title_bar_style(tauri::TitleBarStyle::Overlay)
         .traffic_light_position(LogicalPosition::new(TRAFFIC_LIGHT_X, TRAFFIC_LIGHT_Y));
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    // Linux: декорации оставляем включёнными, чтобы GTK сам рассчитал рамку,
+    // тень и области перетаскивания. Системный заголовок скрывает
+    // `linux_frame`, а кнопки окна находятся в шапке приложения.
+    #[cfg(target_os = "windows")]
     let builder = builder.decorations(false);
-    #[cfg(target_os = "linux")]
-    let builder = builder.decorations(use_system_decorations);
-    #[cfg(target_os = "linux")]
-    let builder = if use_system_decorations {
-        builder.initialization_script(
-            "document.addEventListener('DOMContentLoaded', () => {
-                document.documentElement.style.setProperty('--linux-caption-width', '0px');
-            }, { once: true });",
-        )
-    } else {
-        builder
-    };
 
     let window = builder.build()?;
-    window.set_position(PhysicalPosition::new(bounds.x, bounds.y))?;
-
     #[cfg(target_os = "linux")]
-    if !use_system_decorations {
-        linux_caption::install(&window)?;
-    }
+    linux_frame::install(&window);
+    window.set_position(PhysicalPosition::new(bounds.x, bounds.y))?;
 
     // Windows: прозрачный оверлей над кнопкой развёртывания, чтобы появилось
     // нативное меню привязки.
@@ -758,6 +765,15 @@ pub fn create_main_window(app: &AppHandle) -> tauri::Result<()> {
 /// до снятия гейта показа.
 static STARTUP_BOUNDS: OnceLock<WindowBounds> = OnceLock::new();
 
+// GTK восстанавливает размер напрямую, без опроса кэша Tauri и задержек.
+#[cfg(target_os = "linux")]
+async fn apply_startup_size(window: &tauri::WebviewWindow) {
+    let Some(bounds) = STARTUP_BOUNDS.get() else { return };
+    if let Err(error) = linux_geometry::restore(window, bounds).await {
+        logger::warn("Window", &format!("Failed to restore GTK geometry: {error}"));
+    }
+}
+
 /// Доводит размер окна до сохранённого.
 ///
 /// `set_size` сразу после `build()` на Windows попадает в ещё не декорированное
@@ -767,6 +783,7 @@ static STARTUP_BOUNDS: OnceLock<WindowBounds> = OnceLock::new();
 /// цель. Пока идёт подгонка, окно скрыто, поэтому размер никто не видит, а
 /// вызывается она по [`PageLoadEvent::Started`](tauri::webview::PageLoadEvent::Started)
 /// — webview к этому моменту уже создан, и пауза приходится на разбор страницы.
+#[cfg(not(target_os = "linux"))]
 async fn apply_startup_size(window: &tauri::WebviewWindow) {
     let Some(bounds) = STARTUP_BOUNDS.get() else { return };
 

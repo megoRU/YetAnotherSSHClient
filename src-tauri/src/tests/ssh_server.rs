@@ -41,21 +41,11 @@ pub fn client_key() -> PrivateKey {
 }
 
 /// Вывод `exec`: команда, stdout, stderr и код возврата.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct ExecReply {
     pub stdout: String,
     pub stderr: String,
     pub code: u32,
-}
-
-impl Default for ExecReply {
-    fn default() -> Self {
-        ExecReply {
-            stdout: String::new(),
-            stderr: String::new(),
-            code: 0,
-        }
-    }
 }
 
 /// Настройки тестового сервера.

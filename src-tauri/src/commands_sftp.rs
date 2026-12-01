@@ -442,7 +442,7 @@ pub async fn sftp_start_drag(app: AppHandle, payload: SftpStartDragPayload) -> A
     #[cfg(not(windows))]
     {
         let _ = (app, payload);
-        return Err(AppError::Localized("Deferred SFTP drag is available on Windows only".to_owned()));
+        Err(AppError::Localized("Deferred SFTP drag is available on Windows only".to_owned()))
     }
     #[cfg(windows)]
     {

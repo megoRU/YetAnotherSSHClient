@@ -1275,3 +1275,75 @@ input[type=number] {
 .toast-close-btn:hover {
     color: var(--text-primary, #ffffff);
 }
+
+/* Кнопки Linux в стиле KDE, как в Blyam. */
+.title-bar.linux .window-controls-container {
+    align-self: center;
+    align-items: center;
+    gap: 6px;
+    padding-right: 8px;
+}
+
+.title-bar.linux .window-control-btn {
+    position: relative;
+    width: 32px;
+    height: 32px;
+    border-radius: 50% !important;
+    background: transparent !important;
+    color: var(--text-secondary);
+    cursor: default;
+    transition: none;
+}
+
+/* Подсветка наведения — круг того же диаметра, что и видимый кружок
+   закрытия (r=9 в 20 px viewBox → 18 px), а не вся площадь кнопки 32×32. */
+.title-bar.linux .window-control-btn::before {
+    content: '';
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    width: 18px;
+    height: 18px;
+    border-radius: 50%;
+    background: transparent;
+    transform: translate(-50%, -50%);
+    pointer-events: none;
+    z-index: 0;
+}
+
+/* Кружок позиционирован, поэтому по умолчанию рисуется поверх иконки —
+   поднимаем SVG над подсветкой. */
+.title-bar.linux .window-control-btn svg {
+    position: relative;
+    z-index: 1;
+}
+
+.title-bar.linux .window-control-btn:hover {
+    color: var(--text-primary) !important;
+}
+
+.title-bar.linux .window-control-btn:hover::before,
+.title-bar.linux .window-control-btn:active::before {
+    background: var(--hover-surface);
+}
+
+.title-bar.linux .window-control-btn.close::before {
+    display: none;
+}
+
+/* В неактивном окне общее правило снова красит всю кнопку — гасим его,
+   подсветку рисует только круг `::before`. */
+.title-bar.linux.inactive .window-control-btn:hover {
+    background: transparent !important;
+}
+
+.title-bar.linux .window-control-btn.close:hover,
+.title-bar.linux .window-control-btn.close:active {
+    --close-mark: #fff;
+    background: transparent !important;
+    color: #da4453 !important;
+}
+
+.title-bar.linux .window-control-btn.close:active {
+    opacity: 0.75;
+}

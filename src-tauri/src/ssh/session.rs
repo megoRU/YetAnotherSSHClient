@@ -375,7 +375,7 @@ async fn exec_inner(connection: &Connection, command: &str) -> Result<ExecOutcom
             ChannelMsg::Data { data } => {
                 append_exec_output(&mut stdout, &data, &mut captured_bytes, &mut output_truncated);
             }
-            ChannelMsg::ExtendedData { data, ext } if ext == 1 => {
+            ChannelMsg::ExtendedData { data, ext: 1 } => {
                 append_exec_output(&mut stderr, &data, &mut captured_bytes, &mut output_truncated);
             }
             ChannelMsg::Eof | ChannelMsg::Close => break,

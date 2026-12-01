@@ -157,5 +157,5 @@ fn удаление_отсутствующего_ключа_безопасно()
     let _guard = guard();
     delete_recovery_key();
     let _ = delete_recovery_key();
-    let _ = clear_cached_recovery_key();
+    clear_cached_recovery_key();
 }

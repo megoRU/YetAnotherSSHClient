@@ -541,9 +541,7 @@ fn read_from_disk() -> Option<AppConfig> {
         }
     };
 
-    let Some(object) = value.as_object_mut() else {
-        return None;
-    };
+    let object = value.as_object_mut()?;
 
     if !object.contains_key("isOnboardingCompleted") {
         object.insert("isOnboardingCompleted".to_owned(), serde_json::Value::Bool(true));
@@ -833,9 +831,9 @@ fn is_verified(path: &PathBuf, stamp: &FileStamp) -> bool {
         .is_some_and(|(verified_path, current)| verified_path == *path && current == *stamp)
 }
 
-fn mark_verified(path: &PathBuf, stamp: FileStamp) {
+fn mark_verified(path: &std::path::Path, stamp: FileStamp) {
     if let Ok(mut guard) = verified().lock() {
-        *guard = Some((path.clone(), stamp));
+        *guard = Some((path.to_path_buf(), stamp));
     }
 }
 
