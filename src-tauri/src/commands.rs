@@ -726,7 +726,6 @@ pub async fn export_logs(app: AppHandle, dialog_title: String) -> AppResult<bool
 
 #[tauri::command]
 pub async fn export_config(app: AppHandle, dialog_title: String) -> AppResult<bool> {
-    let config = config::load();
     let Some(path) = app
         .dialog()
         .file()
@@ -739,24 +738,52 @@ pub async fn export_config(app: AppHandle, dialog_title: String) -> AppResult<bo
     };
 
     let path = path.into_path().map_err(|err| AppError::with_source("errors.invalidConfigFormat", err.to_string()))?;
-    // В бэкап не попадают открытые секреты: пароли лежат в вольте, а
-    // `privateKeyPath` указывает на локальный файл, который у получателя
-    // бэкапа не существует.
-    let mut snapshot = config;
+    let snapshot = prepare_config_export(config::load()).await?;
+    let text = serde_json::to_string_pretty(&snapshot)
+        .map_err(|err| AppError::with_source("errors.invalidConfigFormat", err.to_string()))?;
+    config::write_atomic(&path, &text)
+        .await
+        .map_err(|err| AppError::with_source("errors.invalidConfigFormat", err.to_string()))?;
+    Ok(true)
+}
+
+pub(crate) async fn prepare_config_export(snapshot: AppConfig) -> AppResult<AppConfig> {
+    let (mut snapshot, passwords) = tauri::async_runtime::spawn_blocking(move || {
+        let passwords = crate::secrets::passwords_missing_from_backup(&snapshot)?;
+        Ok::<_, String>((snapshot, passwords))
+    })
+    .await
+    .map_err(|err| AppError::with_source("errors.backupPasswordReadFailed", err.to_string()))?
+    .map_err(|err| AppError::with_source("errors.backupPasswordReadFailed", err))?;
+
+    if !passwords.is_empty() {
+        let has_salt = snapshot.encryption.as_ref().is_some_and(|info| !info.salt.is_empty());
+        if !has_salt || !crate::secrets::ensure_recovered(&snapshot).await {
+            return Err(AppError::Key("errors.backupVaultLocked"));
+        }
+        if !crate::secrets::verify_vault(&snapshot) {
+            return Err(AppError::Key("errors.vaultDecryptFailed"));
+        }
+
+        let encrypted = snapshot.encrypted_passwords.get_or_insert_with(BTreeMap::new);
+        for (id, password) in passwords {
+            let secret = vault::encrypt(&password)
+                .map_err(|err| AppError::with_source("errors.backupPasswordEncryptFailed", err))?;
+            encrypted.insert(id, secret);
+        }
+    }
+
     for favorite in &mut snapshot.favorites {
         favorite.strip_secrets();
     }
+    snapshot.cached_recovery_key = None;
+    snapshot.secrets_in_system_store = None;
     // Токен MCP — ключ к выполнению команд на серверах, а бэкап хранят и
     // передают как обычный файл. При импорте токен всё равно выпускается
     // заново.
     snapshot.mcp_token = String::new();
 
-    let text = serde_json::to_string_pretty(&snapshot)
-        .map_err(|err| crate::error::AppError::with_source("errors.invalidConfigFormat", err.to_string()))?;
-    tokio::fs::write(path, text)
-        .await
-        .map_err(|err| crate::error::AppError::with_source("errors.invalidConfigFormat", err.to_string()))?;
-    Ok(true)
+    Ok(snapshot)
 }
 
 #[derive(Serialize)]

@@ -129,10 +129,9 @@ impl SecretBackend for KeyringBackend {
     fn read(&self, service: &str, account: &str) -> Result<Option<String>, String> {
         let entry = keyring::Entry::new(service, account).map_err(|err| err.to_string())?;
         match entry.get_password() {
-            Ok(value) if !value.is_empty() && value != CACHE_MARKER => Ok(Some(value)),
-            Ok(_) => Ok(None),
-            // Записи нет — это не ошибка хранилища.
-            Err(_) => Ok(None),
+            Ok(value) => Ok(Some(value)),
+            Err(keyring::Error::NoEntry) => Ok(None),
+            Err(err) => Err(err.to_string()),
         }
     }
 
@@ -294,15 +293,22 @@ pub(crate) const TEST_SERVICE: &str = "com.yash.client.test";
 
 /// Читает слот. `None` — записи нет либо хранилище недоступно.
 pub fn read_slot(slot: &Slot) -> Option<String> {
-    let backend = active_backend()?;
-    let service = service();
-    match backend.read(service, &slot.account()) {
+    match read_slot_checked(slot) {
         Ok(value) => value,
         Err(err) => {
             crate::logger::debug("Vault", &format!("System store read failed: {err}"));
             None
         }
     }
+}
+
+/// Для экспорта отсутствие записи и ошибка чтения имеют разные последствия.
+pub(crate) fn read_slot_checked(slot: &Slot) -> Result<Option<String>, String> {
+    let Some(backend) = active_backend() else { return Ok(None) };
+    let value = backend.read(service(), &slot.account())?;
+    Ok(value.filter(|value| {
+        !value.is_empty() && !(matches!(slot, Slot::RecoveryKey) && value == CACHE_MARKER)
+    }))
 }
 
 /// Пишет слот. `false` — хранилище недоступно или значение не помещается.
