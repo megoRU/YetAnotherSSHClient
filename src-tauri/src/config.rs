@@ -861,7 +861,7 @@ fn read_existing_config(path: &PathBuf) -> Result<(), String> {
         .map_err(|err| format!("Схема существующего конфига не распознана; файл оставлен без изменений: {err}"))
 }
 
-async fn write_atomic(path: &PathBuf, contents: &str) -> Result<(), String> {
+pub(crate) async fn write_atomic(path: &std::path::Path, contents: &str) -> Result<(), String> {
     if let Some(dir) = path.parent() {
         tokio::fs::create_dir_all(dir).await.map_err(|err| err.to_string())?;
     }

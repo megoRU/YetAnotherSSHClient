@@ -50,6 +50,45 @@ fn config_with_password(server_id: &str, value: &str) -> AppConfig {
     }
 }
 
+#[test]
+fn экспорт_собирает_пароли_без_зашифрованной_копии() {
+    let _guard = guard();
+    let (_, salt) = unlock();
+    let password = crate::tests::fixtures::FAKE_PASSWORD;
+    let mut config = config_with_password("vault", password);
+    config.encryption.as_mut().expect("настройки вольта").salt = salt;
+    config.favorites.extend([server("system"), server("empty")]);
+    assert!(keychain::write_slot(&Slot::Password("system".to_owned()), password));
+    assert!(keychain::write_slot(&Slot::Password("vault".to_owned()), password));
+    assert!(keychain::write_slot(&Slot::Password("orphan".to_owned()), password));
+
+    let snapshot = tauri::async_runtime::block_on(crate::commands::prepare_config_export(config))
+        .expect("подготовка резервной копии");
+    let json = serde_json::to_string(&snapshot).expect("JSON резервной копии");
+    let restored: AppConfig = serde_json::from_str(&json).expect("чтение резервной копии");
+    let passwords = restored.encrypted_passwords.expect("зашифрованные пароли");
+    assert_eq!(passwords.len(), 2);
+    assert_eq!(crate::vault::decrypt(&passwords["system"]).as_deref(), Ok(password));
+    assert_eq!(crate::vault::decrypt(&passwords["vault"]).as_deref(), Ok(password));
+    assert!(restored.favorites.iter().all(|favorite| favorite.password.is_none()));
+}
+
+#[test]
+fn экспорт_отличает_отсутствие_пароля_от_ошибки_чтения() {
+    let _guard = guard();
+    let config = AppConfig { favorites: vec![server("system")], ..AppConfig::default() };
+    let snapshot = tauri::async_runtime::block_on(crate::commands::prepare_config_export(config.clone()))
+        .expect("сервер без сохранённого пароля можно экспортировать");
+    assert!(snapshot.encrypted_passwords.is_none());
+
+    keychain::set_backend(Arc::new(FailingBackend));
+    let result = tauri::async_runtime::block_on(crate::commands::prepare_config_export(config));
+    assert!(matches!(
+        result,
+        Err(crate::error::AppError::Internal { fallback_key: "errors.backupPasswordReadFailed", .. })
+    ));
+}
+
 // ── Имена слотов ──────────────────────────────────────────────────────────────
 
 /// Имя слота ключа восстановления нельзя менять: оно уже заведено у

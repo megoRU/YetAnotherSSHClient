@@ -358,6 +358,25 @@ pub fn verify_vault(config: &AppConfig) -> bool {
     }
 }
 
+/// Собирает пароли, для которых в снимке ещё нет зашифрованной копии.
+/// Существующие блоки вольта приоритетны, как при подключении с открытым вольтом.
+pub(crate) fn passwords_missing_from_backup(config: &AppConfig) -> Result<BTreeMap<String, String>, String> {
+    let mut passwords = BTreeMap::new();
+    for favorite in &config.favorites {
+        let Some(id) = favorite.id.as_ref().filter(|id| !id.is_empty()) else { continue };
+        if config.encrypted_passwords.as_ref().is_some_and(|secrets| secrets.contains_key(id)) {
+            continue;
+        }
+
+        let password = keychain::read_slot_checked(&Slot::Password(id.clone()))?
+            .or_else(|| favorite.password.clone().filter(|password| !password.is_empty()));
+        if let Some(password) = password {
+            passwords.insert(id.clone(), password);
+        }
+    }
+    Ok(passwords)
+}
+
 /// Серверы с запечатанным секретом каждого вида: «вид → id серверов».
 ///
 /// Только идентификаторы: [`stage_removals`] вызывается на каждом сохранении
