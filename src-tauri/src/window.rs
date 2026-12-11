@@ -62,13 +62,46 @@ pub const CAPTION_BUTTONS_TO_THE_RIGHT: u32 = 2;
 
 /// Смещение нативных traffic lights macOS по горизонтали и вертикали.
 ///
-/// Значения подобраны под шапку высотой 40 px: кнопки встают на её
-/// вертикальную середину и в один ряд с логотипом и вкладками. На реальном
-/// macOS не проверялось — при необходимости правится здесь.
+/// Tauri прибавляет Y к высоте кнопки при расчёте высоты контейнера.
+/// На macOS 26 при Y = 22 центр кнопок находится в 20 pt от края шапки.
 #[cfg(target_os = "macos")]
 pub const TRAFFIC_LIGHT_X: f64 = 12.0;
 #[cfg(target_os = "macos")]
-pub const TRAFFIC_LIGHT_Y: f64 = 8.0;
+pub const TRAFFIC_LIGHT_Y: f64 = 22.0;
+
+#[cfg(target_os = "macos")]
+fn update_traffic_lights(window: &tauri::WebviewWindow, focused: Option<bool>) {
+    use objc2_app_kit::{
+        NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua, NSWindow, NSWindowButton,
+    };
+
+    let Ok(handle) = window.ns_window() else { return };
+    // SAFETY: создание окна и обработка его событий выполняются в главном потоке AppKit.
+    // Указатель принадлежит живому окну и используется только в этом вызове.
+    let native = unsafe { &*handle.cast::<NSWindow>() };
+    // AppKit может сбросить положение кнопок при изменении размера или фокуса.
+    // В drawRect: родительское представление Wry повторно применяет отступы Tauri.
+    if let Some(view) = native.contentView() {
+        view.setNeedsDisplay(true);
+    }
+    let Some(focused) = focused else { return };
+    let appearance = if focused {
+        None
+    } else {
+        // Aqua даёт светло-серые неактивные кнопки поверх прозрачной шапки.
+        NSAppearance::appearanceNamed(unsafe { NSAppearanceNameAqua })
+    };
+    for kind in [
+        NSWindowButton::CloseButton,
+        NSWindowButton::MiniaturizeButton,
+        NSWindowButton::ZoomButton,
+    ] {
+        if let Some(button) = native.standardWindowButton(kind) {
+            button.setAppearance(appearance.as_deref());
+            button.setAlphaValue(if focused { 1.0 } else { 0.6 });
+        }
+    }
+}
 
 /// Состояние окна между вызовами обработчиков.
 #[derive(Default)]
@@ -413,6 +446,12 @@ pub fn attach_listeners(app: &AppHandle) {
     window.on_window_event(move |event| {
         let app = app.clone();
         match event {
+            #[cfg(target_os = "macos")]
+            WindowEvent::Focused(focused) => {
+                if let Some(window) = app.get_webview_window(MAIN_WINDOW) {
+                    update_traffic_lights(&window, Some(*focused));
+                }
+            }
             #[cfg(target_os = "linux")]
             WindowEvent::CloseRequested { api, .. } => {
                 // Дебаунс мог ещё не записать последнее изменение размера.
@@ -425,6 +464,10 @@ pub fn attach_listeners(app: &AppHandle) {
                 });
             }
             WindowEvent::Resized(_) => {
+                #[cfg(target_os = "macos")]
+                if let Some(window) = app.get_webview_window(MAIN_WINDOW) {
+                    update_traffic_lights(&window, None);
+                }
                 // `Resized` — единственное событие, приходящее при всех путях
                 // развёртывания: и от кнопки, и от двойного клика по шапке,
                 // и от Win+↑, и от привязки к краю экрана.
@@ -740,6 +783,8 @@ pub fn create_main_window(app: &AppHandle) -> tauri::Result<()> {
     let builder = builder.decorations(false);
 
     let window = builder.build()?;
+    #[cfg(target_os = "macos")]
+    update_traffic_lights(&window, Some(false));
     #[cfg(target_os = "linux")]
     linux_frame::install(&window);
     window.set_position(PhysicalPosition::new(bounds.x, bounds.y))?;

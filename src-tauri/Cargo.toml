@@ -1,6 +1,6 @@
 [package]
 name = "yassh-client"
-version = "4.6.6"
+version = "4.6.7"
 description = "YetAnotherSSHClient — desktop SSH/SFTP client (Tauri + Rust backend)"
 authors = ["YetAnotherSSHClient Team <support@megoru.ru>"]
 edition = "2021"
@@ -87,6 +87,9 @@ keyring = { version = "4", default-features = false, features = [
     "apple-native-keyring-store",
 ], optional = true }
 tauri-plugin-drag = "2.1.0"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-app-kit = { version = "0.3", default-features = false, features = ["NSAppearance", "NSButton", "NSWindow", "NSView", "NSControl", "NSResponder"] }
 
 # Нативная клиентская рамка GTK и геометрия окна Linux.
 # GTK уже используется Tauri.

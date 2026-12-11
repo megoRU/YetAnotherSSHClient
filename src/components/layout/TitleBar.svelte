@@ -453,7 +453,7 @@
         height: '40px',
         display: 'flex',
         alignItems: 'center',
-        paddingLeft: isMac ? '76px' : '8px',
+        paddingLeft: isMac ? '82px' : '8px',
         paddingRight: isMac ? '8px' : '0px',
         WebkitAppRegion: 'drag',
         background: 'var(--background)',
@@ -466,12 +466,14 @@
     bind:this={menuRef.current}
 >
     <div style="display: flex; gap: 4px; align-items: center; height: 100%; flex: 1; min-width: 0">
-        <img
-            src="./icons/48x48.png"
-            style="width: 20px; height: 20px; margin-right: 6px; flex-shrink: 0"
-            alt="Logo"
-            draggable="false"
-        />
+        {#if !isMac}
+            <img
+                src="./icons/48x48.png"
+                style="width: 20px; height: 20px; margin-right: 6px; flex-shrink: 0"
+                alt="Logo"
+                draggable="false"
+            />
+        {/if}
 
         {#if !isOnboarding}
             <button

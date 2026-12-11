@@ -341,7 +341,18 @@ function main() {
   writeFileSync(join(targetDir, 'icon.ico'), ico)
   console.log(`  icon.ico (${icoSizes.join(', ')}px, ${ico.length} Б)`)
 
-  const icnsImages = icnsTypes.map((entry) => ({ type: entry.type, data: render(entry.size) }))
+  // В Dock видимая часть значка занимает 824 из 1024 точек холста.
+  const icnsImages = icnsTypes.map(({ type, size }) => {
+    const inset = Math.round(size * 100 / 1024)
+    const side = size - 2 * inset
+    const logo = resizeImage(base, side)
+    const pixels = Buffer.alloc(size * size * 4)
+    for (let row = 0; row < side; row += 1) {
+      const offset = ((row + inset) * size + inset) * 4
+      logo.pixels.copy(pixels, offset, row * side * 4, (row + 1) * side * 4)
+    }
+    return { type, data: encodePng({ width: size, height: size, pixels }) }
+  })
   const icns = buildIcns(icnsImages)
   writeFileSync(join(targetDir, 'icon.icns'), icns)
   console.log(`  icon.icns (${icnsTypes.map((entry) => entry.type).join(', ')}, ${icns.length} Б)`)
