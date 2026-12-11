@@ -7337,7 +7337,7 @@ dependencies = [
 
 [[package]]
 name = "yassh-client"
-version = "4.6.6"
+version = "4.6.7"
 dependencies = [
  "aead",
  "aes-gcm",
@@ -7351,6 +7351,7 @@ dependencies = [
  "hex",
  "keyring",
  "libc",
+ "objc2-app-kit",
  "parking_lot",
  "percent-encoding",
  "png",
