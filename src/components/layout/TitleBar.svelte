@@ -453,7 +453,7 @@
         height: '40px',
         display: 'flex',
         alignItems: 'center',
-        paddingLeft: isMac ? '76px' : '8px',
+        paddingLeft: isMac ? '82px' : '8px',
         paddingRight: isMac ? '8px' : '0px',
         WebkitAppRegion: 'drag',
         background: 'var(--background)',
