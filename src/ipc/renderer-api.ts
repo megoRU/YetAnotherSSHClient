@@ -48,7 +48,7 @@ import type {
     SftpUploadFilesFromPathsRequest,
     SftpUploadFilesFromPathsResult
 } from './sftp.js'
-import type { McpConfirmCommandPayload, McpConfirmationRequest, McpLogItem, McpStatus, McpTerminalReadRequest, McpTerminalSnapshot } from './mcp.js'
+import type { McpConfirmCommandPayload, McpConfirmationRequest, McpLogItem, McpStatus, McpTerminalReadRequest, McpTerminalSnapshot, OpenAiTunnelSettings, OpenAiTunnelStatus } from './mcp.js'
 import type { CheckUpdateResult, DownloadUpdateResult, UpdateInfo, UpdateProgress } from './update.js'
 import type {
     FsStatResult,
@@ -183,6 +183,8 @@ export interface IpcRendererApi {
     // MCP Actions
     readonly mcpExecutable?: string;
     mcpGetStatus: () => Promise<McpStatus>;
+    getOpenAiTunnel: () => Promise<OpenAiTunnelStatus>;
+    saveOpenAiTunnel: (settings: OpenAiTunnelSettings) => Promise<OpenAiTunnelStatus>;
     mcpGetToken: () => Promise<string>;
     mcpGetLogs: (connectionId: string) => Promise<McpLogItem[]>;
     mcpSetLogsVisible: (connectionId: string, isVisible: boolean) => void;

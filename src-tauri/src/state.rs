@@ -26,6 +26,7 @@ pub struct AppState {
     pub sftp: SftpManager,
     /// HTTP-сервер MCP и его менеджеры.
     pub mcp: Arc<McpState>,
+    pub(crate) openai_tunnel: Arc<crate::openai_tunnel::TunnelState>,
     /// Локальные терминалы (ConPTY / pty).
     pub local_terminals: LocalTerminalManager,
     /// Состояние проверки/установки обновлений.
@@ -40,6 +41,7 @@ impl Default for AppState {
             terminals: SessionRegistry::new(),
             sftp: SftpManager::new(),
             mcp: Arc::new(McpState::new()),
+            openai_tunnel: Arc::default(),
             local_terminals: LocalTerminalManager::new(),
             updater: UpdaterState::new(),
             window: Mutex::new(WindowState::default()),

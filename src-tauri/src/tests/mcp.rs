@@ -3,6 +3,22 @@ use axum::http::HeaderMap as AxumHeaderMap;
 use axum::http::HeaderValue;
 
 #[test]
+fn заголовки_туннеля_должны_совпадать_с_json_rpc() {
+    let mut headers = AxumHeaderMap::new();
+    let params = json!({"name":"run_command"});
+    assert!(modern_headers_match(&headers, TUNNEL_MODERN_VERSION, "tools/call", &params));
+
+    headers.insert("mcp-protocol-version", HeaderValue::from_static(TUNNEL_MODERN_VERSION));
+    headers.insert("mcp-method", HeaderValue::from_static("tools/call"));
+    headers.insert("mcp-name", HeaderValue::from_static("run_command"));
+    assert!(modern_headers_match(&headers, TUNNEL_MODERN_VERSION, "tools/call", &params));
+
+    headers.insert("mcp-name", HeaderValue::from_static("list_servers"));
+    assert!(!modern_headers_match(&headers, TUNNEL_MODERN_VERSION, "tools/call", &params));
+    assert!(!modern_headers_match(&headers, TUNNEL_MODERN_VERSION, "tools/list", &params));
+}
+
+#[test]
 fn проверяет_bearer_токен() {
     let token = crate::tests::fixtures::FAKE_TOKEN;
     let mut headers = AxumHeaderMap::new();
@@ -140,11 +156,13 @@ async fn сессия_агента_помнит_активность() {
         "claude".to_owned(),
         Some("1.0.0".to_owned()),
         "2025-11-25".to_owned(),
+        None,
     )
     .await;
     // Несуществующая сессия не «оживает» от касания.
-    assert!(touch_session(&state, "нет-такой").await.is_none());
-    assert_eq!(touch_session(&state, "s1").await.as_deref(), Some("2025-11-25"));
+    assert!(touch_session(&state, "нет-такой", None).await.is_none());
+    assert!(touch_session(&state, "s1", Some("tunnel")).await.is_none());
+    assert_eq!(touch_session(&state, "s1", None).await.as_deref(), Some("2025-11-25"));
 }
 
 // ── Буфер журнала ─────────────────────────────────────────────────────────
@@ -178,6 +196,7 @@ fn session(logs_visible: bool) -> AgentSession {
         name: "agent".to_owned(),
         version: Some("1.0.0".to_owned()),
         protocol_version: "2025-11-25".to_owned(),
+        tunnel_scope: None,
         initialized: false,
         last_activity: Instant::now(),
         logs_visible,

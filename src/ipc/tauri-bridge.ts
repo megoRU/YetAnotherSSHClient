@@ -34,7 +34,7 @@ import { translateBackendPayload, translateBackendText, type Language } from '..
 import type { AppConfig, SftpErrorEvent, SftpStatusEvent, SshErrorEvent, SshStatusEvent, UpdateStatus } from '../types.js'
 import type { SshAuthChallenge, SshAuthResponse, SshFingerprintChallenge, SshInputPayload, SshResizePayload, SshConnectPayload, SshForwardStartPayload } from './ssh.js'
 import type { SftpTransferStartEvent, SftpFileChangedEvent, SftpProgress } from './sftp.js'
-import type { McpConfirmCommandPayload, McpConfirmationRequest, McpLogItem, McpStatus, McpTerminalReadRequest, McpTerminalSnapshot } from './mcp.js'
+import type { McpConfirmCommandPayload, McpConfirmationRequest, McpLogItem, McpStatus, McpTerminalReadRequest, McpTerminalSnapshot, OpenAiTunnelSettings, OpenAiTunnelStatus } from './mcp.js'
 import type { CheckUpdateResult, DownloadUpdateResult, UpdateInfo, UpdateProgress } from './update.js'
 import type { FsStatResult, ImportConfigResult, LocalTerminalStartPayload, LocalTerminalStartResult, LocalTerminalInputPayload, LocalTerminalResizePayload, RendererLogMessage } from './system.js'
 import type { VaultInitResult, VaultPasswordResult, VaultRecoveryKeyResult, VaultRegenerateResult, VaultResetResult, VaultStatus, VaultUnlockResult } from './vault.js'
@@ -354,6 +354,8 @@ const api: IpcRendererApi = {
     // MCP Actions
     mcpExecutable: window.__YASSH_MCP_EXECUTABLE__ ?? undefined,
     mcpGetStatus: () => invoke<McpStatus>('mcp_get_status'),
+    getOpenAiTunnel: () => invoke<OpenAiTunnelStatus>('get_openai_tunnel'),
+    saveOpenAiTunnel: (settings: OpenAiTunnelSettings) => invoke<OpenAiTunnelStatus>('save_openai_tunnel', { ...settings }),
     mcpGetToken: () => invoke<string>('mcp_get_token'),
     mcpGetLogs: (connectionId: string) => invoke<McpLogItem[]>('mcp_get_logs', { connectionId }),
     mcpSetLogsVisible: (connectionId: string, isVisible: boolean) => {

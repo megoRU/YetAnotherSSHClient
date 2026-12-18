@@ -15,7 +15,7 @@
 //! транзитивный граф зависимостей и оставляет ~400 строк понятного кода
 //! вместо SDK-обвязки.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -53,6 +53,8 @@ const MAX_REPORTED_AGENTS: usize = 20;
 const MAX_LOG_ITEMS: usize = 500;
 /// Версии протокола, поддерживаемые текущим handshake-transport.
 const MCP_PROTOCOL_VERSIONS: [&str; 3] = ["2025-03-26", "2025-06-18", "2025-11-25"];
+const TUNNEL_MODERN_VERSION: &str = "2026-07-28";
+const PROTOCOL_VERSION_META: &str = "io.modelcontextprotocol/protocolVersion";
 
 // ── Типы статуса ─────────────────────────────────────────────────────────────
 
@@ -189,6 +191,7 @@ struct AgentSession {
     name: String,
     version: Option<String>,
     protocol_version: String,
+    tunnel_scope: Option<String>,
     initialized: bool,
     last_activity: Instant,
     /// Активность в UI: при скрытой вкладке журнал не растёт.
@@ -205,6 +208,7 @@ struct PendingConfirmation {
 #[derive(Default)]
 struct ActiveRun {
     connection_id: String,
+    session_id: String,
     /// Признак отмены: команды проверяют его между шагами.
     cancelled: Arc<Mutex<bool>>,
 }
@@ -446,7 +450,7 @@ pub async fn start(app: &AppHandle, state: &Arc<McpState>) -> bool {
 
     let router = axum::Router::new()
         .route("/mcp", axum::routing::post(handle_mcp).get(reject_sse_get).delete(reject_sse_get))
-        .with_state(McpContext { app: app_handle, state: state_handle });
+        .with_state(McpContext { app: app_handle, state: state_handle, tunnel_scope: None });
 
     let server = axum::serve(listener, router).with_graceful_shutdown(async {
         let _ = shutdown_rx.await;
@@ -565,12 +569,58 @@ pub fn new_token() -> Result<String, String> {
 struct McpContext {
     app: AppHandle,
     state: Arc<McpState>,
+    tunnel_scope: Option<String>,
 }
 
 async fn handle_mcp(
     axum::extract::State(context): axum::extract::State<McpContext>,
     headers: axum::http::HeaderMap,
     body: axum::body::Bytes,
+) -> axum::response::Response {
+    dispatch_mcp(context, headers, body, None).await
+}
+
+pub(crate) async fn dispatch_tunnel(
+    app: AppHandle,
+    state: Arc<McpState>,
+    scope: String,
+    headers: axum::http::HeaderMap,
+    body: axum::body::Bytes,
+    cancelled: Arc<Mutex<bool>>,
+) -> axum::response::Response {
+    dispatch_mcp(McpContext { app, state, tunnel_scope: Some(scope) }, headers, body, Some(cancelled)).await
+}
+
+pub(crate) async fn is_running(state: &McpState) -> bool {
+    crate::config::load().mcp_enabled && state.inner.lock().await.state == ServerState::Running
+}
+
+pub(crate) async fn close_tunnel_sessions(app: &AppHandle, state: &Arc<McpState>, scope: &str, id: Option<&str>) {
+    let removed = {
+        let mut inner = state.inner.lock().await;
+        let mut closed = HashSet::new();
+        inner.sessions.retain(|session_id, session| {
+            let close = session.tunnel_scope.as_deref() == Some(scope) && id.is_none_or(|id| id == session_id);
+            if close {
+                closed.insert(session_id.clone());
+            }
+            !close
+        });
+        for run in inner.runs.values().filter(|run| closed.contains(&run.session_id)) {
+            *run.cancelled.lock().await = true;
+        }
+        !closed.is_empty()
+    };
+    if removed {
+        broadcast_status(app, state).await;
+    }
+}
+
+async fn dispatch_mcp(
+    context: McpContext,
+    headers: axum::http::HeaderMap,
+    body: axum::body::Bytes,
+    cancelled: Option<Arc<Mutex<bool>>>,
 ) -> axum::response::Response {
     use axum::http::StatusCode;
     use axum::response::IntoResponse;
@@ -613,7 +663,7 @@ async fn handle_mcp(
         .map(|value| value.to_owned());
 
     if let Some(session_id) = session_id.as_deref() {
-        let Some(negotiated_version) = touch_session(&context.state, session_id).await else {
+        let Some(negotiated_version) = touch_session(&context.state, session_id, context.tunnel_scope.as_deref()).await else {
             return (
                 StatusCode::NOT_FOUND,
                 axum::Json(json!({
@@ -667,6 +717,14 @@ async fn handle_mcp(
     let params = request.get("params").cloned().unwrap_or(Value::Null);
     let is_notification = request.get("id").is_none();
 
+    if context.tunnel_scope.is_some()
+        && (method == "server/discover"
+            || params.get("_meta").and_then(|meta| meta.get(PROTOCOL_VERSION_META)).is_some()
+            || headers.get("mcp-protocol-version").and_then(|value| value.to_str().ok()) == Some(TUNNEL_MODERN_VERSION))
+    {
+        return dispatch_modern_tunnel(&context, &headers, &request, &method, &params, cancelled).await;
+    }
+
     if method == "initialize" {
         if is_notification || session_id.is_some() {
             return (
@@ -687,6 +745,7 @@ async fn handle_mcp(
                 .and_then(Value::as_str)
                 .map(|value| value.to_owned()),
             protocol_version.to_owned(),
+            context.tunnel_scope,
         )
         .await;
 
@@ -728,38 +787,108 @@ async fn handle_mcp(
         }
     }
 
-    if method == "tools/list" {
-        return (
-            StatusCode::OK,
-            axum::Json(json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "result": { "tools": tools_list() }
-            })),
-        )
-            .into_response();
+    let result = if method == "ping" {
+        Some(json!({}))
+    } else {
+        dispatch_tool_request(&context, &method, &params, session_id, cancelled).await
+    };
+    if let Some(result) = result {
+        return axum::Json(success_response(id, result)).into_response();
     }
-
-    if method == "tools/call" {
-        let name = params.get("name").and_then(Value::as_str).unwrap_or_default().to_owned();
-        let arguments = params.get("arguments").cloned().unwrap_or(json!({}));
-        let (text, is_error) = call_tool(&context.app, &context.state, &name, &arguments, session_id).await;
-        return (
-            StatusCode::OK,
-            axum::Json(json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "result": { "isError": is_error, "content": [{ "type": "text", "text": text }] }
-            })),
-        )
-            .into_response();
-    }
-
-    if method == "ping" {
-        return (StatusCode::OK, axum::Json(json!({ "jsonrpc": "2.0", "id": id, "result": {} }))).into_response();
-    }
-
     (StatusCode::OK, axum::Json(error_response(id, -32601, "Method not found"))).into_response()
+}
+
+async fn dispatch_tool_request(
+    context: &McpContext,
+    method: &str,
+    params: &Value,
+    session_id: Option<String>,
+    cancelled: Option<Arc<Mutex<bool>>>,
+) -> Option<Value> {
+    match method {
+        "tools/list" => Some(json!({ "tools": tools_list() })),
+        "tools/call" => {
+            let name = params.get("name").and_then(Value::as_str).unwrap_or_default();
+            let arguments = params.get("arguments").cloned().unwrap_or(json!({}));
+            let (text, is_error) = call_tool(&context.app, &context.state, name, &arguments, session_id, cancelled).await;
+            Some(json!({ "isError": is_error, "content": [{ "type": "text", "text": text }] }))
+        }
+        _ => None,
+    }
+}
+
+fn modern_headers_match(headers: &axum::http::HeaderMap, version: &str, method: &str, params: &Value) -> bool {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+    // The control plane delivers a JSON-RPC envelope, so the mirrored HTTP
+    // headers can be absent. Any supplied mirror must agree with the message.
+    let matches = |header, expected| headers.get(header).is_none_or(|value| value.to_str().ok() == Some(expected));
+    if !matches("mcp-protocol-version", version) || !matches("mcp-method", method) {
+        return false;
+    }
+    let Some(value) = headers.get("mcp-name") else { return true };
+    let field = match method {
+        "tools/call" | "prompts/get" => "name",
+        "resources/read" => "uri",
+        _ => return false,
+    };
+    let (Ok(value), Some(expected)) = (value.to_str(), params.get(field).and_then(Value::as_str)) else {
+        return false;
+    };
+    match value.strip_prefix("=?base64?").and_then(|value| value.strip_suffix("?=")) {
+        Some(encoded) => STANDARD.decode(encoded).is_ok_and(|bytes| bytes == expected.as_bytes()),
+        None => value == expected,
+    }
+}
+
+async fn dispatch_modern_tunnel(
+    context: &McpContext,
+    headers: &axum::http::HeaderMap,
+    request: &Value,
+    method: &str,
+    params: &Value,
+    cancelled: Option<Arc<Mutex<bool>>>,
+) -> axum::response::Response {
+    use axum::{http::{HeaderValue, StatusCode}, response::IntoResponse};
+
+    let Some(id) = request.get("id").cloned() else {
+        return StatusCode::ACCEPTED.into_response();
+    };
+    let meta = params.get("_meta");
+    let version = meta.and_then(|meta| meta.get(PROTOCOL_VERSION_META)).and_then(Value::as_str);
+    let supported = [TUNNEL_MODERN_VERSION, "2025-11-25", "2025-06-18", "2025-03-26"];
+    let Some(version) = version else {
+        return (StatusCode::BAD_REQUEST, axum::Json(error_response(id, -32602, "Missing MCP protocol version metadata"))).into_response();
+    };
+    if !modern_headers_match(headers, version, method, params) {
+        return (StatusCode::BAD_REQUEST, axum::Json(error_response(id, -32020, "MCP headers do not match request"))).into_response();
+    }
+    if version != TUNNEL_MODERN_VERSION {
+        return (StatusCode::BAD_REQUEST, axum::Json(json!({
+            "jsonrpc": "2.0", "id": id,
+            "error": { "code": -32022, "message": "Unsupported protocol version",
+                "data": { "supported": supported, "requested": version } }
+        }))).into_response();
+    }
+    let result = if method == "server/discover" {
+        Some(json!({
+            "supportedVersions": supported,
+            "capabilities": { "tools": { "listChanged": false } },
+            "instructions": tools::INSTRUCTIONS,
+        }))
+    } else {
+        dispatch_tool_request(context, method, params, None, cancelled).await
+    };
+    let Some(mut result) = result else {
+        return (StatusCode::NOT_FOUND, axum::Json(error_response(id, -32601, "Method not found"))).into_response();
+    };
+    result["_meta"] = json!({
+        (PROTOCOL_VERSION_META): TUNNEL_MODERN_VERSION,
+        "io.modelcontextprotocol/serverInfo": { "name": "yassh-client", "version": env!("CARGO_PKG_VERSION") }
+    });
+    let mut response = axum::Json(success_response(id, result)).into_response();
+    response.headers_mut().insert("mcp-protocol-version", HeaderValue::from_static(TUNNEL_MODERN_VERSION));
+    response
 }
 
 fn protocol_version(params: &Value) -> &'static str {
@@ -865,14 +994,14 @@ fn is_valid_bearer(headers: &axum::http::HeaderMap, expected: &str) -> bool {
     difference == 0
 }
 
-async fn touch_session(state: &Arc<McpState>, session_id: &str) -> Option<String> {
+async fn touch_session(state: &Arc<McpState>, session_id: &str, tunnel_scope: Option<&str>) -> Option<String> {
     let mut inner = state.inner.lock().await;
     match inner.sessions.get_mut(session_id) {
-        Some(session) => {
+        Some(session) if session.tunnel_scope.as_deref() == tunnel_scope => {
             session.last_activity = Instant::now();
             Some(session.protocol_version.clone())
         }
-        None => None,
+        _ => None,
     }
 }
 
@@ -898,6 +1027,7 @@ async fn register_session(
     name: String,
     version: Option<String>,
     protocol_version: String,
+    tunnel_scope: Option<String>,
 ) {
     let mut inner = state.inner.lock().await;
     inner.sessions.insert(
@@ -906,6 +1036,7 @@ async fn register_session(
             name,
             version,
             protocol_version,
+            tunnel_scope,
             initialized: false,
             last_activity: Instant::now(),
             logs_visible: true,
@@ -954,15 +1085,16 @@ async fn call_tool(
     name: &str,
     arguments: &Value,
     session_id: Option<String>,
+    cancelled: Option<Arc<Mutex<bool>>>,
 ) -> (String, bool) {
     match name {
         "list_connections" => list_connections(),
         "execute_command" | "run_command" => {
-            execute_command(app, state, arguments, session_id.unwrap_or_default()).await
+            execute_command(app, state, arguments, session_id.unwrap_or_default(), cancelled.unwrap_or_default()).await
         }
         "list_servers" => tools::list_servers(app, state).await,
         "read_file" | "write_file" | "list_directory" | "terminal_read" | "upload" | "download" => {
-            tools::call(app, state, name, arguments, session_id.as_deref().unwrap_or_default()).await
+            tools::call(app, state, name, arguments, session_id.as_deref().unwrap_or_default(), cancelled.unwrap_or_default()).await
         }
         other => (format!("Unknown tool: {other}"), true),
     }
@@ -1007,6 +1139,7 @@ async fn execute_command(
     state: &Arc<McpState>,
     arguments: &Value,
     session_id: String,
+    cancelled: Arc<Mutex<bool>>,
 ) -> (String, bool) {
     let config = crate::config::load();
     let command = arguments
@@ -1032,10 +1165,9 @@ async fn execute_command(
 
     let run_id = crate::paths::new_uuid();
     let started_at = now_millis();
-    let cancelled = Arc::new(Mutex::new(false));
     state.inner.lock().await.runs.insert(
         run_id.clone(),
-        ActiveRun { connection_id: connection_id.clone(), cancelled: cancelled.clone() },
+        ActiveRun { connection_id: connection_id.clone(), session_id: session_id.clone(), cancelled: cancelled.clone() },
     );
 
     push_log(

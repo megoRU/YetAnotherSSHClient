@@ -68,6 +68,7 @@ pub const MAX_SYSTEM_SECRET_BYTES: usize = 2400;
 /// Слот системного хранилища: одна запись одного секрета.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Slot {
+    OpenAiTunnel,
     /// Ключ восстановления вольта.
     RecoveryKey,
     /// Пароль сервера.
@@ -86,6 +87,7 @@ impl Slot {
     /// заново вводить ключ вручную.
     pub fn account(&self) -> String {
         match self {
+            Slot::OpenAiTunnel => "openai-mcp-tunnel".to_owned(),
             Slot::RecoveryKey => paths::KEYCHAIN_USER.to_owned(),
             Slot::Password(id) => format!("{SECRET_PREFIX}:password:{id}"),
             Slot::KeyPassphrase(id) => format!("{SECRET_PREFIX}:key-passphrase:{id}"),

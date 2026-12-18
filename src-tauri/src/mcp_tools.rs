@@ -233,6 +233,7 @@ pub(super) async fn call(
     name: &str,
     arguments: &Value,
     session_id: &str,
+    cancelled: Arc<Mutex<bool>>,
 ) -> (String, bool) {
     let config = crate::config::load();
     let target = match resolve_target(&config, arguments) {
@@ -242,11 +243,11 @@ pub(super) async fn call(
     let connection_id = target.id.clone().unwrap_or_default();
     let run_id = crate::paths::new_uuid();
     let started_at = now_millis();
-    let cancelled = Arc::new(Mutex::new(false));
     state.inner.lock().await.runs.insert(
         run_id.clone(),
         ActiveRun {
             connection_id: connection_id.clone(),
+            session_id: session_id.to_owned(),
             cancelled: cancelled.clone(),
         },
     );

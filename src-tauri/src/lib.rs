@@ -15,6 +15,7 @@ pub mod local_terminal;
 pub mod logger;
 pub mod mcp;
 pub mod mcp_danger;
+mod openai_tunnel;
 pub mod paths;
 pub mod sanitize;
 pub mod secrets;
@@ -78,6 +79,7 @@ pub fn run() {
                 let mcp_state = state.mcp.clone();
                 tauri::async_runtime::spawn(async move {
                     mcp::sync_state(&app, &mcp_state).await;
+                    openai_tunnel::initialize(&app).await;
                 });
             }
 
@@ -158,6 +160,8 @@ pub fn run() {
             commands::local_terminal_close,
             // MCP
             commands::mcp_get_status,
+            openai_tunnel::get_openai_tunnel,
+            openai_tunnel::save_openai_tunnel,
             commands::mcp_get_token,
             commands::mcp_get_logs,
             commands::mcp_set_logs_visible,

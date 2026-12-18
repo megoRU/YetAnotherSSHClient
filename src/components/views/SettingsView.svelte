@@ -12,6 +12,7 @@
         FileText,
         KeyRound,
         Activity,
+        Cable,
     } from '@lucide/svelte';
 
     import type { AppConfig, NotificationAction, NotificationType } from '../../types';
@@ -43,6 +44,7 @@
     import AboutSection from './settings/AboutSection.svelte';
 
     import McpSection from './settings/McpSection.svelte';
+    import OpenAiTunnelSection from './settings/OpenAiTunnelSection.svelte';
 
     import LogsSection from './settings/LogsSection.svelte';
 
@@ -61,6 +63,7 @@
         | 'sftp'
         | 'file-associations'
         | 'mcp'
+        | 'openai-tunnel'
         | 'shortcuts'
         | 'backup'
         | 'logs'
@@ -77,6 +80,7 @@
         'sftp',
         'file-associations',
         'mcp',
+        'openai-tunnel',
         'shortcuts',
         'backup',
         'logs',
@@ -193,6 +197,7 @@
             label: t('settings.mcpAiAgents'),
             isMcp: true,
         },
+        { id: 'openai-tunnel' as SettingsTabId, icon: { component: Cable, size: 18 }, label: t('openAiTunnel.title') },
         {
             id: 'shortcuts' as SettingsTabId,
             icon: { component: Keyboard, size: 18 },
@@ -506,6 +511,7 @@
                 />{/if}
 
             {#if activeTab === 'mcp'}<McpSection {config} {setConfig} {showNotification} />{/if}
+            {#if activeTab === 'openai-tunnel'}<OpenAiTunnelSection language={config.language} />{/if}
 
             {#if activeTab === 'shortcuts'}<ShortcutsSection {appShortcuts} {terminalShortcuts} {t} />{/if}
 
