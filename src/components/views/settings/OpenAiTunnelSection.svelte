@@ -4,7 +4,7 @@
     import type { OpenAiTunnelStatus } from '../../../ipc/mcp';
     import { createI18n, type Language } from '../../../utils/i18n';
 
-    let { language }: { language: Language } = $props();
+    let { language, onEnabledChange }: { language: Language; onEnabledChange: (enabled: boolean) => void } = $props();
     const { t } = $derived(createI18n(language));
     const fieldId = $props.id();
     const ipc = window.ipcRenderer;
@@ -32,8 +32,13 @@
         timeStyle: 'medium',
     }));
 
-    function setDraft(next: OpenAiTunnelStatus) {
+    function updateStatus(next: OpenAiTunnelStatus) {
         status = next;
+        onEnabledChange(next.enabled);
+    }
+
+    function setDraft(next: OpenAiTunnelStatus) {
+        updateStatus(next);
         tunnelId = next.tunnelId;
         apiKey = '';
         replacingKey = false;
@@ -47,7 +52,7 @@
             const next = await ipc.getOpenAiTunnel();
             if (revision !== draftRevision) return;
             if (!status) setDraft(next);
-            else status = next;
+            else updateStatus(next);
             loadError = '';
         } catch (error) {
             if (revision === draftRevision) loadError = error instanceof Error ? error.message : t('openAiTunnel.loadError');
@@ -71,7 +76,7 @@
                 autoStart: options.autoStart ?? status.autoStart,
                 forgetKey: false,
             });
-            if (toggleOnly) status = next;
+            if (toggleOnly) updateStatus(next);
             else setDraft(next);
             loadError = '';
         } catch (error) {
@@ -271,6 +276,7 @@
 
     .tunnel-input {
         width: 100%;
+        max-width: 400px;
         border: 1px solid var(--border);
         border-radius: 6px;
         padding: 8px 10px;

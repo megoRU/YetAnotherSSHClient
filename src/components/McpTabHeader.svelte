@@ -28,15 +28,7 @@
 
     const handleCopyServerContext = async (): Promise<void> => {
         const serverName = config.name || config.host;
-        const serverContext = [
-            `${t('mcp.copyContextTitle')}:`,
-            '',
-            `- ${t('mcp.copyContextName')}: \`${serverName}\``,
-            `- ${t('mcp.copyContextSsh')}: \`${config.user}@${config.host}:${config.port || 22}\``,
-            `- ${t('mcp.copyContextId')}: \`${config.id || 'unknown'}\``,
-            '',
-            t('mcp.copyContextInstruction'),
-        ].join('\n');
+        const serverContext = t('mcp.copyContextInstruction').replace('{name}', () => serverName);
 
         try {
             await writeClipboardText(serverContext);

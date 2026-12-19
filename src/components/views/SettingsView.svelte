@@ -1,4 +1,5 @@
 <script module lang="ts">
+    import { onMount } from 'svelte';
     import {
         Settings,
         Monitor,
@@ -172,6 +173,15 @@
     };
 
     const isMcpRunning = $derived(Boolean(config.mcpEnabled));
+    let isOpenAiTunnelEnabled = $state<boolean>();
+
+    onMount(() => {
+        void ipcRenderer?.getOpenAiTunnel().then(({ enabled }) => {
+            isOpenAiTunnelEnabled ??= enabled;
+        }).catch(() => {
+            // The tunnel section will retry loading its status when opened.
+        });
+    });
 
     const navItems = $derived([
         {
@@ -195,9 +205,14 @@
             id: 'mcp' as SettingsTabId,
             icon: { component: Settings, size: 18 },
             label: t('settings.mcpAiAgents'),
-            isMcp: true,
+            isEnabled: isMcpRunning,
         },
-        { id: 'openai-tunnel' as SettingsTabId, icon: { component: Cable, size: 18 }, label: t('openAiTunnel.title') },
+        {
+            id: 'openai-tunnel' as SettingsTabId,
+            icon: { component: Cable, size: 18 },
+            label: t('openAiTunnel.title'),
+            isEnabled: isOpenAiTunnelEnabled,
+        },
         {
             id: 'shortcuts' as SettingsTabId,
             icon: { component: Keyboard, size: 18 },
@@ -464,7 +479,7 @@
                 >
                     <span class="settings-sidebar-item-icon"><Icon {size} /></span>
                     <span class="settings-sidebar-item-label">{item.label}</span>
-                    {#if item.isMcp && isMcpRunning}<span
+                    {#if item.isEnabled}<span
                             style="margin-left: auto; width: 8px; height: 8px; border-radius: 50%; background-color: #2ea44f; flex-shrink: 0"
                         ></span>{/if}
                     {#if item.id === 'about' && updateChecker.isUpdateAvailable}<span
@@ -511,7 +526,10 @@
                 />{/if}
 
             {#if activeTab === 'mcp'}<McpSection {config} {setConfig} {showNotification} />{/if}
-            {#if activeTab === 'openai-tunnel'}<OpenAiTunnelSection language={config.language} />{/if}
+            {#if activeTab === 'openai-tunnel'}<OpenAiTunnelSection
+                    language={config.language}
+                    onEnabledChange={(enabled) => (isOpenAiTunnelEnabled = enabled)}
+                />{/if}
 
             {#if activeTab === 'shortcuts'}<ShortcutsSection {appShortcuts} {terminalShortcuts} {t} />{/if}
 

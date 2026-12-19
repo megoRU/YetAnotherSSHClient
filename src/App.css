@@ -1111,6 +1111,10 @@ input[type=number] {
     min-width: 0;
 }
 
+.server-card.standard .server-card-info {
+    align-self: stretch;
+}
+
 .server-card-meta-container {
     display: flex;
     align-items: center;

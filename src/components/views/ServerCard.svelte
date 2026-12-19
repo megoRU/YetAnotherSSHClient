@@ -52,6 +52,7 @@
     <div class="server-card-info">
         <div
             class="text-card-title"
+            title={fav.name || fav.host}
             style={inlineStyle({
                 marginBottom: isCompact ? '0px' : isMedium ? '4px' : '8px',
                 whiteSpace: 'nowrap',
