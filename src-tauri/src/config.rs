@@ -54,6 +54,8 @@ pub struct EncryptionInfo {
 pub struct SshConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category_id: Option<String>,
     pub name: String,
     pub user: String,
     pub host: String,
@@ -194,6 +196,14 @@ impl UpdaterConfig {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ServerCategory {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub collapsed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[serde(default)]
 pub struct AppConfig {
@@ -282,6 +292,9 @@ pub struct AppConfig {
     /// Служебные метки автообновления.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updater: Option<UpdaterConfig>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub server_categories: Vec<ServerCategory>,
+    pub uncategorized_collapsed: bool,
     // Правило проекта: favorites всегда последнее поле.
     pub favorites: Vec<SshConfig>,
 }
@@ -341,6 +354,8 @@ pub fn default_config() -> AppConfig {
         client_id: String::new(),
         telemetry_enabled: true,
         updater: None,
+        server_categories: Vec::new(),
+        uncategorized_collapsed: false,
         favorites: Vec::new(),
     }
 }

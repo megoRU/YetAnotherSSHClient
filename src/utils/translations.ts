@@ -48,6 +48,19 @@ const openAiTunnelRu = {
     uploadNetworkError: 'Сетевой сбой при отправке ответа MCP.',
 };
 
+const categoriesRu = {
+    category: 'Категория',
+    newCategory: 'Новая категория',
+    categoryName: 'Название категории',
+    renameCategory: 'Переименовать категорию',
+    deleteCategory: 'Удалить категорию',
+    confirmDelete: 'Удалить категорию «{name}»? Все серверы из неё останутся в разделе «Без категории».',
+    duplicateCategory: 'Категория с таким названием уже есть',
+    uncategorized: 'Без категории',
+    dropHere: 'Перетащите сюда сервер',
+    noResults: 'Серверы не найдены',
+};
+
 export const translations = {
     ru: {
         openAiTunnel: openAiTunnelRu,
@@ -98,6 +111,7 @@ export const translations = {
             server: 'Сервер',
             servers: 'Сервера',
             addServer: 'Добавить сервер',
+            ...categoriesRu,
             ssh: 'ssh',
         },
         connection: {
@@ -758,6 +772,16 @@ export const translations = {
             server: 'Server',
             servers: 'Servers',
             addServer: 'Add server',
+            category: 'Category',
+            newCategory: 'New category',
+            categoryName: 'Category name',
+            renameCategory: 'Rename category',
+            deleteCategory: 'Delete category',
+            confirmDelete: 'Delete “{name}”? All its servers will stay in “Uncategorized”.',
+            duplicateCategory: 'A category with this name already exists',
+            uncategorized: 'Uncategorized',
+            dropHere: 'Drag a server here',
+            noResults: 'No servers found',
             ssh: 'ssh',
         },
         connection: {
@@ -1372,6 +1396,7 @@ export const translations = {
             server: 'ЭВМ',
             servers: 'Список ЭВМ',
             addServer: 'Добавить ЭВМ',
+            ...categoriesRu,
             ssh: 'ssh',
         },
         connection: {

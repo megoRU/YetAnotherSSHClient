@@ -1,142 +1,140 @@
+import { onDestroy } from 'svelte';
 import type { SSHConfig } from '../types';
+import type { ElementEvent, RefObject } from '../utils/dom';
+import type { ServerDrop } from '../utils/serverGroups';
 
-import { onMount, untrack } from 'svelte';
+// В сетке все строки одинаковой высоты. Граница между ячейками проходит
+// посередине зазора, свободная часть последней строки ведёт в конец списка.
+function locateDrop(container: HTMLElement, x: number, y: number): ServerDrop | null {
+    const group = document.elementFromPoint(x, y)?.closest<HTMLElement>('[data-server-group]');
+    if (!group || !container.contains(group)) return null;
+    const groupId = group.dataset.serverGroup ?? '';
+    const grid = group.querySelector<HTMLElement>('[data-server-grid]');
+    const first = grid?.firstElementChild;
+    const count = Number(group.dataset.count);
+    if (!grid || !first) return { groupId, index: count, header: true };
 
-import { type ElementEvent, type RefObject } from '../utils/dom';
+    const bounds = grid.getBoundingClientRect();
+    const cell = first.getBoundingClientRect();
+    const style = getComputedStyle(grid);
+    const gapX = parseFloat(style.columnGap);
+    const gapY = parseFloat(style.rowGap);
+    const columns = Math.max(1, Math.round((bounds.width + gapX) / (cell.width + gapX)));
+    const column = Math.floor((x - bounds.left + gapX / 2) / (cell.width + gapX));
+    const row = Math.floor((y - bounds.top + gapY / 2) / (cell.height + gapY));
+    if (row < 0 && group.querySelector('[data-group-header]')) {
+        return { groupId, index: count, header: true };
+    }
+    const index = Math.max(0, row) * columns + Math.max(0, Math.min(columns - 1, column));
+    const full = count > 0 && count % columns === 0;
+    return { groupId, index: Math.min(index, count), header: !!groupId && full && index >= count };
+}
 
-export function useServerReorder(
-    getFavorites: () => SSHConfig[],
-    onReorder: (source: SSHConfig, target: SSHConfig) => void,
-) {
+export function useServerReorder(onReorder: (source: SSHConfig, target: ServerDrop) => void) {
     const containerRef: RefObject<HTMLDivElement | null> = { current: null };
-    const favoritesRef = { current: getFavorites() };
-    const onReorderRef = { current: onReorder };
-    const cleanupRef: RefObject<(() => void) | null> = { current: null };
-    const suppressClickRef = { current: false };
+    let preview = $state.raw<{ source: SSHConfig; target: ServerDrop | null } | null>(null);
+    let cancelDrag: (() => void) | null = null;
+    let suppressClick = false;
 
-    $effect(() => {
-        void [getFavorites(), onReorder];
-        return untrack(() => {
-            favoritesRef.current = getFavorites();
-            onReorderRef.current = onReorder;
-        });
-    });
-
-    onMount(() => () => cleanupRef.current?.());
+    onDestroy(() => cancelDrag?.());
 
     const startDrag = (event: ElementEvent<PointerEvent, HTMLDivElement>, source: SSHConfig) => {
         if (event.button !== 0 || !event.isPrimary || event.pointerType === 'touch') return;
         if (event.target instanceof Element && event.target.closest('button, a, input')) return;
-        cleanupRef.current?.();
+        cancelDrag?.();
 
         const card = event.currentTarget;
-        const scrollContainer = containerRef.current;
-        if (!scrollContainer) return;
-        const container = scrollContainer;
-        const pointerId = event.pointerId;
-        const startX = event.clientX;
-        const startY = event.clientY;
-        const startScrollTop = container.scrollTop;
-        const maxScrollTop = Math.max(0, container.scrollHeight - container.clientHeight);
-        const previousTransform = card.style.transform;
-        const previousZIndex = card.style.zIndex;
-        const previousPointerEvents = card.style.pointerEvents;
+        const container = containerRef.current;
+        if (!container) return;
+        const { pointerId, clientX: startX, clientY: startY } = event;
         let x = startX;
         let y = startY;
-        let dragging = false;
+        let ghost: HTMLElement | null = null;
         let frameId = 0;
-        let targetCard: HTMLElement | null = null;
-        let target: SSHConfig | undefined;
 
         const updateTarget = () => {
-            const element = document.elementFromPoint(x, y)?.closest<HTMLElement>('[data-server-index]') ?? null;
-            const nextCard = element && element !== card && container.contains(element) ? element : null;
-            if (targetCard !== nextCard) {
-                targetCard?.classList.remove('server-reorder-target');
-                nextCard?.classList.add('server-reorder-target');
-                targetCard = nextCard;
+            const target = locateDrop(container, x, y);
+            if (!preview || preview.target?.groupId !== target?.groupId ||
+                preview.target?.index !== target?.index || preview.target?.header !== target?.header) {
+                preview = { source, target };
             }
-            target = nextCard ? favoritesRef.current[Number(nextCard.dataset.serverIndex)] : undefined;
         };
 
         const renderDrag = () => {
+            if (!ghost) return;
+            ghost.style.transform = `translate3d(${x - startX}px, ${y - startY}px, 0) scale(0.94)`;
             const bounds = container.getBoundingClientRect();
+            const top = container.scrollTop;
             if (x >= bounds.left && x <= bounds.right && y >= bounds.top && y <= bounds.bottom) {
                 const edge = Math.min(48, bounds.height / 4);
-                if (y < bounds.top + edge)
-                    container.scrollTop = Math.max(
-                        0,
-                        container.scrollTop - Math.ceil((bounds.top + edge - y) / 4),
-                    );
-                else if (y > bounds.bottom - edge)
-                    container.scrollTop = Math.min(
-                        maxScrollTop,
-                        container.scrollTop + Math.ceil((y - bounds.bottom + edge) / 4),
-                    );
+                if (y < bounds.top + edge) container.scrollTop -= Math.ceil((bounds.top + edge - y) / 4);
+                else if (y > bounds.bottom - edge) container.scrollTop += Math.ceil((y - bounds.bottom + edge) / 4);
             }
-            card.style.transform = `translate(${x - startX}px, ${y - startY + container.scrollTop - startScrollTop}px)`;
             updateTarget();
-            frameId = window.requestAnimationFrame(renderDrag);
+            frameId = top !== container.scrollTop ? requestAnimationFrame(renderDrag) : 0;
+        };
+
+        const scheduleFrame = () => {
+            if (ghost && !frameId) frameId = requestAnimationFrame(renderDrag);
         };
 
         const cleanup = () => {
-            window.cancelAnimationFrame(frameId);
+            cancelAnimationFrame(frameId);
             window.removeEventListener('pointermove', handleMove);
             window.removeEventListener('pointerup', handleUp);
             window.removeEventListener('pointercancel', handleCancel);
             window.removeEventListener('keydown', handleKeyDown);
-            window.removeEventListener('blur', handleCancel);
-            card.removeEventListener('lostpointercapture', handleCancel);
-            if (card.hasPointerCapture(pointerId)) card.releasePointerCapture(pointerId);
-            card.style.transform = previousTransform;
-            card.style.zIndex = previousZIndex;
-            card.style.pointerEvents = previousPointerEvents;
-            card.classList.remove('server-reorder-dragging');
+            window.removeEventListener('blur', cleanup);
+            container.removeEventListener('scroll', scheduleFrame);
+            container.removeEventListener('lostpointercapture', handleCancel);
+            if (container.hasPointerCapture(pointerId)) container.releasePointerCapture(pointerId);
+            ghost?.remove();
             container.classList.remove('server-reordering');
-            targetCard?.classList.remove('server-reorder-target');
-            cleanupRef.current = null;
+            preview = null;
+            cancelDrag = null;
         };
 
         function handleMove(move: PointerEvent) {
             if (move.pointerId !== pointerId) return;
-            if (!card.isConnected) {
-                cleanup();
-                return;
-            }
-            if ((move.buttons & 1) === 0) {
-                cleanup();
-                return;
-            }
+            if (!(move.buttons & 1)) return cleanup();
             x = move.clientX;
             y = move.clientY;
-            if (!dragging && Math.hypot(x - startX, y - startY) >= 6) {
-                dragging = true;
-                suppressClickRef.current = true;
-                card.setPointerCapture(pointerId);
-                card.classList.add('server-reorder-dragging');
+            if (!ghost) {
+                if (Math.hypot(x - startX, y - startY) < 6) return;
+                if (!card.isConnected || !container) return cleanup();
+                // Карточка может сменить секцию или уступить место пунктиру.
+                // Захват остаётся у постоянного контейнера до отпускания кнопки.
+                container.setPointerCapture(pointerId);
+                suppressClick = true;
+                const rect = card.getBoundingClientRect();
+                ghost = card.cloneNode(true) as HTMLElement;
+                ghost.inert = true;
+                ghost.classList.add('server-reorder-dragging');
+                Object.assign(ghost.style, {
+                    left: `${rect.left}px`, top: `${rect.top}px`,
+                    width: `${rect.width}px`, height: `${rect.height}px`,
+                });
+                document.body.appendChild(ghost);
                 container.classList.add('server-reordering');
-                card.style.zIndex = '10';
-                card.style.pointerEvents = 'none';
-                renderDrag();
             }
-            if (dragging) move.preventDefault();
+            move.preventDefault();
+            scheduleFrame();
         }
 
         function handleUp(up: PointerEvent) {
             if (up.pointerId !== pointerId) return;
-            if (dragging) {
+            if (ghost) {
                 x = up.clientX;
                 y = up.clientY;
                 updateTarget();
             }
-            const destination = dragging ? target : undefined;
+            const destination = preview?.target;
             cleanup();
-            if (destination) onReorderRef.current(source, destination);
+            if (destination) onReorder(source, destination);
         }
 
-        function handleCancel(cancel: Event) {
-            if (cancel instanceof PointerEvent && cancel.pointerId !== pointerId) return;
-            cleanup();
+        function handleCancel(cancel: PointerEvent) {
+            if (cancel.pointerId === pointerId) cleanup();
         }
 
         function handleKeyDown(key: KeyboardEvent) {
@@ -150,26 +148,25 @@ export function useServerReorder(
         window.addEventListener('pointerup', handleUp);
         window.addEventListener('pointercancel', handleCancel);
         window.addEventListener('keydown', handleKeyDown);
-        window.addEventListener('blur', handleCancel);
-        card.addEventListener('lostpointercapture', handleCancel);
-        cleanupRef.current = cleanup;
-    };
-
-    const resetClickSuppression = () => {
-        if (!cleanupRef.current) suppressClickRef.current = false;
-    };
-    const suppressDragClick = (event: ElementEvent<MouseEvent, HTMLDivElement>) => {
-        if (suppressClickRef.current && event.detail !== 0) {
-            event.preventDefault();
-            event.stopPropagation();
-            suppressClickRef.current = false;
-        }
+        window.addEventListener('blur', cleanup);
+        container.addEventListener('scroll', scheduleFrame);
+        container.addEventListener('lostpointercapture', handleCancel);
+        cancelDrag = cleanup;
     };
 
     return {
         containerRef,
         startDrag,
-        resetClickSuppression,
-        suppressDragClick,
+        get preview() { return preview; },
+        resetClickSuppression() {
+            if (!cancelDrag) suppressClick = false;
+        },
+        suppressDragClick(event: MouseEvent) {
+            if (suppressClick && event.detail !== 0) {
+                event.preventDefault();
+                event.stopPropagation();
+                suppressClick = false;
+            }
+        },
     };
 }

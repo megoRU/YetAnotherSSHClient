@@ -9,16 +9,17 @@
 
     interface ServerCardProps {
         fav: SSHConfig;
+        placeholder: boolean;
+        moving: boolean;
         size: 'standard' | 'compact' | 'medium';
         onClick: () => void;
         onContextMenu: (e: MouseEvent) => void;
-        index: number;
         onPointerDown: (e: ElementEvent<PointerEvent, HTMLDivElement>) => void;
     }
 </script>
 
 <script lang="ts">
-    let { fav, size, onClick, onContextMenu, index, onPointerDown }: ServerCardProps = $props();
+    let { fav, size, placeholder, moving, onClick, onContextMenu, onPointerDown }: ServerCardProps = $props();
 
     const isCompact = $derived(size === 'compact');
 
@@ -29,13 +30,14 @@
 
 <div
     class={`server-card ${size}`}
+    class:server-placeholder={placeholder}
+    class:server-moving={moving}
     onclick={onClick}
     oncontextmenu={onContextMenu}
     onpointerdown={onPointerDown}
     role="button"
     tabindex={0}
     onkeydown={(event) => activateOnKeydown(event, onClick)}
-    data-server-index={index}
 >
     <div class={`server-card-icon-container ${size}`}>
         {#if fav.osPrettyName}<img
@@ -52,7 +54,6 @@
     <div class="server-card-info">
         <div
             class="text-card-title"
-            title={fav.name || fav.host}
             style={inlineStyle({
                 marginBottom: isCompact ? '0px' : isMedium ? '4px' : '8px',
                 whiteSpace: 'nowrap',
