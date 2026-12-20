@@ -51,6 +51,9 @@ const TELEMETRY_DELAY: Duration = Duration::from_secs(3);
 /// в 2 секунды достаточно и для Linux/WebKitGTK.
 const RENDERER_READY_FALLBACK_DELAY: Duration = Duration::from_secs(2);
 
+/// Общий предел ожидания при выходе, в том числе при обрыве сети.
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// Запуск приложения.
 pub fn run() {
     logger::init(env!("CARGO_PKG_VERSION"));
@@ -179,15 +182,40 @@ pub fn run() {
         ])
         .build(tauri::generate_context!())
         .expect("error while building Tauri application")
-        .run(|app, event| {
+        .run(|app, event| match event {
             // Задачи, которые не должны конкурировать с первым рендером.
-            if let tauri::RunEvent::Ready = event {
+            tauri::RunEvent::Ready => {
                 let handle = app.clone();
                 tauri::async_runtime::spawn(async move {
                     start_post_show_tasks(handle).await;
                 });
             }
+            tauri::RunEvent::Exit => shutdown(app),
+            _ => {}
         });
+}
+
+/// В Exit решение о выходе уже принято. Tauri завершит процесс сразу после
+/// возврата из обработчика, поэтому здесь нужно дождаться фоновых задач.
+fn shutdown(app: &tauri::AppHandle) {
+    #[cfg(windows)]
+    mcp::stdio::notify_app_exit();
+
+    let state = app.state::<AppState>();
+    tauri::async_runtime::block_on(async {
+        let cleanup = async {
+            tokio::join!(
+                openai_tunnel::shutdown(&state.openai_tunnel),
+                mcp::stop(app, &state.mcp, mcp::StopReason::AppExit),
+                state.local_terminals.close_all(),
+                state.terminals.cleanup_all(),
+                state.sftp.close_all(),
+            );
+        };
+        if tokio::time::timeout(SHUTDOWN_TIMEOUT, cleanup).await.is_err() {
+            logger::warn("System", "Timed out waiting for session cleanup on exit");
+        }
+    });
 }
 
 /// Задачи, которые не должны конкурировать с первым рендером.

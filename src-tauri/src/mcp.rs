@@ -228,11 +228,15 @@ struct Inner {
     logs: HashMap<String, Vec<LogItem>>,
 }
 
+struct RunningServer {
+    shutdown: oneshot::Sender<()>,
+    task: tauri::async_runtime::JoinHandle<()>,
+}
+
 /// Состояние MCP-сервера.
 pub struct McpState {
     inner: Mutex<Inner>,
-    /// Отправитель `axum::serve`, чтобы остановить сервер.
-    shutdown: Mutex<Option<oneshot::Sender<()>>>,
+    server: Mutex<Option<RunningServer>>,
     /// SSH-соединения для MCP-команд, по одному на сохранённый сервер.
     /// Mutex удерживается во время подключения, чтобы параллельные команды
     /// не создавали несколько SSH-сессий для одного сервера.
@@ -244,7 +248,7 @@ impl McpState {
     pub fn new() -> Self {
         McpState {
             inner: Mutex::new(Inner::default()),
-            shutdown: Mutex::new(None),
+            server: Mutex::new(None),
             helper_connections: Mutex::new(HashMap::new()),
             terminal_reads: Mutex::new(HashMap::new()),
         }
@@ -407,7 +411,7 @@ pub async fn start(app: &AppHandle, state: &Arc<McpState>) -> bool {
             return true;
         }
     }
-    stop(app, state, false).await;
+    stop(app, state, StopReason::Restart).await;
 
     set_state(state, ServerState::Starting, None, config.mcp_port).await;
     broadcast_status(app, state).await;
@@ -443,44 +447,65 @@ pub async fn start(app: &AppHandle, state: &Arc<McpState>) -> bool {
         }
     };
 
-    let app_handle = app.clone();
-    let state_handle = state.clone();
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
-    *state.shutdown.lock().await = Some(shutdown_tx);
 
     let router = axum::Router::new()
         .route("/mcp", axum::routing::post(handle_mcp).get(reject_sse_get).delete(reject_sse_get))
-        .with_state(McpContext { app: app_handle, state: state_handle, tunnel_scope: None });
+        .with_state(McpContext { app: app.clone(), state: state.clone(), tunnel_scope: None });
 
-    let server = axum::serve(listener, router).with_graceful_shutdown(async {
-        let _ = shutdown_rx.await;
+    let app_handle = app.clone();
+    let state_handle = state.clone();
+    let server = axum::serve(listener, router).with_graceful_shutdown(async move {
+        // Таймер принадлежит этому запуску сервера и не переживает его остановку.
+        tokio::select! {
+            _ = shutdown_rx => {}
+            _ = watch_inactivity(&app_handle, &state_handle) => {}
+        }
     });
 
     logger::info("MCP", &format!("Server listening on http://{address}/mcp"));
 
-    tauri::async_runtime::spawn(async move {
+    let task = tauri::async_runtime::spawn(async move {
         if let Err(err) = server.await {
             logger::error("MCP", &format!("Server error: {err}"));
         }
     });
+    *state.server.lock().await = Some(RunningServer {
+        shutdown: shutdown_tx,
+        task,
+    });
 
     set_state(state, ServerState::Running, None, config.mcp_port).await;
     state.inner.lock().await.listen_address = config.mcp_listen_address.clone();
-    spawn_inactivity_watch(app, state);
     broadcast_status(app, state).await;
     true
 }
 
-/// Останавливает сервер.
-pub async fn stop(app: &AppHandle, state: &Arc<McpState>, broadcast: bool) {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum StopReason {
+    Disable,
+    Restart,
+    AppExit,
+}
+
+/// При выходе из приложения сразу прекращаем приём запросов. Ожидание
+/// ответов Axum зависит в том числе от клиентов, не приславших тело целиком.
+pub async fn stop(app: &AppHandle, state: &Arc<McpState>, reason: StopReason) {
+    let broadcast = reason == StopReason::Disable;
     set_state(state, ServerState::Stopping, None, 0).await;
     if broadcast {
         broadcast_status(app, state).await;
     }
 
-    if let Some(shutdown) = state.shutdown.lock().await.take() {
-        let _ = shutdown.send(());
-    }
+    let server_task = state.server.lock().await.take().and_then(|server| {
+        let _ = server.shutdown.send(());
+        if reason == StopReason::AppExit {
+            server.task.abort();
+            None
+        } else {
+            Some(server.task)
+        }
+    });
 
     {
         let mut inner = state.inner.lock().await;
@@ -495,9 +520,25 @@ pub async fn stop(app: &AppHandle, state: &Arc<McpState>, broadcast: bool) {
 
     state.terminal_reads.lock().await.clear();
 
-    let connections = std::mem::take(&mut *state.helper_connections.lock().await);
+    // Запрос MCP может удерживать этот мьютекс на протяжении SSH-подключения.
+    // При выходе закрываем доступные соединения без ожидания сети под мьютексом.
+    let connections = match reason {
+        StopReason::AppExit => state.helper_connections.try_lock().ok(),
+        _ => Some(state.helper_connections.lock().await),
+    };
+    let connections = connections
+        .map(|mut guard| std::mem::take(&mut *guard))
+        .unwrap_or_default();
     for (_, connection) in connections {
         connection.disconnect("MCP server stopped").await;
+    }
+
+    // При отключении и перезапуске даём текущим запросам время на ответ.
+    if let Some(mut task) = server_task {
+        if tokio::time::timeout(Duration::from_secs(1), &mut task).await.is_err() {
+            task.abort();
+            logger::warn("MCP", "Timed out waiting for HTTP requests to finish");
+        }
     }
 
     set_state(state, ServerState::Disabled, None, 0).await;
@@ -511,7 +552,7 @@ pub async fn sync_state(app: &AppHandle, state: &Arc<McpState>) {
     if crate::config::load().mcp_enabled {
         start(app, state).await;
     } else {
-        stop(app, state, true).await;
+        stop(app, state, StopReason::Disable).await;
     }
 }
 
@@ -525,25 +566,21 @@ async fn set_state(state: &Arc<McpState>, server_state: ServerState, error: Opti
 }
 
 /// Таймер простоя: забывает агентов, которые не обращались дольше получаса.
-fn spawn_inactivity_watch(app: &AppHandle, state: &Arc<McpState>) {
-    let app = app.clone();
-    let state = state.clone();
-    tauri::async_runtime::spawn(async move {
-        loop {
-            tokio::time::sleep(Duration::from_secs(60)).await;
-            let expired = {
-                let mut inner = state.inner.lock().await;
-                let before = inner.sessions.len();
-                inner
-                    .sessions
-                    .retain(|_, session| session.last_activity.elapsed() < SESSION_INACTIVITY_TIMEOUT);
-                inner.sessions.len() != before
-            };
-            if expired {
-                broadcast_status(&app, &state).await;
-            }
+async fn watch_inactivity(app: &AppHandle, state: &Arc<McpState>) {
+    loop {
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        let expired = {
+            let mut inner = state.inner.lock().await;
+            let before = inner.sessions.len();
+            inner
+                .sessions
+                .retain(|_, session| session.last_activity.elapsed() < SESSION_INACTIVITY_TIMEOUT);
+            inner.sessions.len() != before
+        };
+        if expired {
+            broadcast_status(app, state).await;
         }
-    });
+    }
 }
 
 /// Генерация нового токена (`mcp-regenerate-token`).

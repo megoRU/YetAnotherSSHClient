@@ -15,6 +15,11 @@ use tokio::time::{Instant, sleep};
 
 use super::{error_response, initialize_result, protocol_version, success_response, tools_list};
 
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+pub(crate) use windows::notify_app_exit;
+
 const SESSION_HEADER: &str = "mcp-session-id";
 const START_TIMEOUT: Duration = Duration::from_secs(20);
 const SERVER_UNAVAILABLE: &str =
@@ -173,8 +178,27 @@ fn launch_app() -> std::io::Result<()> {
 }
 
 /// В этом режиме stdout зарезервирован для ответов JSON-RPC.
-#[tokio::main(flavor = "current_thread")]
-pub async fn run() {
+pub fn run() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("failed to start MCP runtime");
+    runtime.block_on(async {
+        #[cfg(windows)]
+        tokio::select! {
+            biased;
+            _ = windows::wait_for_app_exit() => {}
+            _ = serve() => {}
+        }
+        #[cfg(not(windows))]
+        serve().await;
+    });
+    // У агента может оставаться открытым stdin. Блокирующее чтение Tokio
+    // нельзя отменить, а обычный Drop runtime ждал бы его даже после выхода GUI.
+    runtime.shutdown_background();
+}
+
+async fn serve() {
     let Ok(client) = Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
