@@ -65,6 +65,15 @@ struct Worker {
     task: tauri::async_runtime::JoinHandle<()>,
 }
 
+impl Settings {
+    async fn stop_worker(&mut self) {
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.stop.send(());
+            let _ = worker.task.await;
+        }
+    }
+}
+
 #[derive(Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct LogEntry {
@@ -141,6 +150,10 @@ pub(crate) async fn initialize(app: &AppHandle) {
     let _ = load_profile(app, &state, &mut settings).await;
 }
 
+pub(crate) async fn shutdown(state: &TunnelState) {
+    state.settings.lock().await.stop_worker().await;
+}
+
 #[tauri::command]
 pub(crate) async fn get_openai_tunnel(
     app: AppHandle,
@@ -207,10 +220,7 @@ pub(crate) async fn save_openai_tunnel(
         .as_ref()
         .is_none_or(|old| old.tunnel_id != profile.tunnel_id || old.api_key != profile.api_key);
     if !enabled || credentials_changed {
-        if let Some(worker) = settings.worker.take() {
-            let _ = worker.stop.send(());
-            let _ = worker.task.await;
-        }
+        settings.stop_worker().await;
     }
     settings.profile = Some(profile);
     if enabled {
