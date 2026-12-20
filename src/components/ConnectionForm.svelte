@@ -62,6 +62,15 @@
 
     let saveToFavorites = $state.raw(true);
 
+    // Пока форма открыта, сервер можно перенести из другой вкладки.
+    // Явный выбор в форме имеет приоритет над сохранённой категорией.
+    let categoryChoice = $state<string>();
+    const categoryId = $derived.by(() => {
+        const saved = config.id && appConfig?.favorites.find((server) => server.id === config.id);
+        const id = categoryChoice ?? (saved ? saved.categoryId : config.categoryId);
+        return appConfig?.serverCategories?.some((category) => category.id === id) ? id : undefined;
+    });
+
     let activeSection = $state.raw<ConnectionFormSection>('connection');
     function setActiveSection(next: SetStateAction<ConnectionFormSection>) {
         activeSection = typeof next === 'function' ? next(activeSection) : next;
@@ -216,7 +225,7 @@
         }
         setConfig(prepared.config);
         privateKeyInput.clearKeyDraft();
-        onConnect(prepared.config, saveToFavorites);
+        onConnect({ ...prepared.config, categoryId }, saveToFavorites);
     };
 
     const handleSaveOnly = async (e: MouseEvent) => {
@@ -232,7 +241,7 @@
         setConfig(prepared.config);
         privateKeyInput.clearKeyDraft();
         isSubmitting = false;
-        onSave(prepared.config);
+        onSave({ ...prepared.config, categoryId });
         if (onClose) onClose();
     };
 </script>
@@ -292,6 +301,22 @@
                             style="width: 100%; padding: 10px"
                         />
                     </div>
+
+                    {#if appConfig?.serverCategories?.length}
+                        <div class="settings-row" style="padding: 8px 0">
+                            <label for={fieldId + '-category'}>{t('home.category')}</label>
+                            <CustomSelect
+                                id={fieldId + '-category'}
+                                value={categoryId || ''}
+                                onChange={(value) => categoryChoice = value}
+                                options={[
+                                    { value: '', label: t('home.uncategorized') },
+                                    ...appConfig.serverCategories.map(({ id, name }) => ({ value: id, label: name })),
+                                ]}
+                                style={{ width: 'min(60%, 280px)' }}
+                            />
+                        </div>
+                    {/if}
 
                     <!-- Single horizontal row for Host, Port, and User -->
                     <div

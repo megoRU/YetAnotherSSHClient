@@ -2,6 +2,7 @@ import type { Language } from './utils/translations';
 
 export interface SSHConfig {
     id?: string;
+    categoryId?: string;
     name: string;
     user: string;
     host: string;
@@ -47,6 +48,12 @@ export interface EncryptedSecret {
     iv: string;
     tag: string;
     data: string;
+}
+
+export interface ServerCategory {
+    id: string;
+    name: string;
+    collapsed: boolean;
 }
 
 export interface AppConfig {
@@ -123,6 +130,8 @@ export interface AppConfig {
      * обновление не должно выключать её молча.
      */
     telemetryEnabled?: boolean;
+    serverCategories?: ServerCategory[];
+    uncategorizedCollapsed?: boolean;
     favorites: SSHConfig[];
 }
 
@@ -406,4 +415,4 @@ export interface McpRunEndLog extends McpLogItemBase {
 
 export type McpLogItem = McpRunStartLog | McpToolCallLog | McpToolResultLog | McpRunEndLog;
 
-export const VERSION = '4.6.9';
+export const VERSION = '4.7.0';

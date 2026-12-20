@@ -993,8 +993,12 @@ input[type=number] {
 }
 
 .server-card.server-reorder-dragging {
+    position: fixed;
+    z-index: 1000;
+    pointer-events: none;
+    will-change: transform;
     cursor: grabbing;
-    opacity: 0.85;
+    opacity: 0.72;
     box-shadow: 0 12px 32px rgba(0, 0, 0, 0.25);
 }
 
@@ -1007,10 +1011,19 @@ input[type=number] {
     cursor: grabbing !important;
 }
 
-.server-card.server-reorder-target {
-    outline: 2px solid var(--accent);
-    outline-offset: 2px;
-    background: var(--hover-surface);
+.server-card.server-moving:not(.server-placeholder) {
+    opacity: 0.3;
+}
+
+.server-card.server-placeholder {
+    outline: 2px dashed var(--accent);
+    outline-offset: -2px;
+    background: color-mix(in srgb, var(--accent) 10%, transparent);
+    box-shadow: none;
+}
+
+.server-card.server-placeholder > * {
+    visibility: hidden;
 }
 
 .server-card .card-menu-btn {
