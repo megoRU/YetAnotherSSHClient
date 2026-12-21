@@ -17,6 +17,7 @@
     } from '@lucide/svelte';
 
     import ContextMenu from './layout/ContextMenu.svelte';
+    import ServerMonitor from './ServerMonitor.svelte';
 
     import SftpToolbar from './sftp/SftpToolbar.svelte';
 
@@ -179,6 +180,7 @@
         id: string;
         config: SSHConfig;
         visible?: boolean;
+        monitoring?: boolean;
         onEditConfig?: (config: SSHConfig) => void;
         onClose?: () => void;
         appConfig?: AppConfig;
@@ -192,6 +194,7 @@
         id,
         config,
         visible,
+        monitoring,
         onEditConfig,
         onClose,
         appConfig,
@@ -1219,12 +1222,12 @@
     const primaryRed = 'var(--primary-color)';
 </script>
 
-{#if fingerprint.challenge}<div
+<div style="flex-direction: column; height: 100%" style:display={visible ? 'flex' : 'none'}>
+    {#if fingerprint.challenge}<div
         style={inlineStyle({
             position: 'relative',
             width: '100%',
             height: '100%',
-            display: visible ? 'block' : 'none',
             // Фон совпадает с фоном вкладки: показывается только окно, и
             // под ним не должно просвечивать содержимое браузера файлов.
             background: 'var(--bg-color)',
@@ -1283,9 +1286,10 @@
             selection.setLastSelectedIndex(-1);
         }}
         style={inlineStyle({
-            display: visible ? 'flex' : 'none',
+            display: 'flex',
             flexDirection: 'row',
-            height: '100%',
+            flex: '1',
+            minHeight: 0,
             width: '100%',
             background: 'var(--bg-color)',
             color: 'var(--text-color)',
@@ -1845,4 +1849,9 @@
                 }
             }}
         />
-    </div>{/if}
+    </div>
+        {#if monitoring && visible && connection.isConnected && !connection.isFailed}
+            <ServerMonitor {id} language={appConfig?.language ?? 'ru'} />
+        {/if}
+    {/if}
+</div>

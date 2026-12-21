@@ -67,6 +67,17 @@ import type {
     VaultUnlockResult
 } from './vault.js'
 
+export interface MonitorSample {
+    total: number;
+    idle: number;
+    ram: number;
+    available: number;
+    rx: number;
+    tx: number;
+    uptime: number;
+    disk: { used: number; total: number; percent: number } | null;
+}
+
 /** API, доступное в рендерере как `window.ipcRenderer`. */
 export interface IpcRendererApi {
     getPathForFile: (file: File) => string;
@@ -127,6 +138,7 @@ export interface IpcRendererApi {
     sshAuthResponse: (payload: SshAuthResponse) => void;
     sshInput: (payload: SshInputPayload) => void;
     sshResize: (payload: SshResizePayload) => void;
+    sshMonitor: (id: string) => Promise<MonitorSample | null>;
     sshGetOSInfo: (id: string) => void;
     sshClose: (id: string) => void;
     /**
