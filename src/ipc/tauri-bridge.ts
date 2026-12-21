@@ -294,6 +294,7 @@ const api: IpcRendererApi = {
     sshResize: (payload: SshResizePayload) => {
         void invoke<void>('ssh_resize', { payload })
     },
+    sshMonitor: (id: string) => invoke('ssh_monitor', { id }),
     sshGetOSInfo: (id: string) => {
         void invoke<void>('ssh_get_os_info', { id })
     },

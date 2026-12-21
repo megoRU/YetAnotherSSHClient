@@ -375,6 +375,10 @@ impl SftpManager {
         })
     }
 
+    pub(crate) async fn monitor_connection(&self, id: &str) -> Option<Connection> {
+        Some(self.sessions.lock().await.get(id)?.connection.clone())
+    }
+
     /// Сессионный канал вкладки (кэшированный).
     pub async fn session(&self, id: &str) -> Option<SftpSessionEntry> {
         self.sessions.lock().await.get(id).cloned()

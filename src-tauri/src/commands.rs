@@ -26,7 +26,7 @@ use crate::local_terminal::default_shell;
 use crate::mcp;
 use crate::paths;
 use crate::sftp;
-use crate::ssh::registry::AuthResponse;
+use crate::ssh::registry::{AuthResponse, MonitorSample};
 use crate::state::AppState;
 use crate::updates;
 use crate::vault;
@@ -1032,6 +1032,18 @@ pub struct SshResizePayload {
 pub async fn ssh_resize(state: State<'_, AppState>, payload: SshResizePayload) -> AppResult<()> {
     state.terminals.resize(&payload.id, payload.cols, payload.rows).await;
     Ok(())
+}
+
+#[tauri::command]
+pub async fn ssh_monitor(state: State<'_, AppState>, id: String) -> AppResult<Option<MonitorSample>> {
+    let connection = if let Some(connection) = state.terminals.monitor_connection(&id).await {
+        connection
+    } else if let Some(connection) = state.sftp.monitor_connection(&id).await {
+        connection
+    } else {
+        return Ok(None);
+    };
+    Ok(MonitorSample::collect(&connection).await)
 }
 
 #[tauri::command]

@@ -19,6 +19,7 @@ export interface SSHConfig {
     osPrettyName?: string;
     initialCommands?: string;
     sftpDefaultDirectory?: string;
+    monitoring?: boolean;
     /**
      * Отпечаток ключа хоста в формате OpenSSH (`SHA256:…`).
      *
@@ -293,6 +294,7 @@ export interface Tab {
     id: string;
     type: 'home' | 'ssh' | 'settings' | 'connection' | 'sftp' | 'mcp' | 'local-terminal';
     subType?: string;
+    monitoring?: boolean;
     title: string;
     config?: SSHConfig;
 }
@@ -415,4 +417,4 @@ export interface McpRunEndLog extends McpLogItemBase {
 
 export type McpLogItem = McpRunStartLog | McpToolCallLog | McpToolResultLog | McpRunEndLog;
 
-export const VERSION = '4.7.1';
+export const VERSION = '4.7.2';

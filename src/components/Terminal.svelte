@@ -17,6 +17,7 @@
 
     import { ensureTerminalFont } from '../utils/fontLoader';
 
+    import ServerMonitor from './ServerMonitor.svelte';
     import { createI18n } from '../utils/i18n';
 
     import { useTerminalFit } from '../hooks/useTerminalFit.svelte';
@@ -62,6 +63,7 @@
         terminalScrollback: number;
         id: string;
         visible?: boolean;
+        monitoring?: boolean;
         keywordHighlighting: boolean;
         onOSInfo?: (osInfo: string) => void;
         onCredentialsEntered?: (config: SSHConfig, credentials: SessionCredentials) => void;
@@ -114,6 +116,7 @@
         terminalScrollSensitivity,
         terminalScrollback,
         visible,
+        monitoring,
         keywordHighlighting,
         onOSInfo,
         onCredentialsEntered,
@@ -1147,7 +1150,7 @@
     });
 </script>
 
-<div class="terminal-layout" data-theme={theme} style="display: flex; width: 100%; height: 100%; overflow: hidden">
+<div class="terminal-layout" data-theme={theme} style="display: flex; flex-direction: column; width: 100%; height: 100%; overflow: hidden">
     <div
         role="presentation"
         class="terminal-container"
@@ -1387,6 +1390,9 @@
                 hint={t('terminal.linkOpenHint')}
             />{/if}
     </div>
+    {#if monitoring && visible && isConnected && connIdRef.current}
+        <ServerMonitor id={connIdRef.current} language={appConfig?.language ?? 'ru'} />
+    {/if}
     {#if loginPrompt && !authChallenge && !fingerprintChallenge}<LoginPromptModal
             server={config}
             willSave={!!config.id}

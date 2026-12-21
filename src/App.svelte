@@ -9,7 +9,7 @@
 
     import ContextMenu from './components/layout/ContextMenu.svelte';
 
-    import { Pen, File, Folder, CircleSlash, Play, Trash2, Share2, Copy, Terminal, Bot } from '@lucide/svelte';
+    import { Pen, File, Folder, CircleSlash, Play, Trash2, Share2, Copy, Terminal, FileText, Activity } from '@lucide/svelte';
 
     import McpTab from './components/McpTab.svelte';
 
@@ -569,6 +569,27 @@
         addTab('mcp', `MCP: ${name}`, server);
     };
 
+    const monitoringEnabled = (tab: Tab) => {
+        const id = tab.config?.id;
+        const favorite = id && appSettings.config?.favorites.find((server) => server.id === id);
+        return (favorite ? favorite.monitoring : tab.monitoring) ?? false;
+    };
+
+    const toggleMonitoring = (tab: Tab) => {
+        const monitoring = !monitoringEnabled(tab);
+        const id = tab.config?.id;
+        if (id && appSettings.config?.favorites.some((server) => server.id === id)) {
+            appSettings.setConfig((prev) => prev && {
+                ...prev,
+                favorites: prev.favorites.map((server) =>
+                    server.id === id ? { ...server, monitoring } : server,
+                ),
+            });
+        } else {
+            tabsState.setTabs((prev) => prev.map((item) => item.id === tab.id ? { ...item, monitoring } : item));
+        }
+    };
+
     const handleTabContextMenu = (e: MouseEvent | { clientX: number; clientY: number }, tab: Tab) => {
         if (!tab.config) return;
 
@@ -618,7 +639,7 @@
             });
             options.push({
                 label: t('mcp.openForMcp'),
-                icon: { component: Bot, size: 14 },
+                icon: { component: FileText, size: 14 },
                 onClick: () => openMcpTab(tab.config!),
             });
         } else if (tab.type === 'sftp') {
@@ -632,8 +653,16 @@
             });
             options.push({
                 label: t('mcp.openForMcp'),
-                icon: { component: Bot, size: 14 },
+                icon: { component: FileText, size: 14 },
                 onClick: () => openMcpTab(tab.config!),
+            });
+        }
+
+        if (tab.type === 'sftp' || (tab.type === 'ssh' && tab.subType !== 'port-forwarding')) {
+            options.push({
+                label: monitoringEnabled(tab) ? t('terminal.disableMonitoring') : t('terminal.enableMonitoring'),
+                icon: { component: Activity, size: 14 },
+                onClick: () => toggleMonitoring(tab),
             });
         }
 
@@ -1154,7 +1183,8 @@
                                                     .terminalScrollSensitivity}
                                                 terminalScrollback={appSettings.config.terminalScrollback}
                                                 keywordHighlighting={appSettings.config.keywordHighlighting}
-                                                visible={tabsState.activeTabId === tab.id}
+                                                visible={activeView === 'tab' && tabsState.activeTabId === tab.id}
+                                                monitoring={monitoringEnabled(tab)}
                                                 onOSInfo={(info) => handleOSInfo(tab.config!, info)}
                                                 onCredentialsEntered={handleCredentialsEntered}
                                                 onPrivateKeyEntered={handlePrivateKeyEntered}
@@ -1183,7 +1213,8 @@
                                     {#if tab.type === 'sftp' && tab.config}<SFTPBrowser
                                             id={tab.id}
                                             config={tab.config}
-                                            visible={tabsState.activeTabId === tab.id}
+                                            visible={activeView === 'tab' && tabsState.activeTabId === tab.id}
+                                            monitoring={monitoringEnabled(tab)}
                                             onEditConfig={handleEditConnection}
                                             onClose={() =>
                                                 closeTab({ stopPropagation: () => {} } as MouseEvent, tab.id)}
@@ -1316,7 +1347,7 @@
                         },
                         {
                             label: t('mcp.openForMcp'),
-                            icon: { component: Bot, size: 14 },
+                            icon: { component: FileText, size: 14 },
                             onClick: () => openMcpTab(menu.config!),
                         },
                         {

@@ -130,6 +130,7 @@ pub fn run() {
             commands::ssh_input,
             commands::ssh_resize,
             commands::ssh_get_os_info,
+            commands::ssh_monitor,
             commands::ssh_close,
             commands::ssh_clear_fingerprint,
             commands::ssh_fingerprint_response,
