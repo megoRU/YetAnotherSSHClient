@@ -246,12 +246,8 @@ pub fn emit_vault_status(app: &AppHandle, status: &VaultStatus) {
     }
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct VaultKeyMaterial {
-    pub recovery_key: String,
-    pub config: AppConfig,
-}
+pub use crate::backup_restore::VaultKeyMaterial;
+use crate::backup_restore::cache_recovery_key;
 
 #[tauri::command]
 pub async fn vault_init(app: AppHandle) -> AppResult<Option<VaultKeyMaterial>> {
@@ -292,62 +288,11 @@ pub async fn vault_init(app: AppHandle) -> AppResult<Option<VaultKeyMaterial>> {
 }
 
 #[tauri::command]
-pub async fn vault_unlock(app: AppHandle, recovery_key_input: String) -> AppResult<bool> {    let recovery_key = recovery_key_input.trim();
-    if recovery_key.len() < 10 {
-        return Ok(false);
-    }
-
-    let mut config = config::load();
-    config::initialize_vault(&mut config);
-
-    let Some(encryption) = config.encryption.clone() else { return Ok(false) };
-    if encryption.salt.is_empty() {
-        return Ok(false);
-    }
-    if vault::unlock_async(recovery_key, &encryption.salt).await.is_err() {
-        vault::lock();
-        return Ok(false);
-    }
-
-    // Проверяем, что ключ действительно открывает хранилище: иначе пользователь
-    // получил бы «успех» и пустые пароли вместо запроса ключа заново.
-    let valid = crate::secrets::verify_vault(&config);
-    if !valid {
-        vault::lock();
-        return Ok(false);
-    }
-
-    config::migrate_private_key_paths(&mut config);
-    cache_recovery_key(recovery_key, &mut config).await;
-
-    // Пользователь только что ввёл ключ руками: вольт открыт, секреты можно
-    // перенести в системное хранилище, чтобы в следующий раз их не требовали.
-    let report = crate::secrets::migrate_async(config.clone()).await;
-    config.secrets_in_system_store = Some(report.is_complete());
-
-    config::save_async(config.clone())
-        .await
-        .map_err(|err| crate::error::AppError::with_source("errors.vaultDecryptFailed", err))?;
-    crate::secrets::flush().await;
-
+pub async fn vault_unlock(app: AppHandle, recovery_key_input: String) -> AppResult<bool> {
+    let Some(config) = crate::backup_restore::unlock_key(&recovery_key_input).await? else { return Ok(false); };
     let status = build_vault_status(&config);
     emit_vault_status(&app, &status);
     Ok(true)
-}
-
-/// Кладёт ключ в системное хранилище и ставит маркер в конфиг.
-///
-/// Запись идёт в отдельном потоке: обращение к Credential Manager / Keychain /
-/// Secret Service блокирующее, а команда приходит из рендерера и сама
-/// `async`.
-async fn cache_recovery_key(recovery_key: &str, config: &mut AppConfig) {
-    let cached = crate::keychain::write_slot_async(crate::keychain::Slot::RecoveryKey, recovery_key.to_owned()).await;
-    if cached {
-        crate::logger::info("Vault", "Recovery key cached in system credential store");
-        config.cached_recovery_key = Some(crate::keychain::cache_marker().to_owned());
-    } else {
-        config.cached_recovery_key = None;
-    }
 }
 
 #[tauri::command]
@@ -417,126 +362,12 @@ pub async fn vault_get_key_passphrase(server_id: String) -> AppResult<Option<Str
 
 #[tauri::command]
 pub async fn vault_regenerate_key(app: AppHandle) -> AppResult<Option<VaultKeyMaterial>> {
-    let mut config = config::ensure_vault_initialized().await;
-    if !vault::is_unlocked() {
-        // Ключ восстановления может уже находиться в системном хранилище.
-        // Откроем вольт перед ротацией, иначе пользователь с сохранённым
-        // ключом получит отказ только потому, что приложение перезапустили.
-        let Some(recovery_key) = crate::keychain::load_recovery_key_async().await else {
-            return Ok(None);
-        };
-        let Some(encryption) = config.encryption.as_ref() else {
-            return Ok(None);
-        };
-        if vault::unlock_async(&recovery_key, &encryption.salt).await.is_err()
-            || !crate::secrets::verify_vault(&config)
-        {
-            vault::lock();
-            return Ok(None);
-        }
+    let material = crate::backup_restore::regenerate_key().await?;
+    if let Some(material) = &material {
+        let status = build_vault_status(&material.config);
+        emit_vault_status(&app, &status);
     }
-
-    // Сначала расшифровываем все секреты старым ключом. Если хотя бы один
-    // блоб повреждён, ротацию нельзя продолжать: иначе он будет потерян при
-    // записи нового конфига.
-    let mut passwords: Vec<(String, String)> = Vec::new();
-    if let Some(map) = config.encrypted_passwords.as_ref() {
-        for (id, secret) in map {
-            let value = vault::decrypt(secret)
-                .map_err(|err| crate::error::AppError::with_source("errors.vaultDecryptFailed", err))?;
-            passwords.push((id.clone(), value));
-        }
-    }
-    let mut key_passphrases: Vec<(String, String)> = Vec::new();
-    if let Some(map) = config.encrypted_key_passphrases.as_ref() {
-        for (id, secret) in map {
-            let value = vault::decrypt(secret)
-                .map_err(|err| crate::error::AppError::with_source("errors.vaultDecryptFailed", err))?;
-            key_passphrases.push((id.clone(), value));
-        }
-    }
-    let mut keys: Vec<(String, String)> = Vec::new();
-    for favorite in &config.favorites {
-        if favorite.private_key.is_some() {
-            let id = favorite.id.clone().ok_or_else(|| {
-                crate::error::AppError::with_source("errors.vaultDecryptFailed", "Private key has no server ID")
-            })?;
-            let secret = favorite.private_key_secret().ok_or_else(|| {
-                crate::error::AppError::with_source("errors.vaultDecryptFailed", "Invalid encrypted private key")
-            })?;
-            let value = vault::decrypt(&secret)
-                .map_err(|err| crate::error::AppError::with_source("errors.vaultDecryptFailed", err))?;
-            keys.push((id, value));
-        }
-    }
-
-    let new_recovery_key = paths::secure_random_base64(32)
-        .map_err(|err| crate::error::AppError::with_source("errors.vaultDecryptFailed", err))?;
-    let new_salt = paths::secure_random_base64(16)
-        .map_err(|err| crate::error::AppError::with_source("errors.vaultDecryptFailed", err))?;
-    vault::unlock_async(&new_recovery_key, &new_salt)
-        .await
-        .map_err(|err| crate::error::AppError::with_source("errors.vaultDecryptFailed", err))?;
-
-    let mut new_passwords = BTreeMap::new();
-    for (id, value) in passwords {
-        let secret = vault::encrypt(&value)
-            .map_err(|err| crate::error::AppError::with_source("errors.vaultDecryptFailed", err))?;
-        new_passwords.insert(id, secret);
-    }
-    let mut new_key_passphrases = BTreeMap::new();
-    for (id, value) in key_passphrases {
-        let secret = vault::encrypt(&value)
-            .map_err(|err| crate::error::AppError::with_source("errors.vaultDecryptFailed", err))?;
-        new_key_passphrases.insert(id, secret);
-    }
-    config.encrypted_passwords = Some(new_passwords);
-    config.encrypted_key_passphrases = Some(new_key_passphrases);
-
-    // Перешифровка привязана к стабильному `favorite.id`, а не к индексу.
-    for favorite in &mut config.favorites {
-        let (Some(id), Some(_)) = (favorite.id.clone(), favorite.private_key.clone()) else { continue };
-        match keys.iter().find(|(key_id, _)| *key_id == id) {
-            Some((_, content)) => {
-                let secret = vault::encrypt(content)
-                    .map_err(|err| crate::error::AppError::with_source("errors.vaultDecryptFailed", err))?;
-                favorite.private_key = Some(serde_json::to_value(secret).map_err(|err| {
-                    crate::error::AppError::with_source("errors.vaultDecryptFailed", err.to_string())
-                })?);
-            }
-            None => {
-                return Err(crate::error::AppError::with_source(
-                    "errors.vaultDecryptFailed",
-                    "Private key disappeared during vault rotation",
-                ));
-            }
-        }
-    }
-
-    let check = vault::encrypt("YASSH_VAULT_VERIFY")
-        .map_err(|err| crate::error::AppError::with_source("errors.vaultDecryptFailed", err))?;
-    config.encryption = Some(config::EncryptionInfo { version: 1, salt: new_salt, check: Some(check) });
-    // Сами секреты не менялись — менялась только обёртка, — поэтому записи в
-    // системном хранилище остаются годными. Перенос выполняется на случай, если
-    // до смены ключа он не прошёл: вольт сейчас открыт, миграция повторится.
-    let report = crate::secrets::migrate_async(config.clone()).await;
-    config.secrets_in_system_store = Some(report.is_complete());
-
-    config::save_async(config.clone())
-        .await
-        .map_err(|err| crate::error::AppError::with_source("errors.vaultDecryptFailed", err))?;
-
-    // Сохраняем ключ восстановления только после успешной записи нового
-    // конфига. Если системное хранилище обновится раньше и запись конфига
-    // завершится ошибкой, старый конфиг больше нельзя будет открыть.
-    cache_recovery_key(&new_recovery_key, &mut config).await;
-    config::save_async(config.clone())
-        .await
-        .map_err(|err| crate::error::AppError::with_source("errors.vaultDecryptFailed", err))?;
-
-    let status = build_vault_status(&config);
-    emit_vault_status(&app, &status);
-    Ok(Some(VaultKeyMaterial { recovery_key: new_recovery_key, config }))
+    Ok(material)
 }
 
 #[tauri::command]
@@ -747,44 +578,7 @@ pub async fn export_config(app: AppHandle, dialog_title: String) -> AppResult<bo
     Ok(true)
 }
 
-pub(crate) async fn prepare_config_export(snapshot: AppConfig) -> AppResult<AppConfig> {
-    let (mut snapshot, passwords) = tauri::async_runtime::spawn_blocking(move || {
-        let passwords = crate::secrets::passwords_missing_from_backup(&snapshot)?;
-        Ok::<_, String>((snapshot, passwords))
-    })
-    .await
-    .map_err(|err| AppError::with_source("errors.backupPasswordReadFailed", err.to_string()))?
-    .map_err(|err| AppError::with_source("errors.backupPasswordReadFailed", err))?;
-
-    if !passwords.is_empty() {
-        let has_salt = snapshot.encryption.as_ref().is_some_and(|info| !info.salt.is_empty());
-        if !has_salt || !crate::secrets::ensure_recovered(&snapshot).await {
-            return Err(AppError::Key("errors.backupVaultLocked"));
-        }
-        if !crate::secrets::verify_vault(&snapshot) {
-            return Err(AppError::Key("errors.vaultDecryptFailed"));
-        }
-
-        let encrypted = snapshot.encrypted_passwords.get_or_insert_with(BTreeMap::new);
-        for (id, password) in passwords {
-            let secret = vault::encrypt(&password)
-                .map_err(|err| AppError::with_source("errors.backupPasswordEncryptFailed", err))?;
-            encrypted.insert(id, secret);
-        }
-    }
-
-    for favorite in &mut snapshot.favorites {
-        favorite.strip_secrets();
-    }
-    snapshot.cached_recovery_key = None;
-    snapshot.secrets_in_system_store = None;
-    // Токен MCP — ключ к выполнению команд на серверах, а бэкап хранят и
-    // передают как обычный файл. При импорте токен всё равно выпускается
-    // заново.
-    snapshot.mcp_token = String::new();
-
-    Ok(snapshot)
-}
+pub(crate) use crate::backup_export::prepare_config_export;
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -810,56 +604,8 @@ pub async fn import_config(app: AppHandle, dialog_title: String) -> AppResult<Op
     };
 
     let path = path.into_path().map_err(|err| AppError::with_source("errors.invalidConfigFormat", err.to_string()))?;
-    let raw = tokio::fs::read_to_string(path)
-        .await
-        .map_err(|err| crate::error::AppError::with_source("errors.invalidConfigFormat", err.to_string()))?;
-    let mut value: serde_json::Value = serde_json::from_str(&raw)
-        .map_err(|err| crate::error::AppError::with_source("errors.invalidConfigFormat", err.to_string()))?;
-    // Экспорт мог быть сделан до перехода на режимы `ask` / `allow`.
-    crate::config::migrate_danger_mode(&mut value);
-    let mut incoming: AppConfig = serde_json::from_value(value)
-        .map_err(|err| crate::error::AppError::with_source("errors.invalidConfigFormat", err.to_string()))?;
-
-    // Legacy-конфиги с серверами без зашифрованных паролей допустимы. Если
-    // зашифрованные пароли есть, для их расшифровки обязательна соль.
-    let has_passwords = incoming.encrypted_passwords.as_ref().is_some_and(|values| !values.is_empty());
-    let has_encryption = incoming.encryption.as_ref().is_some_and(|value| !value.salt.is_empty());
-    if has_passwords && !has_encryption {
-        return Err(crate::error::AppError::Key("errors.invalidConfigFormat"));
-    }
-
-    // Токен из файла не принимается: чужой конфиг с известным автору токеном,
-    // включённым MCP на `0.0.0.0` и режимом `allow` открыл бы выполнение команд
-    // на серверах любому в сети. Выпускается до очистки секретов, чтобы ошибка
-    // генератора не оставила импорт наполовину выполненным.
-    incoming.mcp_token = mcp::new_token()
-        .map_err(|err| crate::error::AppError::with_source("errors.invalidConfigFormat", err))?;
-
-    // Текущее хранилище закрывается до переключения конфига: ключ нового
-    // конфига другой, иначе расшифровка чужих блобов падала бы в UI.
-    //
-    // Заодно вычищаются слоты прежних серверов: импортированный конфиг может
-    // содержать те же `id`, и без очистки он подхватил бы чужие пароли из
-    // системного хранилища.
-    let previous = config::load();
-    crate::secrets::clear_all_secrets_async(previous).await;
-    vault::lock();
-    crate::keychain::clear_cached_recovery_key();
-    incoming.cached_recovery_key = None;
-    // Слоты прежних серверов удалены, а записи импортированного конфига в
-    // системном хранилище ещё нет: перенос выполнит фоновая миграция.
-    incoming.secrets_in_system_store = None;
-
-    for favorite in &mut incoming.favorites {
-        favorite.password = None;
-        favorite.key_passphrase = None;
-        // `privateKey` сохраняем: blob зашифрован тем же ключом вольта
-        // (salt/recovery key), что и `encryptedPasswords` импортированного конфига.
-    }
-
-    config::save_async(incoming).await.ok();
-    config::clear_cache();
-    Ok(Some(ImportConfigResult { config: config::load() }))
+    let config = crate::backup_restore::restore_config(path).await?;
+    Ok(Some(ImportConfigResult { config }))
 }
 
 // ── Окно ─────────────────────────────────────────────────────────────────────

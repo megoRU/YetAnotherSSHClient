@@ -16,9 +16,10 @@ use tokio::time::{Instant, sleep};
 use super::{error_response, initialize_result, protocol_version, success_response, tools_list};
 
 #[cfg(windows)]
+#[path = "stdio/windows.rs"]
 mod windows;
 #[cfg(windows)]
-pub(crate) use windows::notify_app_exit;
+pub use windows::notify_app_exit;
 
 const SESSION_HEADER: &str = "mcp-session-id";
 const START_TIMEOUT: Duration = Duration::from_secs(20);

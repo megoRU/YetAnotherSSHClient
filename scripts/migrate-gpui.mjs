@@ -63,6 +63,7 @@ function section(id, title, icon) {
   const slice = n => text.slice(n.start, n.end)
   const keyOf = n => n && slice(n).match(/\bt\(\s*'([^']+)'/u)?.[1]
   const subtitle = keyOf(nodes.find(n => classes(n).includes('settings-section-subtitle')))
+  const heading = keyOf(nodes.find(n => classes(n).includes('settings-section-title'))) ?? title
   const rows = []
   for (const row of nodes.filter(n => classes(n).includes('settings-row'))) {
     const children = [...elements(row.fragment)]
@@ -70,7 +71,7 @@ function section(id, title, icon) {
     if (!label) continue
     const hint = keyOf(children.find(n => classes(n).includes('settings-description')))
     const field = slice(row).match(/handleUpdate\(\s*'(\w+)'/)?.[1]
-    rows.push({ label: checkKey(label), hint: hint?.endsWith('Desc') ? checkKey(hint) : null, field })
+    rows.push({ label: checkKey(label), hint: hint?.endsWith('Desc') || hint === 'settings.regenerateKeyWarning' ? checkKey(hint) : null, field })
   }
   if (id === 'shortcuts') {
     const mac = (process.env.CARGO_CFG_TARGET_OS ?? process.platform).match(/^(macos|darwin)$/)
@@ -80,7 +81,7 @@ function section(id, title, icon) {
       rows.push({ label: checkKey(label), shortcut: mac && cmd ? cmd : key })
     }
   }
-  return { id, icon, title: checkKey(title), subtitle: subtitle && checkKey(subtitle), rows }
+  return { id, icon, title: checkKey(title), heading: checkKey(heading), subtitle: subtitle && checkKey(subtitle), rows }
 }
 
 const settings = read(source + 'SettingsView.svelte')
@@ -108,7 +109,7 @@ function lucide(name) {
   return '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" fill="none" stroke="black" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">' + shapes.join('') + '</svg>'
 }
 const icons = new Set([...sections.map(s => s.icon),
-  'bookmark', 'external-link',
+  'bookmark', 'external-link', 'cloud-upload', 'shield-alert', 'arrow-right', 'pen-line',
   'house', 'terminal', 'settings', 'plus', 'minus', 'x', 'layout-grid', 'layout-list', 'rows-2', 'search',
   'folder-plus', 'folder', 'chevron-right', 'chevron-down', 'pencil', 'trash-2', 'server', 'globe', 'ellipsis',
   'check', 'folder-open', 'file', 'refresh-cw', 'arrow-up', 'eye', 'eye-off', 'copy', 'save', 'plug', 'key-round', 'play', 'app-window', 'chevron-up', 'chevron-left', 'languages', 'sparkles', 'palette', 'pen',
@@ -120,7 +121,9 @@ if (captions.length !== 4) throw Error('Изменилась разметка к
 for (const [i, name] of ['minimize', 'restore', 'maximize', 'close'].entries()) {
   vectors[name] = captions[i].replace('<svg', '<svg xmlns="http://www.w3.org/2000/svg"').replace('currentColor', 'black')
 }
-const bundle = { locales, themes, families, sections }
+const keywords = [...settings.matchAll(/label: '([^']+)', color: '#([\da-f]{6})'/gi)]
+  .map(([, label, color]) => [label, parseInt(color, 16)])
+const bundle = { locales, themes, families, sections, keywords }
 if (process.argv[2] === '--out') {
   const dir = process.argv[3]
   const files = ['48x48.png', ...readdirSync(join(root, 'public/icons/os')).map(f => 'os/' + f)]

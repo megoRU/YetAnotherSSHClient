@@ -227,6 +227,7 @@ impl Client {
                         this.page = Page::Welcome(step + 1);
                     } else {
                         this.config.is_onboarding_completed = true;
+                        this.save_preferences(cx);
                         this.page = Page::Home;
                     }
                     cx.notify();
@@ -277,9 +278,9 @@ impl Client {
             .child(actions);
         div().flex_1().min_h_0().child(
             div()
-                .id(("welcome", step as usize))
                 .size_full()
-                .overflow_y_scroll()
+                .overflow_y_scrollbar()
+                .id(("welcome", step as usize))
                 .child(
                     column()
                         .min_h_full()

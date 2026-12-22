@@ -15,7 +15,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde::Serialize;
-use tauri::{AppHandle, Emitter};
+use crate::mcp_host::{AppHandle, Emitter};
 use tokio::sync::Mutex;
 
 const FLUSH_INTERVAL: Duration = Duration::from_millis(100);

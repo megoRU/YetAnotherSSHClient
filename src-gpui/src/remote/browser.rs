@@ -86,10 +86,10 @@ impl Remote {
                 .hover(move |d| d.bg(rgb(hover)))
         };
         let mut crumbs = row()
-            .id("path")
             .flex_1()
             .min_w_0()
-            .overflow_x_scroll()
+            .overflow_x_scrollbar()
+            .id("path")
             .px(px(10.))
             .h(px(32.))
             .gap(px(4.));
@@ -227,10 +227,10 @@ impl Remote {
                 .child(cell(0.).child(name))
         };
         let mut list = div()
-            .id(("entries", tab))
             .flex_1()
             .min_h_0()
-            .overflow_y_scroll();
+            .overflow_y_scrollbar()
+            .id(("entries", tab));
         if let Some((parent, _)) = dir.path.rsplit_once('/')
             && dir.path != "/"
         {

@@ -96,6 +96,7 @@ impl Client {
                     .hover(move |d| d.bg(rgb(hover)).text_color(rgb(accent)))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.config.server_card_size = size.into();
+                        this.save_preferences(cx);
                         cx.notify();
                     })),
             );
@@ -569,9 +570,9 @@ impl Client {
         }
         div().flex_1().min_h_0().child(
             div()
-                .id("home")
                 .size_full()
-                .overflow_y_scroll()
+                .overflow_y_scrollbar()
+                .id("home")
                 .child(content),
         )
     }

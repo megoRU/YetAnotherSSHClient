@@ -6,11 +6,10 @@ use std::path::{Path, PathBuf};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use russh_sftp::client::SftpSession;
 use serde::{Deserialize, Serialize};
-use tauri::Manager;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
 use super::*;
-use crate::sftp::{files, session as sftp_session, transfer, utils};
+use crate::sftp::{files, subsystem as sftp_session, transfer, utils};
 
 const MAX_READ_BYTES: u64 = 256 * 1024;
 const MAX_TERMINAL_CHARS: usize = 256 * 1024;
@@ -154,10 +153,7 @@ pub(super) async fn list_servers(app: &AppHandle, state: &Arc<McpState>) -> (Str
         }) else {
             continue;
         };
-        let app_state = app.state::<crate::state::AppState>();
-        let (terminal_connected, terminal_ids) =
-            app_state.terminals.server_connection_status(id).await;
-        let sftp_connected = app_state.sftp.is_server_connected(id).await;
+        let (terminal_connected, terminal_ids, sftp_connected) = crate::mcp_host::connection_status(app, id).await;
         let helper = state.helper_connections.lock().await.get(id).cloned();
         let connected = terminal_connected
             || sftp_connected
@@ -492,7 +488,7 @@ async fn file_operation(
                 } else {
                     transfer::Direction::Download
                 },
-                batcher: app.state::<crate::state::AppState>().sftp.batcher.clone(),
+                batcher: crate::mcp_host::progress_batcher(app),
                 is_active: Arc::new(move || {
                     cancelled.try_lock().map(|value| !*value).unwrap_or(true)
                 }),
@@ -660,11 +656,7 @@ async fn terminal_read(
     run_id: &str,
     arguments: &Value,
 ) -> Result<Value, ToolFailure> {
-    let terminals = app
-        .state::<crate::state::AppState>()
-        .terminals
-        .connected_terminal_ids(connection_id)
-        .await;
+    let terminals = crate::mcp_host::terminal_ids(app, connection_id).await;
     let terminal_id = match arguments.get("terminal_id") {
         Some(Value::String(id)) if terminals.contains(id) => id.clone(),
         Some(_) => {

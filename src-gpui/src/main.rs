@@ -5,7 +5,9 @@ mod hmr;
 
 mod home;
 mod onboarding;
+mod preferences;
 mod remote;
+mod services;
 mod settings;
 mod shell;
 mod ui;
@@ -14,6 +16,7 @@ use gpui::{prelude::*, *};
 use gpui_component::{
     Root, Theme, ThemeMode,
     input::{Input, InputEvent, InputState},
+    scroll::{ScrollableElement, ScrollbarMode},
     slider::{SliderEvent, SliderState, SliderValue},
 };
 use remote::Remote;
@@ -21,8 +24,11 @@ use ui::{Resources, center, column, icon, os_icon, row};
 use yassh_gpui::config::{self, AppConfig};
 
 fn main() {
+    yassh_gpui::logger::init(env!("CARGO_PKG_VERSION"));
     let runtime = tokio::runtime::Runtime::new().expect("Tokio");
     let handle = runtime.handle().clone();
+    let backend = services::Backend::default();
+    let app_backend = backend.clone();
     gpui_platform::application()
         .with_assets(ui::Assets)
         .run(move |cx| {
@@ -38,9 +44,12 @@ fn main() {
                 }
             })
             .detach();
-            let bounds = WindowBounds::centered(None, size(px(1120.), px(760.)), cx);
-            #[cfg(all(debug_assertions, feature = "hot-reload"))]
-            let bounds = hmr::load_bounds(cx).unwrap_or(bounds);
+            let mut config = config::load_snapshot();
+            let state = preferences::State::load();
+            let bounds = state.bounds(config.as_ref(), cx);
+            if let Some(c) = config.as_mut() {
+                state.apply(c);
+            }
             cx.open_window(
                 WindowOptions {
                     window_bounds: Some(bounds),
@@ -53,13 +62,17 @@ fn main() {
                         env!("CARGO_PKG_VERSION"),
                         " · GPUI"
                     ));
-                    let view = cx.new(|cx| Client::new(handle, window, cx));
+                    let view =
+                        cx.new(|cx| Client::new(handle, config, state, app_backend, window, cx));
                     cx.new(|cx| Root::new(view, window, cx))
                 },
             )
             .detach_and_log_err(cx);
             cx.activate(true);
         });
+    runtime.block_on(async {
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), backend.shutdown()).await;
+    });
     runtime.shutdown_timeout(std::time::Duration::from_secs(2));
     #[cfg(all(debug_assertions, feature = "hot-reload"))]
     if hmr::restart_requested() {
@@ -78,6 +91,8 @@ enum Page {
 struct Client {
     runtime: tokio::runtime::Handle,
     config: AppConfig,
+    preferences: preferences::State,
+    save_task: Option<Task<()>>,
     config_error: bool,
     ui: Resources,
     page: Page,
@@ -86,9 +101,11 @@ struct Client {
     remotes: std::collections::BTreeMap<usize, Remote>,
     next_tab: usize,
     home_state: home::HomeState,
-    dropdown: Option<String>,
+    dropdown: Option<settings::Dropdown>,
     settings_page: usize,
+    settings_state: settings::SettingsState,
     volume: Entity<SliderState>,
+    services: services::Services,
 }
 
 fn input(
@@ -105,10 +122,15 @@ fn input(
 }
 
 impl Client {
-    fn new(runtime: tokio::runtime::Handle, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        #[cfg(all(debug_assertions, feature = "hot-reload"))]
-        hmr::track_bounds(window, cx);
-        let config = config::load_snapshot();
+    fn new(
+        runtime: tokio::runtime::Handle,
+        config: Option<AppConfig>,
+        preferences: preferences::State,
+        backend: services::Backend,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::observe_preferences(window, cx);
         let search = input(String::new(), false, window, cx);
         let sidebar_search = input(String::new(), false, window, cx);
         cx.subscribe(&sidebar_search, |_, _, _: &InputEvent, cx| cx.notify())
@@ -127,6 +149,7 @@ impl Client {
         cx.subscribe(&volume, |this, _, event, cx| {
             if let SliderEvent::Change(SliderValue::Single(value)) = event {
                 this.config.sftp_sound_volume = *value / 100.;
+                this.save_preferences(cx);
                 cx.notify();
             }
         })
@@ -138,12 +161,20 @@ impl Client {
         })
         .detach();
         let welcome = config.as_ref().is_some_and(|c| !c.is_onboarding_completed);
+        let ui = Resources::load();
+        let settings_page = ui
+            .sections
+            .iter()
+            .position(|s| s.id == preferences.section)
+            .unwrap_or_default();
         let mut client = Self {
             volume,
+            preferences,
+            save_task: None,
             runtime,
             config_error: config.is_none(),
             config: config.unwrap_or_default(),
-            ui: Resources::load(),
+            ui,
             page: if welcome {
                 Page::Welcome(1)
             } else {
@@ -155,9 +186,12 @@ impl Client {
             next_tab: 0,
             home_state: Default::default(),
             dropdown: None,
-            settings_page: 0,
+            settings_page,
+            settings_state: settings::SettingsState::new(window, cx),
+            services: services::Services::new(backend, window, cx),
         };
         client.sync_theme(window, cx);
+        client.start_services(window, cx);
         client
     }
 
@@ -173,6 +207,7 @@ impl Client {
             ThemeMode::Dark
         };
         Theme::change(mode, Some(window), cx);
+        Theme::set_scrollbar_mode(ScrollbarMode::Always, cx);
         let p = self.ui.palette();
         let theme = Theme::global_mut(cx);
         theme.font_family = self.config.ui_font_name.clone().into();
@@ -183,6 +218,9 @@ impl Client {
         theme.input = rgba(p.border).into();
         theme.border = rgba(p.border).into();
         theme.ring = rgb(p.accent).into();
+        self.settings_state.filter.update(cx, |s, cx| {
+            s.set_placeholder(self.t("mcp.dangerSearchPlaceholder"), window, cx)
+        });
         for field in [&self.search, &self.sidebar_search] {
             field.update(cx, |s, cx| {
                 s.set_placeholder(self.t("common.search"), window, cx)
@@ -270,6 +308,12 @@ impl Render for Client {
 impl Client {
     #[cfg_attr(all(debug_assertions, feature = "hot-reload"), inline(never))]
     fn render_content(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        self.services.backend.host.connected_servers(
+            self.remotes
+                .values()
+                .filter_map(Remote::connected_server_id)
+                .collect(),
+        );
         let p = self.ui.palette();
         let body = match self.page {
             Page::Welcome(step) => self.onboarding(step, cx),
@@ -289,5 +333,7 @@ impl Client {
             .child(self.title_bar(window, cx))
             .child(body)
             .children(self.home_overlay(cx))
+            .children(self.mcp_confirmation(cx))
+            .children(self.backup_key_overlay(cx))
     }
 }

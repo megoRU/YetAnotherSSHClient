@@ -6,76 +6,12 @@ use dioxus_devtools::{
     subsecond::{self, HotFn, JumpTable},
 };
 use futures::StreamExt;
-use gpui::{App, Bounds, Context, Window, WindowBounds, point, px, size};
+use gpui::{App, Context, Window};
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::{runtime::Handle, sync::mpsc};
 use tokio_tungstenite::tungstenite::Message;
 
 static RESTART: AtomicBool = AtomicBool::new(false);
-
-const WINDOW_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/target/hmr-window.json");
-
-#[derive(serde::Serialize, serde::Deserialize)]
-struct Geometry {
-    x: f32,
-    y: f32,
-    width: f32,
-    height: f32,
-    maximized: bool,
-}
-
-pub(super) fn load_bounds(cx: &App) -> Option<WindowBounds> {
-    let g: Geometry = serde_json::from_slice(&std::fs::read(WINDOW_PATH).ok()?).ok()?;
-    let origin = point(px(g.x), px(g.y));
-    if g.width < 780.
-        || g.height < 520.
-        || !cx
-            .displays()
-            .iter()
-            .any(|d| d.bounds().contains(&point(px(g.x + 64.), px(g.y + 20.))))
-    {
-        return None;
-    }
-    let bounds = Bounds::new(origin, size(px(g.width), px(g.height)));
-    Some(if g.maximized {
-        WindowBounds::Maximized(bounds)
-    } else {
-        WindowBounds::Windowed(bounds)
-    })
-}
-
-pub(super) fn track_bounds(window: &mut Window, cx: &mut Context<crate::Client>) {
-    let mut pending = None;
-    cx.observe_window_bounds(window, move |_, window, cx| {
-        // Dropping the previous task cancels its timer while the user is dragging.
-        let task = cx.spawn_in(window, async move |_, cx| {
-            cx.background_executor()
-                .timer(std::time::Duration::from_millis(150))
-                .await;
-            let _ = cx.update(|window, _| save_bounds(window));
-        });
-        drop(pending.replace(task));
-    })
-    .detach();
-}
-
-fn save_bounds(window: &Window) {
-    let state = window.window_bounds();
-    let b = state.get_bounds();
-    if b.size.width < px(780.) || b.size.height < px(520.) {
-        return;
-    }
-    let geometry = Geometry {
-        x: b.origin.x.into(),
-        y: b.origin.y.into(),
-        width: b.size.width.into(),
-        height: b.size.height.into(),
-        maximized: matches!(state, WindowBounds::Maximized(_)),
-    };
-    if let Ok(bytes) = serde_json::to_vec(&geometry) {
-        let _ = std::fs::write(WINDOW_PATH, bytes);
-    }
-}
 
 pub(super) fn restart_requested() -> bool {
     RESTART.load(Ordering::Relaxed)

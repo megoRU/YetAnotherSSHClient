@@ -6,6 +6,8 @@
 
 pub(crate) use tauri::async_runtime;
 
+mod backup_export;
+mod backup_restore;
 pub mod commands;
 pub mod commands_sftp;
 pub mod config;
@@ -16,6 +18,7 @@ pub mod keys;
 pub mod local_terminal;
 pub mod logger;
 pub mod mcp;
+mod mcp_host;
 pub mod mcp_danger;
 mod openai_tunnel;
 pub mod paths;

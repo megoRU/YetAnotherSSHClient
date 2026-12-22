@@ -172,8 +172,8 @@ impl Client {
         let right = self.config.sidebar_position == "right";
         let query = self.sidebar_search.read(cx).value().to_lowercase();
         let mut list = div()
+            .overflow_y_scrollbar()
             .id("favorites")
-            .overflow_y_scroll()
             .flex_1()
             .min_h_0()
             .p(px(8.));

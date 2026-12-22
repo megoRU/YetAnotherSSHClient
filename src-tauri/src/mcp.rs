@@ -22,13 +22,14 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use serde_json::{json, Value};
-use tauri::{AppHandle, Emitter};
+use crate::mcp_host::{AppHandle, Emitter};
 use tokio::sync::{oneshot, Mutex};
 
 use crate::config::{AppConfig, DEFAULT_MCP_LISTEN_ADDRESS};
 use crate::logger;
 use crate::ssh::{session, Connection};
 
+#[path = "mcp/stdio.rs"]
 pub mod stdio;
 #[path = "mcp_tools.rs"]
 mod tools;
@@ -230,7 +231,7 @@ struct Inner {
 
 struct RunningServer {
     shutdown: oneshot::Sender<()>,
-    task: tauri::async_runtime::JoinHandle<()>,
+    task: crate::async_runtime::JoinHandle<()>,
 }
 
 /// Состояние MCP-сервера.
@@ -465,7 +466,7 @@ pub async fn start(app: &AppHandle, state: &Arc<McpState>) -> bool {
 
     logger::info("MCP", &format!("Server listening on http://{address}/mcp"));
 
-    let task = tauri::async_runtime::spawn(async move {
+    let task = crate::async_runtime::spawn(async move {
         if let Err(err) = server.await {
             logger::error("MCP", &format!("Server error: {err}"));
         }
@@ -1399,7 +1400,7 @@ async fn helper_connection(state: &Arc<McpState>, target: &crate::config::SshCon
             Some(connection) if !connection.is_closed_async().await => connection,
             _ => {
                 connections.remove(connection_id);
-                let connection = crate::ssh::registry::open_helper_connection(target).await?;
+                let connection = crate::mcp_host::open_helper_connection(target).await?;
                 connections.insert(connection_id.to_owned(), connection.clone());
                 connection
             }

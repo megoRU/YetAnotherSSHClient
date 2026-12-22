@@ -43,6 +43,16 @@ pub struct Remote {
     output: String,
 }
 
+impl Remote {
+    pub fn connected_server_id(&self) -> Option<String> {
+        if matches!(self.phase, Phase::Ready(_)) {
+            self.saved.as_ref().and_then(|server| server.id.clone())
+        } else {
+            None
+        }
+    }
+}
+
 impl Client {
     pub fn close_remote(&mut self, tab: usize, cx: &mut Context<Self>) {
         let Some(remote) = self.remotes.remove(&tab) else {
@@ -559,10 +569,10 @@ impl Remote {
                 .pb(px(10.))
                 .child(
                     div()
-                        .id(("output", tab))
                         .flex_1()
                         .min_h_0()
-                        .overflow_scroll()
+                        .overflow_scrollbar()
+                        .id(("output", tab))
                         .px(px(10.))
                         .py(px(6.))
                         .bg(rgb(terminal.background))
@@ -643,11 +653,11 @@ impl Remote {
         } else if self.pending.is_none() {
             panel = panel.child(
                 div()
-                    .id("auth")
                     .min_h_0()
                     .max_w(px(580.))
                     .w_full()
-                    .overflow_y_scroll()
+                    .overflow_y_scrollbar()
+                    .id("auth")
                     .child(self.form(c, cx)),
             );
         }

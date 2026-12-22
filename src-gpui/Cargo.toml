@@ -24,13 +24,16 @@ quote = { version = "1", optional = true }
 syn = { version = "3", features = ["full"], optional = true }
 walkdir = { version = "2", optional = true }
 gpui = "=0.3.0"
+gpui-base = "=1.0.0"
 gpui_platform = { version = "=0.3.0", features = ["wayland", "x11", "font-kit"] }
 gpui-component = "=1.0.0"
 gpui-kit-assets = "=1.0.0"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "fs", "process"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-std", "io-util", "sync", "time", "fs", "process"] }
 futures = "0.3"
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json"] }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 russh = "0.63.3"
 russh-sftp = "3.0.0"
@@ -54,7 +57,8 @@ gpui_platform = { version = "=0.3.0", features = ["runtime_shaders"] }
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", features = [
     "Win32_Foundation", "Win32_System_SystemInformation", "Win32_System_Threading",
-    "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_System_Registry",
+    "Win32_Security",
+    "Win32_UI_HiDpi", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_System_Registry",
     "Wdk_System_SystemServices",
 ] }
 

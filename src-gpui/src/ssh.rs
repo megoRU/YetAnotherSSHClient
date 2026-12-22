@@ -4,3 +4,4 @@ pub mod auth;
 pub mod handler;
 #[path = "../../src-tauri/src/ssh/session.rs"]
 pub mod session;
+pub use session::Connection;

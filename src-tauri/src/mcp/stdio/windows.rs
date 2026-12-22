@@ -29,7 +29,7 @@ fn exit_event() -> std::io::Result<OwnedHandle> {
     Ok(unsafe { OwnedHandle::from_raw_handle(event) })
 }
 
-pub(crate) fn notify_app_exit() {
+pub fn notify_app_exit() {
     let result = exit_event().and_then(|event| {
         // SAFETY: event жив до завершения вызова.
         if unsafe { SetEvent(event.as_raw_handle()) } == 0 {

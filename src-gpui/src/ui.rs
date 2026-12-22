@@ -24,6 +24,7 @@ pub struct Row {
 #[derive(Deserialize)]
 pub struct Section {
     pub id: String,
+    pub heading: String,
     pub icon: String,
     pub title: String,
     pub subtitle: Option<String>,
@@ -32,6 +33,7 @@ pub struct Section {
 
 #[derive(Deserialize)]
 pub struct Resources {
+    pub keywords: Vec<(String, u32)>,
     locales: HashMap<String, HashMap<String, String>>,
     pub themes: Vec<Palette>,
     pub families: Vec<String>,

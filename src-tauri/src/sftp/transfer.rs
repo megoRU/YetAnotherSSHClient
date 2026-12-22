@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use russh_sftp::client::SftpSession;
 use serde::Serialize;
-use tauri::AppHandle;
+use crate::mcp_host::AppHandle;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::sftp::progress::{ratio_progress, AggregateState, ProgressBatcher, ProgressReporter};
@@ -531,7 +531,7 @@ fn spawn_file_watch(
     filename: String,
 ) -> tokio::sync::watch::Sender<bool> {
     use serde::Serialize;
-    use tauri::Emitter as _;
+    use crate::mcp_host::Emitter as _;
 
     #[derive(Clone, Serialize)]
     struct FileChanged {
@@ -543,7 +543,7 @@ fn spawn_file_watch(
     }
 
     let (cancellation, mut cancelled) = tokio::sync::watch::channel(false);
-    tauri::async_runtime::spawn(async move {
+    crate::async_runtime::spawn(async move {
         let local_string = local_path.to_string_lossy().to_string();
         let mut previous = file_fingerprint(&local_path);
         let mut missing_since = None;

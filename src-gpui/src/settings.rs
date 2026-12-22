@@ -1,4 +1,121 @@
 use super::*;
+use gpui_base::slider::{Slider, SliderIndicator, SliderThumb, SliderTrack};
+mod actions;
+mod backup;
+mod integrations;
+
+#[derive(IntoElement)]
+struct VolumeSlider {
+    state: Entity<SliderState>,
+    accent: Rgba,
+    foreground: Rgba,
+    label: String,
+}
+
+impl RenderOnce for VolumeSlider {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let fraction = self.state.read(cx).percentage().end;
+        let focus = window
+            .use_keyed_state(("volume-focus", self.state.entity_id()), cx, |_, cx| {
+                cx.focus_handle().tab_stop(true)
+            })
+            .read(cx)
+            .clone();
+        let focused = focus.is_focused(window);
+        Slider::new(&self.state)
+            .track_focus(&focus)
+            .accessibility_label(self.label)
+            .w_full()
+            .px(px(7.))
+            .child(
+                SliderTrack::new(&self.state)
+                    .flex()
+                    .items_center()
+                    .w_full()
+                    .h(px(24.))
+                    .child(
+                        SliderIndicator::new(&self.state)
+                            .relative()
+                            .w_full()
+                            .h(px(6.))
+                            .rounded_full()
+                            .bg(Hsla::from(self.accent).opacity(0.2))
+                            .child(
+                                div()
+                                    .h_full()
+                                    .w(relative(fraction))
+                                    .rounded_full()
+                                    .bg(self.accent),
+                            )
+                            .child(
+                                SliderThumb::new(&self.state)
+                                    .absolute()
+                                    .left(relative(fraction))
+                                    .ml(px(-7.))
+                                    .top(px(-4.))
+                                    .size(px(14.))
+                                    .rounded_full()
+                                    .bg(self.accent)
+                                    .cursor_pointer()
+                                    .when(focused, |d| d.border_1().border_color(self.foreground)),
+                            ),
+                    ),
+            )
+    }
+}
+
+pub(super) struct Dropdown {
+    field: String,
+    bounds: Bounds<Pixels>,
+    height: Pixels,
+}
+
+pub(super) struct SettingsState {
+    extension: Entity<InputState>,
+    expanded: bool,
+    deleting: Option<String>,
+    notice: Option<String>,
+    format: usize,
+    danger_expanded: Option<usize>,
+    pub(super) filter: Entity<InputState>,
+    sidebar: ScrollHandle,
+    options: ScrollHandle,
+    backup_busy: bool,
+    vault_locked: bool,
+    recovery_input: Entity<InputState>,
+    new_recovery_key: Option<String>,
+}
+
+impl SettingsState {
+    pub fn new(w: &mut Window, cx: &mut Context<Client>) -> Self {
+        let filter = input(String::new(), false, w, cx);
+        cx.subscribe(&filter, |_, _, _: &InputEvent, cx| cx.notify())
+            .detach();
+        Self {
+            filter,
+            format: 0,
+            danger_expanded: None,
+            extension: cx.new(|cx| InputState::new(w, cx).placeholder(".css")),
+            expanded: true,
+            deleting: None,
+            notice: None,
+            sidebar: ScrollHandle::default(),
+            options: ScrollHandle::default(),
+            backup_busy: false,
+            vault_locked: false,
+            recovery_input: input(String::new(), true, w, cx),
+            new_recovery_key: None,
+        }
+    }
+
+    pub(super) fn set_notice(&mut self, notice: Option<String>) {
+        self.notice = notice;
+    }
+
+    pub(super) fn can_close(&self) -> bool {
+        !self.backup_busy && self.new_recovery_key.is_none()
+    }
+}
 
 impl Client {
     pub fn switch(&self, on: bool) -> Div {
@@ -31,7 +148,12 @@ impl Client {
     ) -> Div {
         let p = self.ui.palette();
         let (accent, hover) = (p.accent, p.hover);
-        let open = self.dropdown.as_deref() == Some(field);
+        let target = self.dropdown.as_ref().filter(|d| d.field == field);
+        let open = target.is_some();
+        let bounds = std::rc::Rc::new(std::cell::Cell::new(Bounds::default()));
+        let measured = bounds.clone();
+        let previous = target.map(|d| d.bounds);
+        let owner = cx.weak_entity();
         let id = field.to_owned();
         let label = options
             .iter()
@@ -40,6 +162,7 @@ impl Client {
         let trigger = self
             .surface()
             .id(SharedString::from(id.clone()))
+            .relative()
             .flex()
             .items_center()
             .justify_between()
@@ -48,10 +171,40 @@ impl Client {
             .gap(px(8.))
             .cursor_pointer()
             .hover(move |d| d.border_color(rgb(accent)))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.dropdown = (!open).then(|| id.clone());
+            .on_click(cx.listener(move |this, _, w, cx| {
+                let b: Bounds<Pixels> = bounds.get();
+                let available = b.top().max(w.viewport_size().height - b.bottom()) - px(12.);
+                this.dropdown = (!open).then(|| Dropdown {
+                    field: id.clone(),
+                    bounds: b,
+                    height: available.min(px(300.)),
+                });
+                this.settings_state
+                    .options
+                    .set_offset(point(px(0.), px(0.)));
                 cx.notify();
             }))
+            .child(
+                canvas(
+                    move |b, w, cx| {
+                        measured.set(b);
+                        // При прокрутке панели список не должен оставаться над соседней строкой.
+                        if previous.is_some_and(|last| last != b) {
+                            w.defer(cx, move |_, cx| {
+                                let _ = owner.update(cx, |this, cx| {
+                                    if this.dropdown.as_ref().map(|d| d.bounds) == previous {
+                                        this.dropdown = None;
+                                        cx.notify();
+                                    }
+                                });
+                            });
+                        }
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .inset_0(),
+            )
             .child(div().truncate().child(label))
             .child(
                 div()
@@ -59,18 +212,25 @@ impl Client {
                     .child(icon(if open { "chevron-up" } else { "chevron-down" }, 16.)),
             );
         let mut select = div().relative().flex_none().w(px(width)).child(trigger);
-        if open {
+        if let Some(dropdown) = target {
+            let target = dropdown.bounds;
+            let scroll =
+                px(options.len() as f32 * (self.font() * 1.5 + 18.) + 10.) > dropdown.height;
             let mut list = self
                 .surface()
-                .id("options-list")
                 .w(px(width))
-                .max_h(px(300.))
+                .max_h(dropdown.height)
+                .id(SharedString::from(format!("options-{field}")))
                 .overflow_y_scroll()
+                .track_scroll(&self.settings_state.options)
                 .occlude()
                 .p(px(4.))
                 .shadow_lg()
                 .rounded(px(10.))
-                .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                .on_mouse_down_out(cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                    if target.contains(&event.position) {
+                        return;
+                    }
                     this.dropdown = None;
                     cx.notify();
                 }));
@@ -101,10 +261,12 @@ impl Client {
             }
             select = select.child(deferred(
                 anchored()
-                    .position_mode(AnchoredPositionMode::Local)
-                    .position(point(px(0.), px(5.)))
+                    .attach(target, Anchor::BottomLeft)
+                    .offset(point(px(0.), px(5.)))
                     .snap_to_window_with_margin(px(6.))
-                    .child(list),
+                    .child(list.when(scroll, |d| {
+                        d.vertical_scrollbar(&self.settings_state.options)
+                    })),
             ));
         }
         select
@@ -219,6 +381,7 @@ impl Client {
                     if matches!(field.as_str(), "theme" | "uiFontName" | "language") {
                         this.sync_theme(w, cx);
                     }
+                    this.save_preferences(cx);
                 })
                 .into_any_element();
         }
@@ -231,11 +394,10 @@ impl Client {
         if let Some((n, min, max)) = number {
             let step = |glyph: &'static str, delta: i16| {
                 let field = field.clone();
-                let hover = p.surface;
+                let hover = Hsla::from(rgb(p.hover)).blend(rgba((p.text << 8) | 24).into());
                 self.icon_button(SharedString::from(format!("{key}-{glyph}")), glyph, 12.)
                     .size(px(32.))
-                    .rounded_none()
-                    .hover(move |d| d.bg(rgb(hover)))
+                    .hover(move |d| d.bg(hover))
                     .on_click(cx.listener(move |this, _, w, cx| {
                         let v = n.saturating_add_signed(delta).clamp(min, max);
                         match field.as_str() {
@@ -246,6 +408,7 @@ impl Client {
                             "terminalFontSize" => this.config.terminal_font_size = v,
                             _ => this.config.terminal_scroll_sensitivity = v,
                         }
+                        this.save_preferences(cx);
                         cx.notify();
                     }))
             };
@@ -257,7 +420,6 @@ impl Client {
                 .w(px(100.))
                 .h(px(34.))
                 .overflow_hidden()
-                .bg(rgb(p.hover))
                 .child(step("minus", -1))
                 .child(
                     center()
@@ -303,6 +465,7 @@ impl Client {
                 .cursor_pointer()
                 .on_click(cx.listener(move |this, _, _, cx| {
                     toggle(&mut this.config, !value);
+                    this.save_preferences(cx);
                     cx.notify();
                 }))
                 .into_any_element();
@@ -313,13 +476,12 @@ impl Client {
                 .gap(px(15.))
                 .max_w(px(300.))
                 .flex_1()
-                .child(
-                    div().flex_1().child(
-                        gpui_component::slider::Slider::new(&self.volume)
-                            .bg(rgb(p.accent))
-                            .text_color(rgb(p.accent)),
-                    ),
-                )
+                .child(div().flex_1().child(VolumeSlider {
+                    state: self.volume.clone(),
+                    accent: rgb(p.accent),
+                    foreground: rgb(p.text),
+                    label: self.t("sftp.soundVolume"),
+                }))
                 .child(
                     div()
                         .min_w(px(40.))
@@ -330,59 +492,74 @@ impl Client {
                 )
                 .into_any_element();
         }
-        let value = match key {
-            "settings.telemetrySend" => return self.switch(c.telemetry_enabled).into_any_element(),
-            "mcp.enableNow" => return self.switch(c.mcp_enabled).into_any_element(),
-            "mcp.serverPort" => c.mcp_port.to_string(),
-            "mcp.listenAddress" => c.mcp_listen_address.clone(),
-            "mcp.allowedServersListTitle" => c.mcp_allowed_server_ids.len().to_string(),
-            _ => String::new(),
-        };
-        div()
-            .text_color(rgb(p.muted))
-            .child(value)
-            .into_any_element()
+        if let Some(action) = self.action(key, cx) {
+            return action;
+        }
+        match key {
+            "settings.telemetrySend" => {
+                return self
+                    .switch(c.telemetry_enabled)
+                    .id("telemetry-toggle")
+                    .when(self.services.telemetry_busy || self.config_error, |d| {
+                        d.opacity(0.55)
+                    })
+                    .when(!self.services.telemetry_busy && !self.config_error, |d| {
+                        d.cursor_pointer().on_click(cx.listener(|this, _, _, cx| {
+                            this.toggle_telemetry(!this.config.telemetry_enabled, cx)
+                        }))
+                    })
+                    .into_any_element();
+            }
+            "mcp.enableNow" => {
+                return self
+                    .switch(c.mcp_enabled)
+                    .id("mcp-toggle")
+                    .when(self.services.mcp_busy || self.config_error, |d| {
+                        d.opacity(0.55)
+                    })
+                    .when(!self.services.mcp_busy && !self.config_error, |d| {
+                        d.cursor_pointer().on_click(cx.listener(|this, _, _, cx| {
+                            this.toggle_mcp(!this.config.mcp_enabled, cx)
+                        }))
+                    })
+                    .into_any_element();
+            }
+            _ => div().into_any_element(),
+        }
     }
 
     pub fn settings(&self, index: usize, cx: &Context<Self>) -> Div {
         let p = self.ui.palette();
-        let (accent, text, hover) = (p.accent, p.text, p.hover);
-        let mut sidebar = div()
-            .id("settings-tabs")
-            .overflow_y_scroll()
-            .flex_none()
-            .bg(rgb(p.surface))
-            .border_r_1()
-            .border_color(rgba(p.border))
-            .px(px(12.))
-            .py(px(20.))
-            .child(
-                row()
-                    .gap(px(10.))
-                    .px(px(8.))
-                    .pb(px(16.))
-                    .mb(px(12.))
-                    .border_b_1()
-                    .border_color(rgba(p.border))
-                    .child(
-                        center()
-                            .size(px(32.))
-                            .rounded(px(8.))
-                            .bg(rgb(accent))
-                            .text_color(rgb(0xffffff))
-                            .child(icon("settings", 18.)),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(self.font() * 1.05))
-                            .font_weight(FontWeight::BOLD)
-                            .child(self.t("settings.title")),
-                    ),
-            );
+        let (accent, hover) = (p.accent, p.hover);
+        let mut sidebar = column().flex_none().px(px(12.)).py(px(20.)).child(
+            row()
+                .gap(px(10.))
+                .px(px(8.))
+                .pb(px(16.))
+                .mb(px(12.))
+                .border_b_1()
+                .border_color(rgba(p.border))
+                .child(
+                    center()
+                        .size(px(32.))
+                        .rounded(px(8.))
+                        .bg(rgb(accent))
+                        .text_color(rgb(0xffffff))
+                        .child(icon("settings", 18.)),
+                )
+                .child(
+                    div()
+                        .text_size(px(self.font() * 1.05))
+                        .font_weight(FontWeight::BOLD)
+                        .child(self.t("settings.title")),
+                ),
+        );
         for (i, s) in self.ui.sections.iter().enumerate() {
+            let active = i == index;
+            let foreground = rgb(if active { 0xffffff } else { p.muted });
             sidebar = sidebar.child(
                 row()
-                    .id(("section", i))
+                    .id((if active { "section-active" } else { "section" }, i))
                     .px(px(12.))
                     .py(px(10.))
                     .mb(px(4.))
@@ -390,29 +567,58 @@ impl Client {
                     .rounded(px(8.))
                     .cursor_pointer()
                     .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(p.muted))
-                    .when(i == index, |d| d.bg(rgb(accent)).text_color(rgb(0xffffff)))
-                    .when(i != index, |d| {
-                        d.hover(move |d| d.bg(rgb(hover)).text_color(rgb(text)))
-                    })
-                    .child(icon(&s.icon, 18.))
-                    .child(div().truncate().child(self.t(&s.title)))
-                    .when(s.id == "mcp" && self.config.mcp_enabled, |d| {
-                        d.child(
-                            div()
-                                .ml_auto()
-                                .size(px(8.))
-                                .rounded_full()
-                                .bg(rgb(0x2ea44f)),
-                        )
-                    })
+                    .text_color(foreground)
+                    .when(active, |d| d.bg(rgb(accent)))
+                    .when(!active, |d| d.hover(move |d| d.bg(rgb(hover))))
+                    .child(icon(&s.icon, 18.).text_color(foreground))
+                    .child(
+                        div()
+                            .truncate()
+                            .text_color(foreground)
+                            .child(self.t(&s.title)),
+                    )
+                    .when(
+                        (s.id == "mcp" && self.config.mcp_enabled)
+                            || (s.id == "openai-tunnel"
+                                && self
+                                    .services
+                                    .tunnel_status
+                                    .as_ref()
+                                    .is_some_and(|status| status.enabled)),
+                        |d| {
+                            d.child(
+                                div()
+                                    .ml_auto()
+                                    .size(px(8.))
+                                    .rounded_full()
+                                    .bg(rgb(0x2ea44f)),
+                            )
+                        },
+                    )
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.settings_page = i;
+                        this.settings_state.notice = None;
+                        this.settings_state.deleting = None;
+                        this.preferences.section = this.ui.sections[i].id.clone();
+                        this.schedule_save(cx);
+                        this.dropdown = None;
                         this.page = Page::Settings(i);
                         cx.notify();
                     })),
             );
         }
+        let sidebar = div()
+            .id("settings-tabs")
+            .relative()
+            .flex_none()
+            .h_full()
+            .overflow_y_scroll()
+            .track_scroll(&self.settings_state.sidebar)
+            .bg(rgb(p.surface))
+            .border_r_1()
+            .border_color(rgba(p.border))
+            .child(sidebar)
+            .vertical_scrollbar(&self.settings_state.sidebar);
         let section = &self.ui.sections[index];
         let hint = |s: String| {
             div()
@@ -422,8 +628,8 @@ impl Client {
                 .child(s)
         };
         let mut panel = div()
+            .overflow_y_scrollbar()
             .id(("settings-panel", index))
-            .overflow_y_scroll()
             .flex_1()
             .min_w_0()
             .px(px(40.))
@@ -440,15 +646,20 @@ impl Client {
                             .text_size(px(self.font() + 2.))
                             .font_weight(FontWeight::BOLD)
                             .mb(px(6.))
-                            .child(self.t(&section.title)),
+                            .child(self.t(&section.heading)),
                     )
-                    .children(section.subtitle.as_ref().map(|s| hint(self.t(s)))),
+                    .children(section.subtitle.as_ref().map(|s| hint(self.t(s))))
+                    .when(section.id == "openai-tunnel", |d| {
+                        d.child(self.tunnel_setup())
+                    }),
             );
         let rows: Vec<_> = section
             .rows
             .iter()
-            .filter(|r| {
-                r.field.as_deref() != Some("sidebarPosition") || self.config.sidebar_enabled
+            .filter(|r| match section.id.as_str() {
+                "mcp" => r.label == "mcp.enableNow",
+                "openai-tunnel" => false,
+                _ => r.field.as_deref() != Some("sidebarPosition") || self.config.sidebar_enabled,
             })
             .collect();
         for (i, r) in rows.iter().enumerate() {
@@ -462,9 +673,10 @@ impl Client {
                 panel = panel.child(
                     row()
                         .gap(px(8.))
-                        .mt(px(20.))
+                        .mt(px(if i == 0 { 20. } else { 44. }))
                         .mb(px(12.))
                         .font_weight(FontWeight::SEMIBOLD)
+                        .text_size(px(self.font() * 1.05))
                         .child(icon(glyph, 18.).text_color(rgb(accent)))
                         .child(self.t(title)),
                 );
@@ -487,9 +699,11 @@ impl Client {
                     .gap(px(24.))
                     .min_h(px(64.))
                     .py(px(18.))
-                    .when(i + 1 < rows.len(), |d| {
-                        d.border_b_1().border_color(rgba(p.border))
-                    })
+                    .when(field == "keywordHighlighting", |d| d.items_start())
+                    .when(
+                        i + 1 < rows.len() && rows[i + 1].label != "settings.searchHistory",
+                        |d| d.border_b_1().border_color(rgba(p.border)),
+                    )
                     .child(
                         column()
                             .flex_1()
@@ -500,7 +714,28 @@ impl Client {
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .child(self.t(&r.label)),
                             )
-                            .children(r.hint.as_ref().map(|s| hint(self.t(s)))),
+                            .children(r.hint.as_ref().map(|s| hint(self.t(s))))
+                            .when(field == "keywordHighlighting", |d| {
+                                d.child(self.keyword_colors())
+                            })
+                            .when(field == "mcp.enableNow", |d| {
+                                let status = self.services.mcp_status.as_ref();
+                                let key = match status.map(|s| s.state) {
+                                    Some(yassh_gpui::mcp::ServerState::Running) => {
+                                        "mcp.statusRunning"
+                                    }
+                                    Some(yassh_gpui::mcp::ServerState::Failed) => {
+                                        "mcp.statusFailed"
+                                    }
+                                    _ if self.config.mcp_enabled => "mcp.statusStarting",
+                                    _ => "mcp.statusDisabled",
+                                };
+                                d.child(hint(self.t(key))).children(
+                                    status
+                                        .and_then(|s| s.error.as_ref())
+                                        .map(|error| hint(self.t(error))),
+                                )
+                            }),
                     )
                     .child(control),
             );
@@ -557,27 +792,35 @@ impl Client {
                     ),
             );
         }
-        if section.id == "file-associations" {
-            if self.config.file_associations.is_empty() {
-                panel = panel.child(self.t("settings.fileAssociationEmpty"));
-            }
-            for (ext, path) in &self.config.file_associations {
-                panel = panel.child(div().py_2().child(format!("{ext}    {path}")));
-            }
+        panel = match section.id.as_str() {
+            "file-associations" => panel.child(self.associations(cx)),
+            "openai-tunnel" => panel.child(self.tunnel(cx)),
+            "mcp" if self.config.mcp_enabled => panel.child(self.mcp_settings(cx)),
+            "backup" => panel.children(self.backup_unlock(cx)).child(
+                row()
+                    .items_start()
+                    .mt(px(12.))
+                    .rounded(px(8.))
+                    .py(px(12.))
+                    .px(px(16.))
+                    .gap(px(10.))
+                    .bg(rgb(p.hover))
+                    .child(icon("shield-alert", 18.).text_color(rgb(accent)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(hint(self.t("settings.backupRestoreNotice"))),
+                    ),
+            ),
+            _ => panel,
+        };
+        if let Some(key) = self.settings_state.notice.as_deref() {
+            panel = panel.child(hint(self.t(key)).mt(px(12.)));
         }
-        panel = panel.child(
-            hint(self.t(
-                if matches!(
-                    section.id.as_str(),
-                    "interface" | "terminal" | "tabs" | "sftp"
-                ) {
-                    "gpui.preview"
-                } else {
-                    "gpui.readOnly"
-                },
-            ))
-            .mt(px(16.)),
-        );
+        if section.id == "mcp" {
+            panel = panel.child(hint(self.t("gpui.mcpReadOnlyNotice")).mt(px(16.)));
+        }
         div().flex().flex_1().min_h_0().child(sidebar).child(panel)
     }
 }

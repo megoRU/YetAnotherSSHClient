@@ -772,7 +772,7 @@ fn temp_path(path: &std::path::Path) -> PathBuf {
 /// настоящий файл и писал на его месте**. Параллельная запись из
 /// `save_async()` могла прийтись ровно на этот момент и оставить на диске
 /// усечённый JSON. Атомарная запись убирает окно, в котором файл неполон.
-fn write_atomic_sync(path: &PathBuf, contents: &[u8]) -> Result<(), String> {
+pub fn write_atomic_sync(path: &PathBuf, contents: &[u8]) -> Result<(), String> {
     let temp = temp_path(path);
     if let Err(err) = write_private_sync(&temp, contents) {
         let _ = std::fs::remove_file(&temp);
@@ -946,6 +946,19 @@ async fn write_private(path: &std::path::Path, contents: &[u8]) -> std::io::Resu
 fn set_cache(config: AppConfig) {
     if let Ok(mut guard) = cache().lock() {
         *guard = Some(config);
+    }
+}
+
+/// Обновляет снимок настроек процесса нативного клиента без записи базового файла.
+pub fn cache_runtime_config(config: AppConfig) {
+    set_cache(config);
+}
+
+pub fn update_runtime_config(update: impl FnOnce(&mut AppConfig)) {
+    if let Ok(mut guard) = cache().lock() {
+        if let Some(config) = guard.as_mut() {
+            update(config);
+        }
     }
 }
 

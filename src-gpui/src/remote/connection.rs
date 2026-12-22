@@ -520,9 +520,9 @@ impl Remote {
             .child(actions);
         div().flex_1().min_w_0().min_h_0().child(
             div()
-                .id(("connection", tab))
                 .size_full()
-                .overflow_y_scroll()
+                .overflow_y_scrollbar()
+                .id(("connection", tab))
                 .child(form),
         )
     }
