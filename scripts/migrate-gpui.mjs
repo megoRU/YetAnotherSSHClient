@@ -113,8 +113,13 @@ const icons = new Set([...sections.map(s => s.icon),
   'house', 'terminal', 'settings', 'plus', 'minus', 'x', 'layout-grid', 'layout-list', 'rows-2', 'search',
   'folder-plus', 'folder', 'chevron-right', 'chevron-down', 'pencil', 'trash-2', 'server', 'globe', 'ellipsis',
   'check', 'folder-open', 'file', 'refresh-cw', 'arrow-up', 'eye', 'eye-off', 'copy', 'save', 'plug', 'key-round', 'play', 'app-window', 'chevron-up', 'chevron-left', 'languages', 'sparkles', 'palette', 'pen',
+  'lock-open', 'power', 'hard-drive', 'flame', 'users', 'activity', 'lock', 'clock', 'box',
+  'share-2', 'loader-circle', 'shield-check',
+  'upload', 'download', 'square-pen', 'mouse-pointer-2', 'shield',
+  'triangle-alert',
 ])
 const vectors = Object.fromEntries([...icons].map(name => [name, lucide(name)]))
+vectors['bookmark-filled'] = vectors.bookmark.replace('fill="none"', 'fill="black"')
 const captions = [...read('src/components/layout/TitleBar.svelte').matchAll(/<svg\s+width="16"[\s\S]*?<\/svg>/g)]
   .map(m => m[0]).filter(svg => svg.includes('stroke-width="1"'))
 if (captions.length !== 4) throw Error('Изменилась разметка кнопок окна')

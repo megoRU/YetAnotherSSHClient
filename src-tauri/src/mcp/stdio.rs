@@ -14,6 +14,7 @@ use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep};
 
 use super::{error_response, initialize_result, protocol_version, success_response, tools_list};
+use crate::config::AppConfig;
 
 #[cfg(windows)]
 #[path = "stdio/windows.rs"]
@@ -45,12 +46,22 @@ struct Settings {
     mcp_token: String,
 }
 
+type LoadConfig = fn() -> Option<AppConfig>;
+
 impl Settings {
-    fn read() -> Result<Self, &'static str> {
-        let settings = crate::paths::config_path()
-            .and_then(|path| std::fs::read(path).ok())
-            .and_then(|raw| serde_json::from_slice::<Self>(&raw).ok())
-            .ok_or(SERVER_UNAVAILABLE)?;
+    fn read(load_config: Option<LoadConfig>) -> Result<Self, &'static str> {
+        let settings = if let Some(load_config) = load_config {
+            load_config().map(|config| Self {
+                mcp_enabled: config.mcp_enabled,
+                mcp_port: config.mcp_port,
+                mcp_token: config.mcp_token,
+            })
+        } else {
+            crate::paths::config_path()
+                .and_then(|path| std::fs::read(path).ok())
+                .and_then(|raw| serde_json::from_slice::<Self>(&raw).ok())
+        }
+        .ok_or(SERVER_UNAVAILABLE)?;
         if !settings.mcp_enabled || settings.mcp_token.is_empty() {
             return Err("Enable MCP in YASSH Client settings.");
         }
@@ -59,6 +70,7 @@ impl Settings {
 }
 
 struct Bridge {
+    load_config: Option<LoadConfig>,
     client: Client,
     initialize: Value,
     session: Mutex<Option<String>>,
@@ -133,7 +145,7 @@ impl Bridge {
     }
 
     async fn tool_call(&self, message: &Value) -> Result<Value, &'static str> {
-        let settings = Settings::read()?;
+        let settings = Settings::read(self.load_config)?;
         let session = self.session(&settings, None).await?;
         let result = self.post(&settings, Some(&session), message).await;
         // HTTP 404 означает, что сессия устарела и сервер ещё не вызвал инструмент.
@@ -180,26 +192,36 @@ fn launch_app() -> std::io::Result<()> {
 
 /// В этом режиме stdout зарезервирован для ответов JSON-RPC.
 pub fn run() {
+    run_bridge(None);
+}
+
+pub fn run_with_config(load_config: LoadConfig) {
+    run_bridge(Some(load_config));
+}
+
+fn run_bridge(load_config: Option<LoadConfig>) {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .expect("failed to start MCP runtime");
     runtime.block_on(async {
         #[cfg(windows)]
-        tokio::select! {
-            biased;
-            _ = windows::wait_for_app_exit() => {}
-            _ = serve() => {}
+        if load_config.is_none() {
+            tokio::select! {
+                biased;
+                _ = windows::wait_for_app_exit() => {}
+                _ = serve(load_config) => {}
+            }
+            return;
         }
-        #[cfg(not(windows))]
-        serve().await;
+        serve(load_config).await;
     });
     // У агента может оставаться открытым stdin. Блокирующее чтение Tokio
     // нельзя отменить, а обычный Drop runtime ждал бы его даже после выхода GUI.
     runtime.shutdown_background();
 }
 
-async fn serve() {
+async fn serve(load_config: Option<LoadConfig>) {
     let Ok(client) = Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
@@ -238,7 +260,7 @@ async fn serve() {
                 match method {
                     Some("initialize") if bridge.is_none() => {
                         let version = protocol_version(&message["params"]);
-                        bridge = Some(Arc::new(Bridge { client: client.clone(), initialize: message, session: Mutex::new(None) }));
+                        bridge = Some(Arc::new(Bridge { load_config, client: client.clone(), initialize: message, session: Mutex::new(None) }));
                         success_response(id, initialize_result(version))
                     }
                     Some("initialize") => error_response(id, -32600, "Session already initialized"),

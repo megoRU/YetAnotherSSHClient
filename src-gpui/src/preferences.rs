@@ -48,10 +48,31 @@ preferences! {
     sftp_sound_enabled: bool, sftp_sound_volume: f32, sftp_flash_icon: bool,
     sftp_delete_partial_on_cancel: bool, file_associations: BTreeMap<String, String>,
     is_onboarding_completed: bool, telemetry_enabled: bool, client_id: String,
-    mcp_enabled: bool, mcp_port: u16, mcp_allowed_server_ids: Vec<String>,
+    mcp_enabled: bool, mcp_port: u16, mcp_listen_address: String,
+    mcp_dangerous_command_mode: String, mcp_disabled_danger_commands: Vec<String>,
+    mcp_allowed_server_ids: Vec<String>,
 }
 
 impl State {
+    // У окна GPUI и его stdio-моста общий токен. Ротация не меняет профиль Tauri.
+    fn mcp_token_path() -> Option<PathBuf> {
+        Some(paths::config_dir()?.join(".minissh_gpui_mcp_token"))
+    }
+
+    pub fn apply_mcp_token(config: &mut AppConfig) {
+        if let Some(token) = Self::mcp_token_path()
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .filter(|token| !token.is_empty())
+        {
+            config.mcp_token = token;
+        }
+    }
+
+    pub fn store_mcp_token(token: &str) -> Result<(), String> {
+        let path = Self::mcp_token_path().ok_or_else(|| "mcp.clientConfigCopyError".to_owned())?;
+        config::write_atomic_sync(&path, token.as_bytes()).map_err(|error| error.to_string())
+    }
+
     fn path() -> Option<PathBuf> {
         Some(paths::config_dir()?.join(".minissh_gpui.json"))
     }

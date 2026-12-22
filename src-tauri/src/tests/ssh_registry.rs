@@ -1,6 +1,6 @@
 use super::*;
 use crate::tests::ssh_server::{ServerOptions, TestServer};
-use tokio::io::AsyncReadExt as _;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 /// Реестр с готовой сессией оболочки на тестовом сервере.
 ///

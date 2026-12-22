@@ -6,8 +6,10 @@ use std::collections::HashSet;
 #[derive(Default)]
 pub struct HomeState {
     pub collapsed: HashSet<usize>,
+    pub notice: Option<&'static str>,
     dialog: Option<CategoryDialog>,
     menu: Option<(usize, Point<Pixels>)>,
+    forward_tab_menu: Option<(usize, Point<Pixels>)>,
     deleting_server: Option<usize>,
 }
 struct CategoryDialog {
@@ -66,6 +68,17 @@ impl Client {
         cx: &mut Context<Self>,
     ) {
         self.home_state.menu = Some((index, position));
+        self.home_state.forward_tab_menu = None;
+        cx.notify();
+    }
+    pub fn show_forward_tab_menu(
+        &mut self,
+        tab: usize,
+        position: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        self.home_state.menu = None;
+        self.home_state.forward_tab_menu = Some((tab, position));
         cx.notify();
     }
     fn home_header(&self, width: f32, count: usize, window: &Window, cx: &Context<Self>) -> Div {
@@ -322,8 +335,8 @@ impl Client {
         }
     }
 
-    fn move_server(&mut self, source: usize, group: usize, visible: &[usize], slot: usize) {
-        let servers = &mut self.config.favorites;
+    fn move_server(config: &mut AppConfig, source: usize, group: usize, visible: &[usize], slot: usize) {
+        let servers = &mut config.favorites;
         if let Some(from) = visible.iter().position(|&i| i == source) {
             let to = slot.min(visible.len() - 1);
             let pairs = visible[from.min(to)..=from.max(to)].windows(2);
@@ -338,11 +351,7 @@ impl Client {
             }
         } else {
             let mut moved = servers.remove(source);
-            moved.category_id = self
-                .config
-                .server_categories
-                .get(group)
-                .map(|g| g.id.clone());
+            moved.category_id = config.server_categories.get(group).map(|g| g.id.clone());
             let anchor = visible
                 .get(slot)
                 .copied()
@@ -409,10 +418,14 @@ impl Client {
                         if !this.home_state.collapsed.insert(i) {
                             this.home_state.collapsed.remove(&i);
                         }
-                    } else if let Some(g) = this.config.server_categories.get_mut(i) {
-                        g.collapsed = !folded;
                     } else {
-                        this.config.uncategorized_collapsed = !folded;
+                        this.edit_catalog(|config| {
+                            if let Some(g) = config.server_categories.get_mut(i) {
+                                g.collapsed = !folded;
+                            } else {
+                                config.uncategorized_collapsed = !folded;
+                            }
+                        }, cx);
                     }
                     cx.notify();
                 })),
@@ -491,6 +504,9 @@ impl Client {
             .pb(px(pad))
             .child(self.home_header(width, count, window, cx))
             .when(self.config_error, |d| d.child(self.t("gpui.issue")))
+            .when_some(self.home_state.notice, |d, key| {
+                d.child(div().text_color(rgb(0xef4444)).child(self.t(key)))
+            })
             .when(count == 0 && !query.is_empty(), |d| {
                 d.child(empty().child(self.t("home.noResults")))
             });
@@ -509,7 +525,7 @@ impl Client {
             let drop_at = |slot: usize| {
                 let visible = servers.clone();
                 cx.listener(move |this, drag: &DragServer, _, cx| {
-                    this.move_server(drag.0, i, &visible, slot);
+                    this.edit_catalog(|config| Self::move_server(config, drag.0, i, &visible, slot), cx);
                     cx.stop_propagation();
                     cx.notify();
                 })
@@ -642,29 +658,33 @@ impl Client {
         if !dialog.deleting && (name.is_empty() || duplicate) {
             return;
         }
-        let categories = &mut self.config.server_categories;
-        if let Some(i) = dialog.index {
-            if dialog.deleting {
-                let removed = categories.remove(i);
-                for s in &mut self.config.favorites {
-                    if s.category_id.as_ref() == Some(&removed.id) {
-                        s.category_id = None;
+        let index = dialog.index;
+        let deleting = dialog.deleting;
+        if !self.edit_catalog(|config| {
+            let categories = &mut config.server_categories;
+            if let Some(i) = index {
+                if deleting {
+                    let removed = categories.remove(i);
+                    for server in &mut config.favorites {
+                        if server.category_id.as_ref() == Some(&removed.id) {
+                            server.category_id = None;
+                        }
                     }
+                    config.uncategorized_collapsed = false;
+                } else {
+                    categories[i].name = name;
                 }
-                self.config.uncategorized_collapsed = false;
             } else {
-                categories[i].name = name;
+                categories.push(ServerCategory {
+                    id: yassh_gpui::paths::new_uuid(),
+                    name,
+                    collapsed: false,
+                });
             }
-        } else {
-            let mut id = categories.len();
-            while categories.iter().any(|g| g.id == format!("preview-{id}")) {
-                id += 1;
-            }
-            categories.push(ServerCategory {
-                id: format!("preview-{id}"),
-                name,
-                collapsed: false,
-            });
+        }, cx) {
+            return;
+        }
+        if index.is_none() {
             self.search.update(cx, |s, cx| s.set_value("", w, cx));
         }
         self.home_state.collapsed.clear();
@@ -672,19 +692,23 @@ impl Client {
         cx.notify();
     }
     pub fn dismiss_overlay(&mut self, cx: &mut Context<Self>) {
-        self.dropdown = None;
         self.home_state.menu = None;
+        self.home_state.forward_tab_menu = None;
         self.home_state.dialog = None;
         self.home_state.deleting_server = None;
         cx.notify();
     }
     pub fn home_overlay(&self, cx: &Context<Self>) -> Option<AnyElement> {
-        let p = self.ui.palette();
         if let Some((index, position)) = self.home_state.menu {
             return Some(self.server_menu(index, position, cx));
         }
         if let Some(index) = self.home_state.deleting_server {
             return Some(self.delete_server_dialog(index, cx));
+        }
+        if let Some((tab, position)) = self.home_state.forward_tab_menu
+            && let Some(menu) = self.forward_tab_menu(tab, position, cx)
+        {
+            return Some(menu);
         }
         let dialog = self.home_state.dialog.as_ref()?;
         let (name, duplicate) = self.category_name(dialog, cx);
@@ -696,6 +720,17 @@ impl Client {
             "home.renameCategory"
         } else {
             "home.newCategory"
+        };
+        let confirm_button = if deleting {
+            Self::button_with_colors(
+                "save",
+                self.t("common.delete"),
+                rgb(0xef4444),
+                rgb(0xffffff),
+                rgb(0xdc2626).into(),
+            )
+        } else {
+            self.button("save", self.t("common.save"), true)
         };
         let panel = self
             .surface()
@@ -722,13 +757,9 @@ impl Client {
                         .child(self.t("home.duplicateCategory")),
                 )
             })
-            .child(
-                div()
-                    .mt(px(8.))
-                    .text_color(rgb(p.muted))
-                    .text_size(px(self.font() - 2.))
-                    .child(self.t("gpui.preview")),
-            )
+            .when_some(self.home_state.notice, |d, key| {
+                d.child(div().mt(px(8.)).text_color(rgb(0xef4444)).child(self.t(key)))
+            })
             .child(
                 row()
                     .justify_end()
@@ -742,20 +773,13 @@ impl Client {
                             })),
                     )
                     .child(
-                        self.button(
-                            "save",
-                            self.t(if deleting {
-                                "common.delete"
-                            } else {
-                                "common.save"
+                        confirm_button
+                            .when(!enabled, |d| d.opacity(0.6).cursor_default())
+                            .when(enabled, |d| {
+                                d.on_click(
+                                    cx.listener(|this, _, w, cx| this.confirm_category(w, cx)),
+                                )
                             }),
-                            true,
-                        )
-                        .when(deleting, |d| d.bg(rgb(0xef4444)))
-                        .when(!enabled, |d| d.opacity(0.6).cursor_default())
-                        .when(enabled, |d| {
-                            d.on_click(cx.listener(|this, _, w, cx| this.confirm_category(w, cx)))
-                        }),
                     ),
             );
         Some(

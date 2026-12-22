@@ -72,4 +72,6 @@
     span { display: block; margin-top: 8px; color: var(--danger, #ef4444); }
     footer { display: flex; justify-content: flex-end; gap: 10px; margin-top: 22px; }
     button { padding: 9px 16px; }
+    button.btn-danger { transition: background-color 0.2s ease; }
+    button.btn-danger:hover:not(:disabled) { background-color: #dc2626 !important; }
 </style>

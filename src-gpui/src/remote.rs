@@ -1,7 +1,10 @@
 use super::*;
+use std::sync::Arc;
 mod browser;
 mod connection;
-use std::time::Duration;
+mod file_actions;
+mod sftp_connection;
+use std::time::{Duration, Instant};
 use yassh_gpui::{
     config::SshConfig,
     secrets,
@@ -34,16 +37,28 @@ pub struct Remote {
     port: Entity<InputState>,
     user: Entity<InputState>,
     secret: Entity<InputState>,
+    forwarding_auth: Arc<SessionAuth>,
     command: Entity<InputState>,
     phase: Phase,
+    approved_fingerprint: Option<String>,
+    fingerprint_focus: FocusHandle,
     error: Option<String>,
     files: bool,
+    sftp_started: bool,
+    sftp_reconnect: Option<Instant>,
     dir: Directory,
     browser: browser::Browser,
     output: String,
 }
 
 impl Remote {
+    pub fn forwarding_profile(&self, cx: &App) -> Option<(SshConfig, Arc<SessionAuth>)> {
+        let server = self.saved
+            .clone()
+            .or_else(|| matches!(self.phase, Phase::Ready(_)).then(|| self.profile(cx)))?;
+        Some((server, self.forwarding_auth.clone()))
+    }
+
     pub fn connected_server_id(&self) -> Option<String> {
         if matches!(self.phase, Phase::Ready(_)) {
             self.saved.as_ref().and_then(|server| server.id.clone())
@@ -54,7 +69,35 @@ impl Remote {
 }
 
 impl Client {
+    pub(super) fn show_remote_console(&mut self, tab: usize, cx: &mut Context<Self>) {
+        if let Some(remote) = self.remotes.get_mut(&tab)
+            && remote.can_show_console()
+            && remote.pending.is_none()
+        {
+            remote.browser.dismiss_menu();
+            remote.browser.dialog = None;
+            remote.error = None;
+            remote.files = false;
+            self.page = Page::Remote(tab);
+            cx.notify();
+        }
+    }
+
     pub fn close_remote(&mut self, tab: usize, cx: &mut Context<Self>) {
+        if self.close_forwarding(tab) {
+            if self.page == Page::Remote(tab) {
+                let tabs = self.remotes.keys().chain(self.forwards.keys());
+                let adjacent = tabs
+                    .clone()
+                    .copied()
+                    .filter(|&id| id < tab)
+                    .max()
+                    .or_else(|| tabs.copied().min());
+                self.page = adjacent.map_or(Page::Home, Page::Remote);
+            }
+            cx.notify();
+            return;
+        }
         let Some(remote) = self.remotes.remove(&tab) else {
             return;
         };
@@ -100,7 +143,11 @@ impl Client {
                 return;
             }
             if matches!(event, InputEvent::PressEnter { .. }) {
-                this.connect(tab, window, cx);
+                if this.remotes.get(&tab).is_some_and(|remote| remote.files && remote.sftp_started) {
+                    this.retry_sftp(tab, window, cx);
+                } else {
+                    this.connect(tab, window, cx);
+                }
             }
         })
         .detach();
@@ -133,8 +180,12 @@ impl Client {
                 saved,
                 files,
                 phase: Phase::Form,
+                approved_fingerprint: None,
+                fingerprint_focus: cx.focus_handle(),
+                sftp_started: false,
+                sftp_reconnect: None,
                 dir: Directory::default(),
-                browser: Default::default(),
+                browser: browser::Browser::new(cx),
                 error: None,
                 output: String::new(),
                 draft,
@@ -142,6 +193,7 @@ impl Client {
                 port,
                 user,
                 secret,
+                forwarding_auth: Arc::default(),
                 command,
             },
         );
@@ -182,9 +234,16 @@ impl Client {
                     return;
                 }
                 remote.pending = None;
+                remote.browser.set_directory_loading(false, cx);
+                let failed = result.is_err();
                 match result {
                     Ok(value) => finish(this, value, window, cx),
                     Err(key) => remote.error = Some(key),
+                }
+                if let Some(remote) = this.remotes.get_mut(&tab)
+                    && remote.pending.is_none()
+                {
+                    remote.browser.finish_transfer(failed);
                 }
                 cx.notify();
             });
@@ -193,15 +252,32 @@ impl Client {
     }
 
     fn connect(&mut self, tab: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.connect_remote(tab, false, window, cx);
+    }
+
+    fn accept_fingerprint(&mut self, tab: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.connect_remote(tab, true, window, cx);
+    }
+
+    fn connect_remote(
+        &mut self,
+        tab: usize,
+        accept_fingerprint: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(r) = self.remotes.get_mut(&tab) else {
             return;
         };
         if r.pending.is_some() {
             return;
         }
-        if matches!(r.phase, Phase::Ready(_)) {
+        if matches!(r.phase, Phase::Ready(_))
+            || matches!(r.phase, Phase::Fingerprint(_)) != accept_fingerprint
+        {
             return;
         }
+        r.sftp_reconnect = None;
         let mut server = r.profile(cx);
         let invalid = if server.host.is_empty() {
             Some("connection.hostRequired")
@@ -227,6 +303,9 @@ impl Client {
             return;
         }
         let secret = r.secret.read(cx).value().to_string();
+        if r.files {
+            r.sftp_started = true;
+        }
         let mut auth = SessionAuth::default();
         if !secret.is_empty() {
             if server.auth_type_is_key() {
@@ -235,16 +314,33 @@ impl Client {
                 auth.password = Some(secret.clone());
             }
         }
-        // Фиксируем профиль до разового подтверждения отпечатка.
-        let favorite = (r.saved.is_none() && r.draft.favorite).then(|| server.clone());
+        let mut approved = None;
         let challenge = match std::mem::replace(&mut r.phase, Phase::Form) {
-            Phase::Challenge(conn, prompt) => Some((conn, prompt)),
+            Phase::Challenge(conn, prompt) => {
+                approved = r.approved_fingerprint.take();
+                Some((conn, prompt))
+            }
             Phase::Fingerprint(value) => {
-                server.fingerprint = Some(value);
+                approved = Some(value);
                 None
             }
             _ => None,
         };
+        if approved.is_some() {
+            server.fingerprint.clone_from(&approved);
+        }
+        let forwarding_auth = match &challenge {
+            Some((_, SecretPrompt::Passphrase)) => SessionAuth {
+                key_passphrase: Some(secret.clone()),
+                ..Default::default()
+            },
+            Some((_, SecretPrompt::Password { .. })) => SessionAuth {
+                password: Some(secret.clone()),
+                ..Default::default()
+            },
+            None => auth.clone(),
+        };
+        let profile = server.clone();
         let recover = r.saved.is_some() || server.id.is_some();
         let job = async move {
             let handshake = async {
@@ -272,8 +368,17 @@ impl Client {
                 .map_err(|_| "common.tcpTimeout".to_owned())?
                 .map_err(|e| match e {
                     SshError::AuthRejected => "terminal.authFailed".into(),
+                    SshError::PrivateKey(e)
+                        if matches!(e.failure, yassh_gpui::keys::PrivateKeyFailure::Passphrase) =>
+                    {
+                        "errors.keyPassphraseRequired".into()
+                    }
                     SshError::PrivateKey(e) => e.localized(),
                     SshError::VaultLocked => "errors.vaultLocked".into(),
+                    SshError::Localized(message) => message,
+                    SshError::Io(error) => {
+                        yassh_gpui::i18n::t("errors.socketError", &[("message", &error.to_string())])
+                    }
                     _ => "common.networkError".into(),
                 })
         };
@@ -297,19 +402,72 @@ impl Client {
                     }
                     ConnectOutcome::Ready(conn) => Phase::Ready(conn),
                 };
-                if let Some(item) = favorite
-                    && matches!(r.phase, Phase::Ready(_))
-                {
-                    r.save_preview(&mut this.config, item);
+                if !matches!(r.phase, Phase::Ready(_)) {
+                    if matches!(r.phase, Phase::Challenge(..)) {
+                        r.approved_fingerprint = approved;
+                    }
+                    if this.page == Page::Remote(tab) {
+                        r.focus_sftp_content(window, cx);
+                    }
+                    return;
                 }
-                if r.files && matches!(r.phase, Phase::Ready(_)) {
-                    let path = r.profile(cx).sftp_default_directory.unwrap_or_default();
+                r.forwarding_auth = Arc::new(forwarding_auth);
+                let browse = r.files;
+                let previous = r.saved.clone().or_else(|| r.draft.original.clone());
+                let is_new = r.saved.is_none() && r.draft.favorite;
+                let path = profile.sftp_default_directory.clone().unwrap_or_default();
+                let result = this.save_connected_profile(profile, previous, approved, is_new, cx);
+                if browse {
                     this.browse(tab, path, window, cx);
+                }
+                let remote = this.remotes.get_mut(&tab).unwrap();
+                match result {
+                    Ok(Some(saved)) => remote.saved = Some(saved),
+                    Ok(None) => {}
+                    Err(key) => remote.error = Some(key.into()),
                 }
             },
             window,
             cx,
         );
+    }
+
+    fn save_connected_profile(
+        &mut self,
+        mut profile: SshConfig,
+        previous: Option<SshConfig>,
+        approved: Option<String>,
+        is_new: bool,
+        cx: &mut Context<Self>,
+    ) -> Result<Option<SshConfig>, &'static str> {
+        if !is_new && (approved.is_none() || previous.is_none()) {
+            return Ok(None);
+        }
+        if previous.as_ref().is_some_and(|previous| {
+            !self.config.favorites.iter().any(|server| catalog::same_server(server, previous))
+        }) {
+            self.home_state.notice = Some("gpui.catalogConflict");
+            return Err("gpui.catalogConflict");
+        }
+        let saved = if is_new {
+            if profile.id.is_none() {
+                profile.id = Some(yassh_gpui::paths::new_uuid());
+            }
+            self.edit_catalog(|config| Remote::store_profile(config, previous.as_ref(), profile.clone()), cx)
+        } else {
+            let previous = previous.unwrap();
+            self.edit_catalog(|config| {
+                if let Some(server) = config.favorites.iter_mut().find(|server| catalog::same_server(server, &previous)) {
+                    server.fingerprint = approved;
+                    profile = server.clone();
+                }
+            }, cx)
+        };
+        if saved {
+            Ok(Some(profile))
+        } else {
+            Err(self.home_state.notice.unwrap_or("gpui.catalogSaveError"))
+        }
     }
 
     fn execute(&mut self, tab: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -352,10 +510,19 @@ impl Client {
     }
 
     fn browse(&mut self, tab: usize, path: String, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(r) = self.remotes.get(&tab) else {
+        let Some(r) = self.remotes.get_mut(&tab) else {
             return;
         };
         let Phase::Ready(conn) = &r.phase else { return };
+        if r.pending.is_some() || r.browser.dialog.is_some() {
+            return;
+        }
+        r.browser.dismiss_menu();
+        r.browser.clear_selection();
+        if r.files && !r.dir.path.is_empty() && self.page == Page::Remote(tab) {
+            r.browser.focus_list(window, cx);
+        }
+        r.browser.set_directory_loading(true, cx);
         let conn = conn.clone();
         self.request(
             tab,
@@ -363,17 +530,33 @@ impl Client {
                 tokio::time::timeout(Duration::from_secs(45), async {
                     let sftp = subsystem::open_subsystem(&conn)
                         .await
-                        .map_err(|_| "errors.sftpClientNotFound".to_owned())?;
+                        .map_err(|error| {
+                            yassh_gpui::i18n::t("errors.sftpOpenError", &[("message", &error.to_string())])
+                        })?;
                     let path = files::realpath(&sftp, if path.is_empty() { "." } else { &path })
                         .await
-                        .map_err(|_| "common.error".to_owned())?;
+                        .map_err(|message| yassh_gpui::i18n::t("errors.readdirError", &[("message", &message)]))?;
                     let entries = files::readdir(&sftp, &path).await?;
                     Ok(Directory { path, entries })
                 })
                 .await
                 .map_err(|_| "common.tcpTimeout".to_owned())?
             },
-            move |this, dir, _, _| this.remotes.get_mut(&tab).unwrap().dir = dir,
+            move |this, dir, window, cx| {
+                let remote = this.remotes.get_mut(&tab).unwrap();
+                let opened = remote.dir.path.is_empty();
+                if remote.dir.path != dir.path {
+                    remote.browser.reset_scroll();
+                }
+                remote.dir = dir;
+                if opened && this.page == Page::Remote(tab) {
+                    remote.focus_sftp_content(window, cx);
+                }
+                if opened && let Phase::Ready(connection) = &remote.phase {
+                    let connection = connection.clone();
+                    this.watch_sftp_connection(tab, connection, window, cx);
+                }
+            },
             window,
             cx,
         );
@@ -381,6 +564,10 @@ impl Client {
 }
 
 impl Remote {
+    pub(super) fn can_show_console(&self) -> bool {
+        self.files && matches!(self.phase, Phase::Ready(_))
+    }
+
     pub fn title(&self, client: &Client, cx: &App) -> String {
         if self.saved.is_none() && matches!(self.phase, Phase::Form) {
             if let Some(server) = &self.draft.original {
@@ -455,7 +642,11 @@ impl Remote {
                         .my_3()
                         .child(format!("{}   {new}", c.t("terminal.fingerprintNew"))),
                 )
-                .child(c.t("gpui.trust"))
+                .child(c.t(if self.saved.is_some() || self.draft.favorite {
+                    "gpui.saveTrust"
+                } else {
+                    "gpui.trust"
+                }))
                 .child(
                     div()
                         .mt_4()
@@ -470,7 +661,7 @@ impl Remote {
                         .child(
                             c.button("confirm", c.t("terminal.fingerprintAccept"), true)
                                 .on_click(
-                                    cx.listener(move |this, _, w, cx| this.connect(tab, w, cx)),
+                                    cx.listener(move |this, _, w, cx| this.accept_fingerprint(tab, w, cx)),
                                 ),
                         ),
                 );
@@ -512,33 +703,22 @@ impl Remote {
         form.child(actions)
     }
 
-    fn ready(&self, c: &Client, cx: &Context<Client>) -> Div {
+    fn console(&self, c: &Client, cx: &Context<Client>) -> Div {
         let tab = self.tab;
-        let mut body = column().flex_1().min_h_0();
         let p = c.ui.palette();
         let mut tabs = row()
             .gap(px(8.))
             .p(px(10.))
             .border_b_1()
             .border_color(rgba(p.border))
-            .child(
-                icon(
-                    if self.files {
-                        "folder-open"
-                    } else {
-                        "terminal"
-                    },
-                    18.,
-                )
-                .text_color(rgb(p.accent)),
-            )
+            .child(icon("terminal", 18.).text_color(rgb(p.accent)))
             .child(div().truncate().flex_1().child(self.title(c, cx)));
         for files in [false, true] {
             tabs = tabs.child(
                 c.button(
                     ("mode", files as usize),
                     c.t(if files { "gpui.files" } else { "gpui.console" }),
-                    self.files == files,
+                    !files,
                 )
                 .on_click(cx.listener(move |this, _, w, cx| {
                     let r = this.remotes.get_mut(&tab).unwrap();
@@ -546,7 +726,12 @@ impl Remote {
                         return;
                     }
                     r.files = files;
-                    if files && r.dir.path.is_empty() {
+                    r.sftp_started |= files;
+                    if files && matches!(&r.phase, Phase::Ready(connection) if connection.is_closed()) {
+                        r.phase = Phase::Form;
+                        r.dir = Directory::default();
+                        this.connect(tab, w, cx);
+                    } else if files && r.dir.path.is_empty() {
                         let path = r.profile(cx).sftp_default_directory.unwrap_or_default();
                         this.browse(tab, path, w, cx);
                     }
@@ -554,56 +739,60 @@ impl Remote {
                 })),
             );
         }
-        body = body.child(tabs);
-        if !self.files {
-            let terminal = if c.config.terminal_theme == "Interface" {
-                p
-            } else {
-                c.ui.themes
-                    .iter()
-                    .find(|t| t.name == c.config.terminal_theme)
-                    .unwrap_or(p)
-            };
-            return body
-                .gap(px(8.))
-                .pb(px(10.))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_h_0()
-                        .overflow_scrollbar()
-                        .id(("output", tab))
-                        .px(px(10.))
-                        .py(px(6.))
-                        .bg(rgb(terminal.background))
-                        .text_color(rgb(terminal.text))
-                        .font_family(c.config.terminal_font_name.clone())
-                        .text_size(px(c.config.terminal_font_size.clamp(8, 32) as f32))
-                        .child(self.output.clone()),
-                )
-                .child(
-                    div()
-                        .px(px(10.))
-                        .text_color(rgb(p.muted))
-                        .child(c.t("gpui.command")),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .gap_2()
-                        .px(px(10.))
-                        .child(div().flex_1().child(c.text_input(&self.command, 8.)))
-                        .child(
-                            c.button("run", c.t("gpui.run"), true).on_click(
-                                cx.listener(move |this, _, w, cx| this.execute(tab, w, cx)),
-                            ),
-                        ),
-                );
-        }
-        body.child(self.file_browser(c, cx))
+        let terminal = if c.config.terminal_theme == "Interface" {
+            p
+        } else {
+            c.ui.themes
+                .iter()
+                .find(|t| t.name == c.config.terminal_theme)
+                .unwrap_or(p)
+        };
+        column()
+            .flex_1()
+            .min_h_0()
+            .child(tabs)
+            .gap(px(8.))
+            .pb(px(10.))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_scrollbar()
+                    .id(("output", tab))
+                    .px(px(10.))
+                    .py(px(6.))
+                    .bg(rgb(terminal.background))
+                    .text_color(rgb(terminal.text))
+                    .font_family(c.config.terminal_font_name.clone())
+                    .text_size(px(c.config.terminal_font_size.clamp(8, 32) as f32))
+                    .child(self.output.clone()),
+            )
+            .child(
+                div()
+                    .px(px(10.))
+                    .text_color(rgb(p.muted))
+                    .child(c.t("gpui.command")),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .px(px(10.))
+                    .child(div().flex_1().child(c.text_input(&self.command, 8.)))
+                    .child(
+                        c.button("run", c.t("gpui.run"), true)
+                            .on_click(cx.listener(move |this, _, w, cx| this.execute(tab, w, cx))),
+                    ),
+            )
     }
 
     pub fn view(&self, c: &Client, window: &Window, cx: &Context<Client>) -> Div {
+        if self.files && let Phase::Fingerprint(value) = &self.phase {
+            return self.sftp_fingerprint(c, value, cx);
+        }
+        if self.files && (self.sftp_started || self.saved.is_some()) {
+            return self.file_browser(c, window, cx);
+        }
         if self.saved.is_none() && matches!(self.phase, Phase::Form) && self.pending.is_none() {
             return self.connection_view(c, window, cx);
         }
@@ -649,7 +838,7 @@ impl Remote {
             panel = panel.child(c.t("common.loading"));
         }
         if matches!(self.phase, Phase::Ready(_)) {
-            panel = panel.child(self.ready(c, cx));
+            panel = panel.child(self.console(c, cx));
         } else if self.pending.is_none() {
             panel = panel.child(
                 div()

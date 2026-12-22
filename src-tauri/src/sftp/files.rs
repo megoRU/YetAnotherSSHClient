@@ -7,7 +7,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use russh_sftp::client::SftpSession;
+use russh_sftp::client::{SftpSession, fs::Metadata};
 use serde::Serialize;
 
 use crate::i18n;
@@ -139,15 +139,14 @@ pub async fn rename(sftp: &SftpSession, old_path: &str, new_path: &str) -> Resul
 }
 
 pub async fn chmod(sftp: &SftpSession, path: &str, mode: u32) -> Result<(), String> {
-    let message = |err: String| i18n::t("errors.chmodError", &[("message", &err)]);
-    let mut attributes = sftp
-        .metadata(path.to_owned())
-        .await
-        .map_err(|err| message(err.to_string()))?;
-    attributes.permissions = Some(mode);
+    // SETSTAT применяет все переданные атрибуты, включая размер.
+    let attributes = Metadata {
+        permissions: Some(mode & 0o7777),
+        ..Metadata::default()
+    };
     sftp.set_metadata(path.to_owned(), attributes)
         .await
-        .map_err(|err| message(err.to_string()))
+        .map_err(|err| i18n::t("errors.chmodError", &[("message", &err.to_string())]))
 }
 
 /// Удаление файла или каталога (рекурсивно для каталога).

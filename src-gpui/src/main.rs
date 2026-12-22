@@ -3,6 +3,8 @@
 #[cfg(all(debug_assertions, feature = "hot-reload"))]
 mod hmr;
 
+mod catalog;
+mod forwarding;
 mod home;
 mod onboarding;
 mod preferences;
@@ -24,6 +26,15 @@ use ui::{Resources, center, column, icon, os_icon, row};
 use yassh_gpui::config::{self, AppConfig};
 
 fn main() {
+    if std::env::args_os().nth(1).is_some_and(|arg| arg == "mcp") {
+        yassh_gpui::mcp::stdio::run_with_config(|| {
+            let mut config = config::load_snapshot()?;
+            preferences::State::load().apply(&mut config);
+            preferences::State::apply_mcp_token(&mut config);
+            Some(config)
+        });
+        return;
+    }
     yassh_gpui::logger::init(env!("CARGO_PKG_VERSION"));
     let runtime = tokio::runtime::Runtime::new().expect("Tokio");
     let handle = runtime.handle().clone();
@@ -49,6 +60,7 @@ fn main() {
             let bounds = state.bounds(config.as_ref(), cx);
             if let Some(c) = config.as_mut() {
                 state.apply(c);
+                preferences::State::apply_mcp_token(c);
             }
             cx.open_window(
                 WindowOptions {
@@ -99,9 +111,9 @@ struct Client {
     search: Entity<InputState>,
     sidebar_search: Entity<InputState>,
     remotes: std::collections::BTreeMap<usize, Remote>,
+    forwards: std::collections::BTreeMap<usize, forwarding::ForwardTab>,
     next_tab: usize,
     home_state: home::HomeState,
-    dropdown: Option<settings::Dropdown>,
     settings_page: usize,
     settings_state: settings::SettingsState,
     volume: Entity<SliderState>,
@@ -183,9 +195,9 @@ impl Client {
             search,
             sidebar_search,
             remotes: Default::default(),
+            forwards: Default::default(),
             next_tab: 0,
             home_state: Default::default(),
-            dropdown: None,
             settings_page,
             settings_state: settings::SettingsState::new(window, cx),
             services: services::Services::new(backend, window, cx),
@@ -214,6 +226,11 @@ impl Client {
         theme.font_size = px(self.font());
         theme.foreground = rgb(p.text).into();
         theme.background = rgb(p.surface).into();
+        theme.popover = rgb(p.surface).into();
+        theme.popover_foreground = rgb(p.text).into();
+        theme.accent = rgb(p.accent).into();
+        theme.tokens.accent = theme.accent.into();
+        theme.accent_foreground = rgb(0xffffff).into();
         theme.muted_foreground = rgb(p.muted).into();
         theme.input = rgba(p.border).into();
         theme.border = rgba(p.border).into();
@@ -256,6 +273,16 @@ impl Client {
             })
             .into(),
         );
+        Self::button_with_colors(id, text, rgb(bg), rgb(fg), hover)
+    }
+
+    fn button_with_colors(
+        id: impl Into<ElementId>,
+        text: impl IntoElement,
+        background: Rgba,
+        foreground: Rgba,
+        hover: Hsla,
+    ) -> Stateful<Div> {
         center()
             .id(id)
             .px(px(15.))
@@ -263,8 +290,8 @@ impl Client {
             .gap(px(8.))
             .rounded(px(8.))
             .font_weight(FontWeight::SEMIBOLD)
-            .bg(rgb(bg))
-            .text_color(rgb(fg))
+            .bg(background)
+            .text_color(foreground)
             .cursor_pointer()
             .hover(move |d| d.bg(hover))
             .child(text)
@@ -333,6 +360,7 @@ impl Client {
             .child(self.title_bar(window, cx))
             .child(body)
             .children(self.home_overlay(cx))
+            .children(self.sftp_dialog_overlay(cx))
             .children(self.mcp_confirmation(cx))
             .children(self.backup_key_overlay(cx))
     }

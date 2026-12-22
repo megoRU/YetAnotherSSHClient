@@ -130,7 +130,7 @@ pub async fn connect(config: &SshConfig, session_auth: &SessionAuth) -> Result<C
             }
             return Err(err);
         }
-        Err(_) => return Err(SshError::Localized("Таймаут соединения (TCP)".to_owned())),
+        Err(_) => return Err(SshError::Localized(crate::i18n::t("common.tcpTimeout", &[]))),
     };
 
     let connection = Connection {

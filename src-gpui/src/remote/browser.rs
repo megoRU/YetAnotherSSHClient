@@ -1,4 +1,12 @@
+use super::file_actions::{FileAction, FileDialog};
 use super::*;
+use gpui_base::{Align, ElementExt as _, InteractiveElementExt as _, Placement, Positioner};
+use std::{cell::Cell, rc::Rc, time::Instant};
+
+mod overlays;
+
+const REFRESH_TURN_NS: u32 = 1_000_000_000;
+const TOOLBAR_HEIGHT: Pixels = px(54.);
 
 #[derive(Default, Copy, Clone, PartialEq)]
 enum Sort {
@@ -9,11 +17,208 @@ enum Sort {
     Modified,
 }
 
-#[derive(Default)]
 pub(super) struct Browser {
     hidden: bool,
     sort: Sort,
     descending: bool,
+    pub(super) dialog: Option<FileDialog>,
+    menu: Option<Menu>,
+    selected: Option<String>,
+    list_focus: FocusHandle,
+    list_scroll: ScrollHandle,
+    pub(super) transfers: Vec<Transfer>,
+    loading_directory: bool,
+    refreshing: bool,
+    refresh_rotation: Option<RefreshRotation>,
+    bookmark_hint: TooltipTarget,
+    hidden_hint: TooltipTarget,
+    hovered_hint: Option<ToolbarTooltip>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ToolbarTooltip {
+    Bookmark,
+    Hidden,
+}
+
+const TOOLBAR_TOOLTIPS: [ToolbarTooltip; 2] = [ToolbarTooltip::Bookmark, ToolbarTooltip::Hidden];
+
+struct TooltipTarget {
+    focus: FocusHandle,
+    bounds: Rc<Cell<Bounds<Pixels>>>,
+}
+
+impl TooltipTarget {
+    fn new(cx: &App) -> Self {
+        Self {
+            focus: cx.focus_handle().tab_stop(true),
+            bounds: Rc::new(Cell::new(Bounds::default())),
+        }
+    }
+}
+
+type ToolbarAction = fn(&mut Client, usize, &mut Window, &mut Context<Client>);
+
+#[derive(Clone)]
+struct Menu {
+    position: Point<Pixels>,
+    entry: Option<files::FileEntry>,
+}
+
+pub(super) struct Transfer {
+    pub(super) label: String,
+    pub(super) upload: bool,
+    pub(super) status: TransferStatus,
+}
+
+#[derive(PartialEq, Eq)]
+pub(super) enum TransferStatus {
+    Active,
+    Done,
+    Failed,
+}
+
+#[derive(Clone, Copy)]
+struct RefreshRotation {
+    started_at: Instant,
+    stop_at: Option<Instant>,
+}
+
+impl RefreshRotation {
+    fn is_running(self, now: Instant) -> bool {
+        self.stop_at.is_none_or(|stop| now < stop)
+    }
+
+    fn position_in_turn(self, now: Instant) -> u32 {
+        now.saturating_duration_since(self.started_at)
+            .subsec_nanos()
+    }
+}
+
+impl Browser {
+    pub(super) fn new(cx: &App) -> Self {
+        Self {
+            hidden: false,
+            sort: Sort::default(),
+            descending: false,
+            dialog: None,
+            menu: None,
+            selected: None,
+            list_focus: cx.focus_handle().tab_stop(true),
+            list_scroll: ScrollHandle::new(),
+            transfers: Vec::new(),
+            loading_directory: false,
+            refreshing: false,
+            refresh_rotation: None,
+            bookmark_hint: TooltipTarget::new(cx),
+            hidden_hint: TooltipTarget::new(cx),
+            hovered_hint: None,
+        }
+    }
+
+    fn tooltip_target(&self, tooltip: ToolbarTooltip) -> &TooltipTarget {
+        match tooltip {
+            ToolbarTooltip::Bookmark => &self.bookmark_hint,
+            ToolbarTooltip::Hidden => &self.hidden_hint,
+        }
+    }
+
+    fn visible_tooltip(&self, window: &Window) -> Option<(ToolbarTooltip, Bounds<Pixels>)> {
+        if self.dialog.is_some() || self.menu.is_some() {
+            return None;
+        }
+        if window.last_input_was_keyboard()
+            && let Some(tooltip) = TOOLBAR_TOOLTIPS
+                .into_iter()
+                .find(|&tooltip| self.tooltip_target(tooltip).focus.is_focused(window))
+        {
+            return Some((tooltip, self.tooltip_target(tooltip).bounds.get()));
+        }
+        self.hovered_hint.and_then(|tooltip| {
+            let bounds = self.tooltip_target(tooltip).bounds.get();
+            bounds
+                .contains(&window.mouse_position())
+                .then_some((tooltip, bounds))
+        })
+    }
+
+    fn update_hovered_hint(&mut self, position: Option<Point<Pixels>>) -> bool {
+        let hovered = position.and_then(|position| {
+            TOOLBAR_TOOLTIPS.into_iter().find(|&tooltip| {
+                self.tooltip_target(tooltip)
+                    .bounds
+                    .get()
+                    .contains(&position)
+            })
+        });
+        if self.hovered_hint == hovered {
+            return false;
+        }
+        self.hovered_hint = hovered;
+        true
+    }
+
+    pub(super) fn finish_transfer(&mut self, failed: bool) {
+        if let Some(transfer) = self.transfers.last_mut()
+            && transfer.status == TransferStatus::Active
+        {
+            transfer.status = if failed {
+                TransferStatus::Failed
+            } else {
+                TransferStatus::Done
+            };
+        }
+    }
+
+    pub(super) fn dismiss_menu(&mut self) {
+        self.menu = None;
+    }
+
+    pub(super) fn clear_selection(&mut self) {
+        self.selected = None;
+    }
+
+    pub(super) fn focus_list(&self, window: &mut Window, cx: &mut App) {
+        self.list_focus.focus(window, cx);
+    }
+
+    pub(super) fn reset_scroll(&mut self) {
+        self.list_scroll = ScrollHandle::new();
+    }
+
+    pub(super) fn set_directory_loading(&mut self, loading: bool, cx: &App) {
+        self.loading_directory = loading;
+        self.update_refresh_rotation(cx);
+    }
+
+    fn set_refreshing(&mut self, refreshing: bool, cx: &App) {
+        self.refreshing = refreshing;
+        self.update_refresh_rotation(cx);
+    }
+
+    fn update_refresh_rotation(&mut self, cx: &App) {
+        if cx.reduce_motion() {
+            self.refresh_rotation = None;
+            return;
+        }
+        let now = cx.background_executor().now();
+        if self.loading_directory || self.refreshing {
+            let started_at = self
+                .refresh_rotation
+                .filter(|rotation| rotation.is_running(now))
+                .map_or(now, |rotation| rotation.started_at);
+            self.refresh_rotation = Some(RefreshRotation {
+                started_at,
+                stop_at: None,
+            });
+        } else if let Some(rotation) = &mut self.refresh_rotation
+            && rotation.stop_at.is_none()
+        {
+            let position = rotation.position_in_turn(now);
+            let remaining = (REFRESH_TURN_NS - position) % REFRESH_TURN_NS;
+            rotation.stop_at = Some(now + Duration::from_nanos(u64::from(remaining)));
+        }
+    }
 }
 
 fn size_label(bytes: u64) -> String {
@@ -29,68 +234,107 @@ fn size_label(bytes: u64) -> String {
     format!("{} {unit}", (value * 100.).round() / 100.)
 }
 
-impl Remote {
-    fn toggle_default_directory(
-        &mut self,
-        config: &mut AppConfig,
-        w: &mut Window,
-        cx: &mut Context<Client>,
-    ) {
-        if self.pending.is_some() || self.dir.path.is_empty() {
-            return;
-        }
-        let current = self.profile(cx);
-        let path = (current.sftp_default_directory.as_ref() != Some(&self.dir.path))
-            .then(|| self.dir.path.clone());
-        if let Some(server) = config.favorites.iter_mut().find(|s| **s == current) {
-            server.sftp_default_directory = path.clone();
-        }
-        if let Some(server) = &mut self.saved {
-            server.sftp_default_directory = path;
-        } else {
-            self.draft
-                .directory
-                .update(cx, |s, cx| s.set_value(path.unwrap_or_default(), w, cx));
-        }
+struct NavigationRow {
+    index: usize,
+    name: String,
+    directory: Option<String>,
+}
+
+impl Client {
+    fn toggle_sftp_hidden(&mut self, tab: usize, _: &mut Window, cx: &mut Context<Self>) {
+        let browser = &mut self.remotes.get_mut(&tab).unwrap().browser;
+        browser.hidden = !browser.hidden;
         cx.notify();
     }
 
-    pub(super) fn file_browser(&self, c: &Client, cx: &Context<Client>) -> Div {
+    fn refresh_sftp(&mut self, tab: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let remote = self.remotes.get_mut(&tab).unwrap();
+        if remote.pending.is_some() || remote.browser.dialog.is_some() || remote.browser.refreshing
+        {
+            return;
+        }
+        remote.browser.set_refreshing(true, cx);
+        let path = if remote.dir.path.is_empty() {
+            remote
+                .profile(cx)
+                .sftp_default_directory
+                .unwrap_or_default()
+        } else {
+            remote.dir.path.clone()
+        };
+        self.browse(tab, path, window, cx);
+        cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(500))
+                .await;
+            let _ = this.update_in(cx, |this, _, cx| {
+                if let Some(remote) = this.remotes.get_mut(&tab) {
+                    remote.browser.set_refreshing(false, cx);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+}
+
+impl Remote {
+    pub(super) fn file_browser(&self, c: &Client, window: &Window, cx: &Context<Client>) -> Div {
         let tab = self.tab;
         let dir = &self.dir;
         let p = c.ui.palette();
+        let connected = matches!(self.phase, Phase::Ready(_));
+        let show_files = connected && !dir.path.is_empty();
+        let can_navigate = connected && self.pending.is_none() && self.browser.dialog.is_none();
+        let editable = show_files && can_navigate;
         let hover = p.hover;
         let has_hidden = dir.entries.iter().any(|e| e.filename.starts_with('.'));
-        let active = self.profile(cx).sftp_default_directory.as_ref() == Some(&dir.path);
-        let pinned_hint = format!(
-            "{}\n{}",
-            c.t(if active {
-                "sftp.defaultDirectoryIsSet"
-            } else {
-                "sftp.setDefaultDirectory"
-            }),
-            dir.path
-        );
-        let hidden_hint = c.t(if self.browser.hidden {
-            "sftp.hideHidden"
-        } else {
-            "sftp.showHidden"
-        });
+        let active =
+            show_files && self.profile(cx).sftp_default_directory.as_ref() == Some(&dir.path);
+        let updating = self.browser.loading_directory || self.browser.refreshing;
+        let tooltip = self.browser.visible_tooltip(window);
         let go =
             |path: String| cx.listener(move |this, _, w, cx| this.browse(tab, path.clone(), w, cx));
-        let button = |id, name| {
-            c.icon_button(id, name, 18.)
+        let button = |id| {
+            center()
+                .id(id)
                 .size(px(30.))
-                .border_1()
-                .border_color(rgba(p.border))
-                .hover(move |d| d.bg(rgb(hover)))
+                .rounded(px(9.))
+                .bg(rgb(p.hover))
+                .cursor_pointer()
+                .hover(move |d| d.bg(Hsla::from(rgb(hover)).blend(rgba(0xffffff15).into())))
         };
+        let with_tooltip = |button: Stateful<Div>, tooltip, action: Option<ToolbarAction>| {
+            let target = self.browser.tooltip_target(tooltip);
+            let painted_bounds = target.bounds.clone();
+            button
+                .on_prepaint(move |rect, _, _| painted_bounds.set(rect))
+                .when_some(action, |button, action| {
+                    button
+                        .track_focus(&target.focus)
+                        .on_click(cx.listener(move |this, _, w, cx| action(this, tab, w, cx)))
+                        .on_key_down(cx.listener(move |this, e: &KeyDownEvent, w, cx| {
+                            if e.keystroke.key == "enter" || e.keystroke.key == "space" {
+                                cx.stop_propagation();
+                                action(this, tab, w, cx);
+                            }
+                        }))
+                })
+        };
+        let update_hovered_hint =
+            move |this: &mut Client, position: Option<Point<Pixels>>, cx: &mut Context<Client>| {
+                if let Some(remote) = this.remotes.get_mut(&tab)
+                    && remote.browser.update_hovered_hint(position)
+                {
+                    cx.notify();
+                }
+            };
         let mut crumbs = row()
             .flex_1()
             .min_w_0()
-            .overflow_x_scrollbar()
             .id("path")
-            .px(px(10.))
+            .overflow_x_scroll()
+            .px(px(12.))
             .h(px(32.))
             .gap(px(4.));
         let mut path = String::new();
@@ -122,66 +366,104 @@ impl Remote {
             );
         }
         let toolbar = row()
-            .p(px(10.))
+            .id(("sftp-toolbar", tab))
+            .h(TOOLBAR_HEIGHT)
+            .flex_none()
+            .px(px(10.))
             .gap(px(10.))
             .border_b_1()
             .border_color(rgba(p.border))
-            .bg(rgba(0x00000005))
-            .child(button("home-dir", "house").on_click(go(String::new())))
+            .hover_listener_mode(HoverListenerMode::InputModalityIndependent)
+            .on_hover(cx.listener(move |this, hovered: &bool, w, cx| {
+                update_hovered_hint(this, hovered.then(|| w.mouse_position()), cx);
+            }))
+            .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
+                update_hovered_hint(this, Some(event.position), cx);
+            }))
             .child(
-                button("bookmark", "bookmark")
+                button("home-dir")
+                    .child(icon("house", 18.))
+                    .when(can_navigate, |d| d.on_click(go(String::new())))
+                    .when(!can_navigate, |d| d.opacity(0.55).cursor_default()),
+            )
+            .child(with_tooltip(
+                button("bookmark")
+                    .child(icon(
+                        if active {
+                            "bookmark-filled"
+                        } else {
+                            "bookmark"
+                        },
+                        18.,
+                    ))
                     .when(active, |d| {
-                        d.text_color(rgb(p.accent)).border_color(rgb(p.accent))
+                        d.text_color(rgb(p.accent))
+                            .border_1()
+                            .border_color(rgb(p.accent))
                     })
-                    .tooltip(move |w, cx| {
-                        gpui_component::tooltip::Tooltip::new(pinned_hint.clone()).build(w, cx)
-                    })
-                    .on_click(cx.listener(move |this, _, w, cx| {
-                        this.remotes
-                            .get_mut(&tab)
-                            .unwrap()
-                            .toggle_default_directory(&mut this.config, w, cx);
-                    })),
-            )
+                    .when(!editable, |d| d.opacity(0.55).cursor_default()),
+                ToolbarTooltip::Bookmark,
+                editable.then_some(Client::set_sftp_directory),
+            ))
+            .child(HiddenFilesButton {
+                button: with_tooltip(
+                    center()
+                        .id("hidden")
+                        .size(px(30.))
+                        .rounded(px(9.))
+                        .cursor_pointer(),
+                    ToolbarTooltip::Hidden,
+                    Some(Client::toggle_sftp_hidden),
+                ),
+                shown: self.browser.hidden,
+                has_hidden,
+                accent: p.accent,
+                border: p.border,
+                foreground: p.text,
+            })
             .child(
-                button("hidden", "eye")
-                    .when(has_hidden || self.browser.hidden, |d| {
-                        d.border_color(rgb(p.accent))
+                button("refresh")
+                    .child(RefreshIcon(
+                        self.browser.refresh_rotation.filter(|_| show_files),
+                    ))
+                    .when(can_navigate && !updating, |d| {
+                        d.on_click(cx.listener(move |this, _, w, cx| {
+                            this.refresh_sftp(tab, w, cx);
+                        }))
                     })
-                    .when(self.browser.hidden, |d| {
-                        d.text_color(rgb(p.accent)).bg(rgba((p.accent << 8) | 38))
-                    })
-                    .tooltip(move |w, cx| {
-                        gpui_component::tooltip::Tooltip::new(hidden_hint.clone()).build(w, cx)
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        let b = &mut this.remotes.get_mut(&tab).unwrap().browser;
-                        b.hidden = !b.hidden;
-                        cx.notify();
-                    })),
+                    .when(!can_navigate || updating, |d| d.cursor_default())
+                    .when(!can_navigate && !show_files, |d| d.opacity(0.55)),
             )
-            .child(button("refresh", "refresh-cw").on_click(go(dir.path.clone())))
             .child(crumbs)
             .child(
-                div()
-                    .text_size(px(c.font() - 2.))
-                    .text_color(rgb(p.muted))
-                    .child(c.t("gpui.readOnly")),
+                c.button("sftp.upload", icon("upload", 17.), true)
+                    .h(px(32.))
+                    .child(c.t("sftp.upload"))
+                    .when(!editable, |d| d.opacity(0.5).cursor_default())
+                    .when(editable, |d| {
+                        d.on_click(cx.listener(move |this, _, w, cx| {
+                            this.start_file_action(tab, FileAction::Upload, w, cx);
+                        }))
+                    }),
             );
         let cell = |width: f32| {
             div()
-                .px(px(10.))
+                .px(px(9.))
                 .min_w_0()
                 .truncate()
                 .when(width == 0., |d| d.flex_1())
-                .when(width != 0., |d| d.w(px(width)))
+                .when(width != 0., |d| {
+                    d.w(px(width)).max_w(relative(0.23)).flex_shrink_0()
+                })
         };
         let mut header = row()
-            .py(px(10.))
-            .pl(px(38.))
+            .h(px(41.))
+            .flex_none()
+            .mr(px(10.))
             .font_weight(FontWeight::BOLD)
             .border_b_1()
-            .border_color(rgba(p.border));
+            .border_color(rgba(p.border))
+            .child(div().w(px(39.)).flex_none());
         for (sort, key, width) in [
             (Sort::Name, "sftp.name", 0.),
             (Sort::Type, "sftp.type", 100.),
@@ -216,35 +498,82 @@ impl Remote {
         }
         let line = |name: String, folder: bool| {
             row()
-                .py(px(8.))
+                .h(px(40.))
                 .border_b_1()
                 .border_color(rgba(p.border))
-                .child(center().w(px(38.)).child(if folder {
-                    icon("folder", 18.).text_color(rgb(0xd79921))
+                .child(center().w(px(39.)).child(if folder {
+                    icon("folder", 18.).text_color(rgb(0xf59e0b))
                 } else {
                     icon("file", 18.).text_color(rgb(p.muted))
                 }))
                 .child(cell(0.).child(name))
         };
+        let select_row = |name: String, destination: Option<String>| {
+            cx.listener(move |this, event: &ClickEvent, w, cx| {
+                cx.stop_propagation();
+                let browser = &mut this.remotes.get_mut(&tab).unwrap().browser;
+                browser.focus_list(w, cx);
+                let open = event.click_count() == 2 && browser.selected.as_ref() == Some(&name);
+                browser.selected = Some(name.clone());
+                cx.notify();
+                if open && let Some(path) = &destination {
+                    this.browse(tab, path.clone(), w, cx);
+                }
+            })
+        };
         let mut list = div()
             .flex_1()
             .min_h_0()
-            .overflow_y_scrollbar()
-            .id(("entries", tab));
+            .mr(px(10.))
+            .id(("entries", tab))
+            .track_focus(&self.browser.list_focus)
+            .on_click(cx.listener(move |this, _, w, cx| {
+                let browser = &mut this.remotes.get_mut(&tab).unwrap().browser;
+                browser.focus_list(w, cx);
+                browser.clear_selection();
+                cx.notify();
+            }))
+            .when(editable, |d| {
+                d.on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, e: &MouseDownEvent, w, cx| {
+                        let browser = &mut this.remotes.get_mut(&tab).unwrap().browser;
+                        browser.focus_list(w, cx);
+                        browser.menu = Some(Menu {
+                            position: e.position,
+                            entry: None,
+                        });
+                        cx.notify();
+                    }),
+                )
+            })
+            .overflow_y_scroll()
+            .lock_scroll_axis()
+            .track_scroll(&self.browser.list_scroll);
+        let mut navigation = Vec::new();
         if let Some((parent, _)) = dir.path.rsplit_once('/')
             && dir.path != "/"
         {
+            let destination = if parent.is_empty() {
+                "/".into()
+            } else {
+                parent.to_owned()
+            };
+            navigation.push(NavigationRow {
+                index: 0,
+                name: "..".into(),
+                directory: Some(destination.clone()),
+            });
             list = list.child(
                 line("..".into(), true)
-                    .id("parent")
+                    .id(("sftp-parent", tab))
                     .font_weight(FontWeight::BOLD)
                     .cursor_pointer()
+                    .when(self.browser.selected.as_deref() == Some(".."), |d| {
+                        d.bg(rgb(hover))
+                    })
                     .hover(move |d| d.bg(rgb(hover)))
-                    .on_click(go(if parent.is_empty() {
-                        "/".into()
-                    } else {
-                        parent.to_owned()
-                    })),
+                    .on_click(select_row("..".into(), Some(destination))),
             );
         }
         let mut entries: Vec<_> = dir
@@ -283,7 +612,7 @@ impl Remote {
                 }
             })
         });
-        if entries.is_empty() && self.pending.is_none() {
+        if entries.is_empty() && !dir.path.is_empty() && self.pending.is_none() {
             list = list.child(
                 center()
                     .py(px(24.))
@@ -291,7 +620,21 @@ impl Remote {
                     .child(c.t("sftp.empty")),
             );
         }
-        for (i, (f, folder, kind, bytes, _)) in entries.into_iter().enumerate() {
+        let first_entry = navigation.len();
+        for (index, (f, folder, kind, bytes, _)) in entries.into_iter().enumerate() {
+            let valid_component =
+                !matches!(f.filename.as_str(), "." | "..") && !f.filename.contains(['/', '\0']);
+            let selected = self.browser.selected.as_ref() == Some(&f.filename);
+            let entry = (*f).clone();
+            let destination = (folder && valid_component)
+                .then(|| utils::normalize_remote_path(&format!("{}/{}", dir.path, f.filename)));
+            if valid_component {
+                navigation.push(NavigationRow {
+                    index: first_entry + index,
+                    name: f.filename.clone(),
+                    directory: destination.clone(),
+                });
+            }
             let modified = chrono::DateTime::from_timestamp(i64::from(f.attrs.mtime), 0)
                 .map(|d| {
                     d.with_timezone(&chrono::Local)
@@ -301,29 +644,242 @@ impl Remote {
                 .unwrap_or_default();
             list = list.child(
                 line(f.filename.clone(), folder)
-                    .id(("entry", i))
+                    .id(SharedString::from(f.filename.clone()))
+                    .when(selected, |d| d.bg(rgb(hover)))
                     .hover(move |d| d.bg(rgb(hover)))
-                    .child(cell(100.).opacity(0.7).child(kind))
-                    .child(cell(140.).opacity(0.7).child(if folder {
+                    .child(cell(100.).text_color(rgb(p.muted)).child(kind))
+                    .child(cell(140.).text_color(rgb(p.muted)).child(if folder {
                         "--".into()
                     } else {
                         size_label(bytes)
                     }))
-                    .child(cell(180.).opacity(0.7).child(modified))
-                    .when(folder, |d| {
+                    .child(cell(180.).text_color(rgb(p.muted)).child(modified))
+                    .when(editable && valid_component, |d| {
+                        d.on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |this, e: &MouseDownEvent, w, cx| {
+                                cx.stop_propagation();
+                                let browser = &mut this.remotes.get_mut(&tab).unwrap().browser;
+                                browser.focus_list(w, cx);
+                                browser.selected = Some(entry.filename.clone());
+                                browser.menu = Some(Menu {
+                                    position: e.position,
+                                    entry: Some(entry.clone()),
+                                });
+                                cx.notify();
+                            }),
+                        )
+                    })
+                    .when(valid_component, |d| {
                         d.cursor_pointer()
-                            .on_click(go(utils::normalize_remote_path(&format!(
-                                "{}/{}",
-                                dir.path, f.filename
-                            ))))
+                            .on_click(select_row(f.filename.clone(), destination))
                     }),
             );
         }
-        column()
+        let list = list
+            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, w, cx| {
+                let Some(remote) = this.remotes.get_mut(&tab) else {
+                    return;
+                };
+                let browser = &mut remote.browser;
+                if remote.pending.is_some()
+                    || browser.dialog.is_some()
+                    || browser.menu.is_some()
+                    || navigation.is_empty()
+                {
+                    return;
+                }
+                let modifiers = event.keystroke.modifiers;
+                if modifiers.control || modifiers.alt || modifiers.platform || modifiers.shift {
+                    return;
+                }
+                let selected = navigation
+                    .iter()
+                    .position(|row| browser.selected.as_ref() == Some(&row.name));
+                let next = match event.keystroke.key.as_str() {
+                    "up" => selected.map_or(0, |index| index.saturating_sub(1)),
+                    "down" => selected.map_or(0, |index| (index + 1).min(navigation.len() - 1)),
+                    "enter" => {
+                        if let Some(path) =
+                            selected.and_then(|index| navigation[index].directory.as_ref())
+                        {
+                            cx.stop_propagation();
+                            this.browse(tab, path.clone(), w, cx);
+                        }
+                        return;
+                    }
+                    _ => return,
+                };
+                cx.stop_propagation();
+                browser.selected = Some(navigation[next].name.clone());
+                browser.list_scroll.scroll_to_item(navigation[next].index);
+                cx.notify();
+            }))
+            .vertical_scrollbar(&self.browser.list_scroll);
+        let feedback = self
+            .error
+            .as_ref()
+            .filter(|_| self.browser.dialog.is_none());
+        let content = show_files.then(|| {
+            column()
+                .min_h_0()
+                .flex_1()
+                .child(header)
+                .when_some(feedback, |d, error| {
+                    d.child(
+                        div()
+                            .px(px(12.))
+                            .py(px(8.))
+                            .text_color(rgb(0xef4444))
+                            .child(c.t(error)),
+                    )
+                })
+                .child(list)
+        });
+        let connection_height =
+            (window.viewport_size().height - crate::shell::TITLE_BAR_HEIGHT - TOOLBAR_HEIGHT)
+                .max(px(0.));
+        div()
+            .relative()
+            .flex()
             .min_h_0()
+            .min_w_0()
             .flex_1()
-            .child(toolbar)
-            .child(header)
-            .child(list)
+            .child(
+                column()
+                    .h_full()
+                    .min_h_0()
+                    .min_w_0()
+                    .flex_1()
+                    .child(toolbar)
+                    .children(content)
+                    .when(!show_files, |d| {
+                        d.child(
+                            self.sftp_connection_panel(c, cx)
+                                .h(connection_height)
+                                .w_full()
+                                .pb(TOOLBAR_HEIGHT),
+                        )
+                    }),
+            )
+            .child(self.transfer_panel(c, cx))
+            .when_some(self.browser.menu.as_ref(), |d, menu| {
+                d.child(self.file_menu(c, menu, cx))
+            })
+            .when_some(tooltip, |d, (kind, bounds)| {
+                let (title, path, align, width) = match kind {
+                    ToolbarTooltip::Bookmark => (
+                        c.t(if active {
+                            "sftp.defaultDirectoryIsSet"
+                        } else {
+                            "sftp.setDefaultDirectory"
+                        }),
+                        Some(dir.path.clone()),
+                        Align::Start,
+                        380.,
+                    ),
+                    ToolbarTooltip::Hidden => (
+                        c.t(if self.browser.hidden {
+                            "sftp.hideHidden"
+                        } else {
+                            "sftp.showHidden"
+                        }),
+                        None,
+                        Align::Center,
+                        240.,
+                    ),
+                };
+                let hint = c
+                    .surface()
+                    .bg(rgb(p.background))
+                    .rounded(px(9.))
+                    .px(px(12.))
+                    .py(px(10.))
+                    .max_w(px(width))
+                    .text_size(px(c.font() - 1.))
+                    .line_height(relative(1.4))
+                    .shadow_lg()
+                    .child(
+                        div()
+                            .when(path.is_some(), |d| d.font_weight(FontWeight::SEMIBOLD))
+                            .child(title),
+                    )
+                    .when_some(path, |d, path| {
+                        d.child(div().mt(px(3.)).text_color(rgb(p.muted)).child(path))
+                    });
+                d.child(deferred(
+                    Positioner::side(bounds)
+                        .placement(Placement::Bottom)
+                        .align(align)
+                        .offset(px(10.))
+                        .margin(px(8.))
+                        .child(hint),
+                ))
+            })
+    }
+}
+
+#[derive(IntoElement)]
+struct RefreshIcon(Option<RefreshRotation>);
+
+impl RenderOnce for RefreshIcon {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let icon = icon("refresh-cw", 18.);
+        let now = cx.background_executor().now();
+        if let Some(rotation) = self.0
+            && !cx.reduce_motion()
+            && rotation.is_running(now)
+        {
+            window.request_animation_frame();
+            let turn = rotation.position_in_turn(now) as f32 / REFRESH_TURN_NS as f32;
+            return icon.transform(Transformation::rotate(percentage(turn)));
+        }
+        icon
+    }
+}
+
+#[derive(IntoElement)]
+struct HiddenFilesButton {
+    button: Stateful<Div>,
+    shown: bool,
+    has_hidden: bool,
+    accent: u32,
+    border: u32,
+    foreground: u32,
+}
+
+impl RenderOnce for HiddenFilesButton {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let opacity = gpui_base::transition(
+            "sftp-hidden-opacity",
+            if self.shown { 1. } else { 0. },
+            gpui_base::Transition::new(Duration::from_millis(200)),
+            window,
+            cx,
+        );
+        let (blur, glow) = if self.has_hidden {
+            (4. + 4. * opacity, 0.3 + 0.2 * opacity)
+        } else {
+            (8. * opacity, 0.5 * opacity)
+        };
+        let accent = Hsla::from(rgb(self.accent));
+        self.button
+            .border_1()
+            .border_color(if self.has_hidden || self.shown {
+                accent
+            } else {
+                rgba(self.border).into()
+            })
+            .bg(accent.opacity(0.15 * opacity))
+            .when(glow > 0., |d| {
+                d.shadow(vec![
+                    BoxShadow::new(px(0.), px(0.), accent.opacity(glow)).blur_radius(px(blur)),
+                ])
+            })
+            .child(icon("eye", 18.).text_color(rgb(if self.shown {
+                self.accent
+            } else {
+                self.foreground
+            })))
     }
 }

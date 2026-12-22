@@ -6,23 +6,20 @@
 //! ровно как `clearAuthState` в Electron-версии.
 
 use std::collections::HashMap;
-use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
 use russh::ChannelWriteHalf;
 use serde::{Deserialize, Serialize};
-use tauri::async_runtime::JoinHandle;
 use tauri::ipc::{Channel, InvokeResponseBody};
 use tauri::{AppHandle, Emitter, Manager};
-use tokio::io::AsyncWriteExt;
-use tokio::net::TcpListener;
-use tokio::sync::{oneshot, Mutex};
+use tokio::sync::Mutex;
 
 use crate::config::SshConfig;
 use crate::logger;
 use crate::ssh::auth::{is_login_required, SessionAuth};
 use crate::ssh::fingerprint::FingerprintGate;
+use crate::ssh::forward::ForwardServer;
 use crate::ssh::session::{self, ConnectOutcome, Connection, SecretPrompt, SharedHandle};
 
 /// Сколько раз подряд пользователь может вводить данные авторизации для
@@ -679,9 +676,7 @@ impl SessionRegistry {
     ) -> Result<bool, String> {
         let connection = connection.clone();
 
-        let bind: SocketAddr = format!("{local_address}:{local_port}")
-            .parse()
-            .map_err(|_| format!("Некорректный локальный адрес: {local_address}"))?;
+        let bind = ForwardServer::bind_address(local_address, local_port)?;
 
         let forward_id = format!("{local_address}:{local_port}");
         // Повторный запуск на тот же порт: прежний слушатель надо погасить до
@@ -690,59 +685,7 @@ impl SessionRegistry {
             previous.shutdown().await;
         }
 
-        let listener = TcpListener::bind(bind)
-            .await
-            .map_err(|err| format!("Не удалось занять {local_address}:{local_port}: {err}"))?;
-
-        logger::info(
-            "SSH",
-            &format!("Local server listening on {local_address}:{local_port} -> {remote_address}:{remote_port} (ID: {id})"),
-        );
-
-        let handle = connection.handle.clone();
-        let local_address_owned = local_address.to_owned();
-        let remote_address_owned = remote_address.to_owned();
-        let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
-
-        let task = tauri::async_runtime::spawn(async move {
-            loop {
-                let accepted = tokio::select! {
-                    // `biased`: отмена проверяется первой, чтобы уже принятые
-                    // соединения не удерживали слушатель после остановки.
-                    biased;
-                    _ = &mut stop_rx => break,
-                    accepted = listener.accept() => accepted,
-                };
-                let Ok((mut stream, _peer)) = accepted else { break };
-                let handle = handle.clone();
-                let local_address = local_address_owned.clone();
-                let remote_address = remote_address_owned.clone();
-                let local_port = bind.port();
-
-                tauri::async_runtime::spawn(async move {
-                    let channel = {
-                        let guard = handle.lock().await;
-                        guard
-                            .channel_open_direct_tcpip(
-                                remote_address.as_str(),
-                                u32::from(remote_port),
-                                local_address.as_str(),
-                                u32::from(local_port),
-                            )
-                            .await
-                    };
-                    let Ok(channel) = channel else {
-                        let _ = stream.shutdown().await;
-                        return;
-                    };
-                    let mut remote = channel.into_stream();
-                    match tokio::io::copy_bidirectional(&mut stream, &mut remote).await {
-                        Ok(_) => {}
-                        Err(err) => logger::debug("SSH", &format!("Port forward ended: {err}")),
-                    }
-                });
-            }
-        });
+        let forward = ForwardServer::listen(id, &connection, bind, remote_address, remote_port).await?;
 
         let mut terminals = self.terminals.lock().await;
         let entry = terminals.entry(id.to_owned()).or_insert_with(|| TerminalSession {
@@ -751,7 +694,7 @@ impl SessionRegistry {
             write_half: None,
             forwards: HashMap::new(),
         });
-        entry.forwards.insert(forward_id, ForwardServer { stop: Some(stop_tx), task });
+        entry.forwards.insert(forward_id, forward);
         drop(terminals);
 
         self.helpers.lock().await.insert(id.to_owned(), connection);
@@ -955,31 +898,6 @@ impl SessionRegistry {
             connection.disconnect("session closed").await;
         }
         self.helpers.lock().await.remove(id);
-    }
-}
-
-/// Активное перенаправление портов.
-///
-/// Слушатель живёт в отдельной задаче и держит занятый локальный порт, поэтому
-/// перенаправление обязано уметь её остановить: пока accept-петля жива, повторный
-/// запуск на том же порту падает с «порт уже занят».
-///
-/// Отмена сделана через `oneshot`: при отправке (или при drop отправителя, то
-/// есть при удалении перенаправления из реестра) accept-петля выходит из цикла и
-/// слушатель освобождает порт.
-pub struct ForwardServer {
-    stop: Option<oneshot::Sender<()>>,
-    task: JoinHandle<()>,
-}
-
-impl ForwardServer {
-    /// Останавливает accept-петлю и дожидается её завершения: после этого порт
-    /// гарантированно свободен, и перенаправление можно запускать заново.
-    async fn shutdown(mut self) {
-        if let Some(stop) = self.stop.take() {
-            let _ = stop.send(());
-        }
-        let _ = self.task.await;
     }
 }
 

@@ -28,7 +28,10 @@ impl Draft {
 
 impl Client {
     pub fn edit_favorite(&mut self, index: usize, w: &mut Window, cx: &mut Context<Self>) {
-        let s = self.config.favorites[index].clone();
+        self.edit_connection(self.config.favorites[index].clone(), w, cx);
+    }
+
+    pub fn edit_connection(&mut self, s: SshConfig, w: &mut Window, cx: &mut Context<Self>) {
         let tab = self.next_tab;
         self.open_remote(None, false, w, cx);
         let remote = self.remotes.get_mut(&tab).unwrap();
@@ -52,7 +55,11 @@ impl Client {
 }
 
 impl Remote {
-    pub(super) fn save_preview(&self, config: &mut AppConfig, mut item: SshConfig) {
+    pub(super) fn store_profile(
+        config: &mut AppConfig,
+        original: Option<&SshConfig>,
+        mut item: SshConfig,
+    ) {
         if !config
             .server_categories
             .iter()
@@ -60,25 +67,15 @@ impl Remote {
         {
             item.category_id = None;
         }
-        // Индексы могут измениться при перетаскивании в другой вкладке.
-        if let Some(original) = &self.draft.original
-            && let Some(server) = config.favorites.iter_mut().find(|s| {
-                if original.id.is_some() {
-                    return s.id == original.id
-                        && s.host == original.host
-                        && s.effective_port() == original.effective_port()
-                        && s.user == original.user;
-                }
-                let mut before_move = original.clone();
-                before_move.category_id = s.category_id.clone();
-                **s == before_move
-            })
+        if let Some(original) = original
+            && let Some(server) = config.favorites.iter_mut().find(|s| catalog::same_server(s, original))
         {
-            if item.category_id == original.category_id {
-                item.category_id = server.category_id.clone();
-            }
+            if item.category_id == original.category_id { item.category_id.clone_from(&server.category_id); }
+            if item.fingerprint == original.fingerprint
+                && item.host == server.host && item.effective_port() == server.effective_port()
+            { item.fingerprint.clone_from(&server.fingerprint); }
             *server = item;
-        } else {
+        } else if original.is_none() {
             config.favorites.push(item);
         }
     }
@@ -178,13 +175,15 @@ impl Remote {
                     .map(|cat| (cat.id.clone(), cat.name.clone())),
             );
             form = form.child(line().child(label("home.category")).child(c.select(
-                "category",
+                &format!("category-{tab}"),
                 280.,
                 &d.category,
                 options,
                 cx,
                 move |this, v, _, _| {
-                    this.remotes.get_mut(&tab).unwrap().draft.category = v;
+                    if let Some(remote) = this.remotes.get_mut(&tab) {
+                        remote.draft.category = v;
+                    }
                 },
             )));
         }
@@ -221,14 +220,15 @@ impl Remote {
             )
             .child(title("connection.auth").mt(px(20.)))
             .child(line().child(label("connection.authType")).child(c.select(
-                "auth-type",
+                &format!("auth-type-{tab}"),
                 180.,
                 if d.key { "key" } else { "password" },
                 auth,
                 cx,
                 move |this, v, w, cx| {
-                    let r = this.remotes.get_mut(&tab).unwrap();
-                    if r.draft.key != (v == "key") {
+                    if let Some(r) = this.remotes.get_mut(&tab)
+                        && r.draft.key != (v == "key")
+                    {
                         r.draft.key = v == "key";
                         r.secret.update(cx, |s, cx| {
                             s.set_value("", w, cx);
@@ -330,7 +330,7 @@ impl Remote {
                             div()
                                 .text_size(px(c.font() - 1.))
                                 .text_color(rgb(p.muted))
-                                .child(c.t("gpui.sessionFavorite")),
+                                .child(c.t("gpui.favoriteCredentials")),
                         ),
                 )
                 .child(
@@ -440,9 +440,22 @@ impl Remote {
                 .when(!valid, |d| d.opacity(0.5).cursor_default())
                 .when(valid, |d| {
                     d.on_click(cx.listener(move |this, _, _, cx| {
-                        let server = this.remotes[&tab].profile(cx);
-                        this.remotes[&tab].save_preview(&mut this.config, server);
-                        this.close_remote(tab, cx);
+                        let remote = &this.remotes[&tab];
+                        let original = remote.draft.original.clone();
+                        let mut server = remote.profile(cx);
+                        if server.id.is_none() {
+                            server.id = Some(yassh_gpui::paths::new_uuid());
+                        }
+                        if original.as_ref().is_some_and(|original| !this.config.favorites.iter().any(|server| catalog::same_server(server, original))) {
+                            this.remotes.get_mut(&tab).unwrap().error = Some("gpui.catalogConflict".into());
+                            cx.notify();
+                            return;
+                        }
+                        if this.edit_catalog(|config| Self::store_profile(config, original.as_ref(), server), cx) {
+                            this.close_remote(tab, cx);
+                        } else {
+                            this.remotes.get_mut(&tab).unwrap().error = this.home_state.notice.map(str::to_owned);
+                        }
                     }))
                 }),
         );

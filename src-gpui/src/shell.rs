@@ -1,12 +1,14 @@
 use super::*;
 
+pub(super) const TITLE_BAR_HEIGHT: Pixels = px(40.);
+
 impl Client {
     pub fn title_bar(&self, window: &Window, cx: &Context<Self>) -> Div {
         let p = self.ui.palette();
         let (hover, text, muted, accent) = (p.hover, p.text, p.muted, p.accent);
         let mac = cfg!(target_os = "macos");
         let mut bar = row()
-            .h(px(40.))
+            .h(TITLE_BAR_HEIGHT)
             .flex_none()
             .pl(px(if mac { 82. } else { 8. }))
             .gap(px(4.))
@@ -38,7 +40,14 @@ impl Client {
                 );
             }
             let mut tabs = row().id("tabs").min_w_0().gap(px(4.)).overflow_x_scroll();
-            for (&tab, remote) in &self.remotes {
+            let mut titles: Vec<_> = self
+                .remotes
+                .iter()
+                .map(|(&tab, remote)| (tab, remote.title(self, cx)))
+                .chain(self.forwards.iter().map(|(&tab, forward)| (tab, forward.title(self))))
+                .collect();
+            titles.sort_unstable_by_key(|(tab, _)| *tab);
+            for (tab, title) in titles {
                 let active = self.page == Page::Remote(tab);
                 let colored = active && self.config.active_tab_color_enabled;
                 tabs = tabs.child(
@@ -61,11 +70,23 @@ impl Client {
                         .when(!colored, |d| {
                             d.hover(move |d| d.bg(rgb(hover)).text_color(rgb(text)))
                         })
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                        .on_click(cx.listener(move |this, _, w, cx| {
                             this.page = Page::Remote(tab);
+                            if let Some(forward) = this.forwards.get(&tab) {
+                                forward.focus_confirmation(w, cx);
+                            }
+                            if let Some(remote) = this.remotes.get(&tab) {
+                                remote.focus_sftp_content(w, cx);
+                            }
                             cx.notify();
                         }))
-                        .child(div().min_w_0().truncate().child(remote.title(self, cx)))
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                                this.show_forward_tab_menu(tab, event.position, cx);
+                            }),
+                        )
+                        .child(div().min_w_0().truncate().child(title))
                         .child(
                             center()
                                 .id(("close", tab))
@@ -164,7 +185,11 @@ impl Client {
 
 impl Client {
     pub fn session(&self, tab: usize, w: &Window, cx: &Context<Self>) -> Div {
-        let view = self.remotes[&tab].view(self, w, cx);
+        let view = if let Some(forward) = self.forwards.get(&tab) {
+            forward.view(tab, self, cx)
+        } else {
+            self.remotes[&tab].view(self, w, cx)
+        };
         if !self.config.sidebar_enabled {
             return view;
         }

@@ -260,8 +260,6 @@ impl Client {
         let mut credentials = column()
             .py(px(18.))
             .gap(px(16.))
-            .border_b_1()
-            .border_color(rgba(p.border))
             .child(field("openAiTunnel.id", &services.tunnel_id));
         if status.has_key && !services.replacing_key {
             credentials = credentials.child(
@@ -321,38 +319,45 @@ impl Client {
             ),
         );
         let mut log = column()
-            .gap(px(8.))
+            .gap(px(16.))
             .py(px(18.))
             .child(label("openAiTunnel.log"));
         if status.log.is_empty() {
-            log = log.child(hint("openAiTunnel.emptyLog"));
+            log = log.gap(px(4.)).child(hint("openAiTunnel.emptyLog"));
         } else {
-            let entries = column()
-                .gap(px(8.))
-                .children(status.log.iter().map(|entry| {
-                    let time = chrono::DateTime::from_timestamp_millis(entry.timestamp)
-                        .map(|time| {
-                            time.with_timezone(&chrono::Local)
-                                .format("%d.%m.%Y %H:%M:%S")
-                                .to_string()
-                        })
-                        .unwrap_or_default();
-                    let mut message = self.t(&format!("openAiTunnel.{}", entry.event));
-                    if let Some(code) = entry.http_status {
-                        message.push_str(&format!(" (HTTP {code})"));
-                    }
-                    row()
-                        .flex_wrap()
-                        .gap(px(8.))
-                        .child(div().text_color(rgb(p.muted)).child(time))
-                        .child(message)
-                        .children(
-                            entry
-                                .detail
-                                .as_ref()
-                                .map(|detail| div().text_color(rgb(p.muted)).child(detail.clone())),
-                        )
-                }));
+            let english = self.config.language == "en";
+            let entries = column().children(status.log.iter().map(|entry| {
+                let time = chrono::DateTime::from_timestamp_millis(entry.timestamp)
+                    .map(|time| {
+                        time.with_timezone(&chrono::Local)
+                            .format(if english {
+                                "%-m/%-d/%y, %-I:%M:%S %p"
+                            } else {
+                                "%d.%m.%Y, %H:%M:%S"
+                            })
+                            .to_string()
+                    })
+                    .unwrap_or_default();
+                let mut message = self.t(&format!("openAiTunnel.{}", entry.event));
+                if let Some(code) = entry.http_status {
+                    message.push_str(&format!(" (HTTP {code})"));
+                }
+                row()
+                    .items_baseline()
+                    .flex_wrap()
+                    .py(px(6.))
+                    .gap_x(px(12.))
+                    .gap_y(px(4.))
+                    .child(div().text_color(rgb(p.muted)).child(time))
+                    .child(div().min_w_0().max_w_full().child(message))
+                    .children(entry.detail.as_ref().map(|detail| {
+                        div()
+                            .min_w_0()
+                            .max_w_full()
+                            .text_color(rgb(p.muted))
+                            .child(detail.clone())
+                    }))
+            }));
             log = log.child(
                 entries
                     .max_h(px(240.))

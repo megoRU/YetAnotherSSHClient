@@ -1,8 +1,11 @@
 use super::*;
 use gpui_base::slider::{Slider, SliderIndicator, SliderThumb, SliderTrack};
+use std::collections::HashSet;
 mod actions;
 mod backup;
 mod integrations;
+mod releases;
+mod select;
 
 #[derive(IntoElement)]
 struct VolumeSlider {
@@ -64,22 +67,18 @@ impl RenderOnce for VolumeSlider {
     }
 }
 
-pub(super) struct Dropdown {
-    field: String,
-    bounds: Bounds<Pixels>,
-    height: Pixels,
-}
-
 pub(super) struct SettingsState {
     extension: Entity<InputState>,
     expanded: bool,
     deleting: Option<String>,
     notice: Option<String>,
-    format: usize,
-    danger_expanded: Option<usize>,
+    release_check: releases::ReleaseCheck,
+    format: integrations::McpClientFormat,
+    copied_format: Option<integrations::McpClientFormat>,
+    copy_reset: Option<Task<()>>,
+    danger_expanded: HashSet<String>,
     pub(super) filter: Entity<InputState>,
     sidebar: ScrollHandle,
-    options: ScrollHandle,
     backup_busy: bool,
     vault_locked: bool,
     recovery_input: Entity<InputState>,
@@ -93,14 +92,16 @@ impl SettingsState {
             .detach();
         Self {
             filter,
-            format: 0,
-            danger_expanded: None,
+            format: integrations::McpClientFormat::Claude,
+            copied_format: None,
+            copy_reset: None,
+            danger_expanded: HashSet::new(),
             extension: cx.new(|cx| InputState::new(w, cx).placeholder(".css")),
             expanded: true,
             deleting: None,
             notice: None,
+            release_check: Default::default(),
             sidebar: ScrollHandle::default(),
-            options: ScrollHandle::default(),
             backup_busy: false,
             vault_locked: false,
             recovery_input: input(String::new(), true, w, cx),
@@ -135,141 +136,6 @@ impl Client {
                     .bg(rgb(0xffffff))
                     .shadow_sm(),
             )
-    }
-
-    pub fn select(
-        &self,
-        field: &str,
-        width: f32,
-        value: &str,
-        options: Vec<(String, String)>,
-        cx: &Context<Self>,
-        apply: impl Fn(&mut Self, String, &mut Window, &mut Context<Self>) + 'static,
-    ) -> Div {
-        let p = self.ui.palette();
-        let (accent, hover) = (p.accent, p.hover);
-        let target = self.dropdown.as_ref().filter(|d| d.field == field);
-        let open = target.is_some();
-        let bounds = std::rc::Rc::new(std::cell::Cell::new(Bounds::default()));
-        let measured = bounds.clone();
-        let previous = target.map(|d| d.bounds);
-        let owner = cx.weak_entity();
-        let id = field.to_owned();
-        let label = options
-            .iter()
-            .find(|(k, _)| k == value)
-            .map_or_else(|| value.to_owned(), |(_, s)| s.clone());
-        let trigger = self
-            .surface()
-            .id(SharedString::from(id.clone()))
-            .relative()
-            .flex()
-            .items_center()
-            .justify_between()
-            .px(px(12.))
-            .py(px(8.))
-            .gap(px(8.))
-            .cursor_pointer()
-            .hover(move |d| d.border_color(rgb(accent)))
-            .on_click(cx.listener(move |this, _, w, cx| {
-                let b: Bounds<Pixels> = bounds.get();
-                let available = b.top().max(w.viewport_size().height - b.bottom()) - px(12.);
-                this.dropdown = (!open).then(|| Dropdown {
-                    field: id.clone(),
-                    bounds: b,
-                    height: available.min(px(300.)),
-                });
-                this.settings_state
-                    .options
-                    .set_offset(point(px(0.), px(0.)));
-                cx.notify();
-            }))
-            .child(
-                canvas(
-                    move |b, w, cx| {
-                        measured.set(b);
-                        // При прокрутке панели список не должен оставаться над соседней строкой.
-                        if previous.is_some_and(|last| last != b) {
-                            w.defer(cx, move |_, cx| {
-                                let _ = owner.update(cx, |this, cx| {
-                                    if this.dropdown.as_ref().map(|d| d.bounds) == previous {
-                                        this.dropdown = None;
-                                        cx.notify();
-                                    }
-                                });
-                            });
-                        }
-                    },
-                    |_, _, _, _| {},
-                )
-                .absolute()
-                .inset_0(),
-            )
-            .child(div().truncate().child(label))
-            .child(
-                div()
-                    .opacity(0.7)
-                    .child(icon(if open { "chevron-up" } else { "chevron-down" }, 16.)),
-            );
-        let mut select = div().relative().flex_none().w(px(width)).child(trigger);
-        if let Some(dropdown) = target {
-            let target = dropdown.bounds;
-            let scroll =
-                px(options.len() as f32 * (self.font() * 1.5 + 18.) + 10.) > dropdown.height;
-            let mut list = self
-                .surface()
-                .w(px(width))
-                .max_h(dropdown.height)
-                .id(SharedString::from(format!("options-{field}")))
-                .overflow_y_scroll()
-                .track_scroll(&self.settings_state.options)
-                .occlude()
-                .p(px(4.))
-                .shadow_lg()
-                .rounded(px(10.))
-                .on_mouse_down_out(cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                    if target.contains(&event.position) {
-                        return;
-                    }
-                    this.dropdown = None;
-                    cx.notify();
-                }));
-            let apply = std::rc::Rc::new(apply);
-            for (i, (key, label)) in options.into_iter().enumerate() {
-                let apply = apply.clone();
-                list = list.child(
-                    div()
-                        .id(("option", i))
-                        .px(px(12.))
-                        .py(px(8.))
-                        .rounded(px(6.))
-                        .mb(px(2.))
-                        .cursor_pointer()
-                        .when(key == value, |d| {
-                            d.bg(rgb(accent))
-                                .text_color(rgb(0xffffff))
-                                .font_weight(FontWeight::SEMIBOLD)
-                        })
-                        .when(key != value, |d| d.hover(move |d| d.bg(rgb(hover))))
-                        .child(label)
-                        .on_click(cx.listener(move |this, _, w, cx| {
-                            this.dropdown = None;
-                            apply(this, key.clone(), w, cx);
-                            cx.notify();
-                        })),
-                );
-            }
-            select = select.child(deferred(
-                anchored()
-                    .attach(target, Anchor::BottomLeft)
-                    .offset(point(px(0.), px(5.)))
-                    .snap_to_window_with_margin(px(6.))
-                    .child(list.when(scroll, |d| {
-                        d.vertical_scrollbar(&self.settings_state.options)
-                    })),
-            ));
-        }
-        select
     }
 
     pub fn setting_control(&self, key: &str, cx: &Context<Self>) -> AnyElement {
@@ -397,6 +263,8 @@ impl Client {
                 let hover = Hsla::from(rgb(p.hover)).blend(rgba((p.text << 8) | 24).into());
                 self.icon_button(SharedString::from(format!("{key}-{glyph}")), glyph, 12.)
                     .size(px(32.))
+                    .when(delta < 0, |d| d.rounded_r(px(0.)))
+                    .when(delta > 0, |d| d.rounded_l(px(0.)))
                     .hover(move |d| d.bg(hover))
                     .on_click(cx.listener(move |this, _, w, cx| {
                         let v = n.saturating_add_signed(delta).clamp(min, max);
@@ -601,7 +469,6 @@ impl Client {
                         this.settings_state.deleting = None;
                         this.preferences.section = this.ui.sections[i].id.clone();
                         this.schedule_save(cx);
-                        this.dropdown = None;
                         this.page = Page::Settings(i);
                         cx.notify();
                     })),
@@ -701,7 +568,8 @@ impl Client {
                     .py(px(18.))
                     .when(field == "keywordHighlighting", |d| d.items_start())
                     .when(
-                        i + 1 < rows.len() && rows[i + 1].label != "settings.searchHistory",
+                        (i + 1 < rows.len() && rows[i + 1].label != "settings.searchHistory")
+                            || (section.id == "mcp" && self.config.mcp_enabled),
                         |d| d.border_b_1().border_color(rgba(p.border)),
                     )
                     .child(
@@ -730,10 +598,25 @@ impl Client {
                                     _ if self.config.mcp_enabled => "mcp.statusStarting",
                                     _ => "mcp.statusDisabled",
                                 };
-                                d.child(hint(self.t(key))).children(
-                                    status
-                                        .and_then(|s| s.error.as_ref())
-                                        .map(|error| hint(self.t(error))),
+                                let running =
+                                    self.config.mcp_enabled && status.is_some_and(|s| s.running);
+                                let description = status
+                                    .and_then(|s| s.error.as_deref())
+                                    .filter(|_| self.config.mcp_enabled)
+                                    .unwrap_or(key);
+                                d.child(
+                                    row()
+                                        .gap(px(8.))
+                                        .when(running, |d| {
+                                            d.child(
+                                                div()
+                                                    .flex_none()
+                                                    .size(px(8.))
+                                                    .rounded_full()
+                                                    .bg(rgb(0x2ea44f)),
+                                            )
+                                        })
+                                        .child(hint(self.t(description))),
                                 )
                             }),
                     )
@@ -764,13 +647,8 @@ impl Client {
                             .py(px(16.))
                             .border_b_1()
                             .border_color(rgba(p.border))
-                            .child(info().child(heading).child(hint(self.t("gpui.readOnly"))))
-                            .child(
-                                self.button("updates", icon("refresh-cw", 14.), false)
-                                    .child(self.t("settings.checkUpdates"))
-                                    .opacity(0.5)
-                                    .cursor_default(),
-                            ),
+                            .child(info().child(heading))
+                            .child(self.release_check_view(cx)),
                     )
                     .child(
                         row()
@@ -817,9 +695,6 @@ impl Client {
         };
         if let Some(key) = self.settings_state.notice.as_deref() {
             panel = panel.child(hint(self.t(key)).mt(px(12.)));
-        }
-        if section.id == "mcp" {
-            panel = panel.child(hint(self.t("gpui.mcpReadOnlyNotice")).mt(px(16.)));
         }
         div().flex().flex_1().min_h_0().child(sidebar).child(panel)
     }
