@@ -13,6 +13,15 @@ pub struct Palette {
     pub border: u32,
 }
 
+#[derive(Clone, Copy, Deserialize)]
+pub struct TerminalPalette {
+    pub background: u32,
+    pub foreground: u32,
+    pub cursor: u32,
+    pub selection: u32,
+    pub ansi: [u32; 16],
+}
+
 #[derive(Deserialize)]
 pub struct Row {
     pub label: String,
@@ -36,6 +45,8 @@ pub struct Resources {
     pub keywords: Vec<(String, u32)>,
     locales: HashMap<String, HashMap<String, String>>,
     pub themes: Vec<Palette>,
+    #[serde(rename = "terminalThemes")]
+    terminal_themes: HashMap<String, TerminalPalette>,
     pub families: Vec<String>,
     pub sections: Vec<Section>,
     #[serde(skip)]
@@ -59,6 +70,10 @@ impl Resources {
 
     pub fn palette(&self) -> &Palette {
         &self.themes[self.selected]
+    }
+
+    pub fn terminal_palette(&self, theme: &str) -> TerminalPalette {
+        self.terminal_themes.get(theme).copied().unwrap_or(self.terminal_themes["Light"])
     }
 
     pub fn translate(&self, language: &str, key: &str) -> String {

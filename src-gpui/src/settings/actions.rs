@@ -28,6 +28,7 @@ impl Client {
     }
 
     pub(super) fn action(&self, key: &str, cx: &Context<Self>) -> Option<AnyElement> {
+        let backup_disabled = self.config_error || self.backup_busy();
         let action = match key {
             "settings.programLicense" => self.external(
                 self.t("settings.license"),
@@ -49,33 +50,24 @@ impl Client {
             "settings.export" => self
                 .button("export-config", icon("download", 16.), false)
                 .child(self.t(key))
-                .when(self.config_error || self.settings_state.backup_busy, |d| {
-                    d.opacity(0.5).cursor_default()
-                })
-                .when(
-                    !self.config_error && !self.settings_state.backup_busy,
-                    |d| d.on_click(cx.listener(|this, _, _, cx| this.export_config(cx))),
-                ),
+                .when(backup_disabled, |d| d.opacity(0.5).cursor_default())
+                .when(!backup_disabled, |d| {
+                    d.on_click(cx.listener(|this, _, _, cx| this.export_config(cx)))
+                }),
             "vault.regenerate" => self
                 .button("regenerate-vault", icon("refresh-cw", 16.), false)
                 .child(self.t(key))
-                .when(self.config_error || self.settings_state.backup_busy, |d| {
-                    d.opacity(0.5).cursor_default()
-                })
-                .when(
-                    !self.config_error && !self.settings_state.backup_busy,
-                    |d| d.on_click(cx.listener(|this, _, w, cx| this.confirm_regeneration(w, cx))),
-                ),
+                .when(backup_disabled, |d| d.opacity(0.5).cursor_default())
+                .when(!backup_disabled, |d| {
+                    d.on_click(cx.listener(|this, _, w, cx| this.confirm_regeneration(w, cx)))
+                }),
             "settings.import" => self
                 .button("import-config", icon("cloud-upload", 16.), false)
                 .child(self.t(key))
-                .when(self.settings_state.backup_busy || self.config_error, |d| {
-                    d.opacity(0.5).cursor_default()
-                })
-                .when(
-                    !self.settings_state.backup_busy && !self.config_error,
-                    |d| d.on_click(cx.listener(|this, _, w, cx| this.import_backup(w, cx))),
-                ),
+                .when(backup_disabled, |d| d.opacity(0.5).cursor_default())
+                .when(!backup_disabled, |d| {
+                    d.on_click(cx.listener(|this, _, w, cx| this.import_backup(w, cx)))
+                }),
             _ => return None,
         };
         Some(

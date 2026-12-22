@@ -1,0 +1,447 @@
+use super::*;
+use alacritty_terminal::{
+    event::{Event, EventListener},
+    grid::{Dimensions, Scroll},
+    index::{Column, Line, Point as CellPoint, Side},
+    selection::{Selection, SelectionType},
+    term::{Config, Term, TermMode},
+    vte::ansi::{CursorShape, CursorStyle, Processor},
+};
+use std::{cell::RefCell, rc::Rc};
+
+mod input;
+mod links;
+mod painting;
+mod pty;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct GridSize {
+    cols: u16,
+    rows: u16,
+}
+
+impl Dimensions for GridSize {
+    fn total_lines(&self) -> usize {
+        self.screen_lines()
+    }
+
+    fn screen_lines(&self) -> usize {
+        self.rows.into()
+    }
+
+    fn columns(&self) -> usize {
+        self.cols.into()
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct Geometry {
+    bounds: Bounds<Pixels>,
+    cell: Size<Pixels>,
+    baseline: Pixels,
+    grid: GridSize,
+}
+
+impl Geometry {
+    fn new(mut bounds: Bounds<Pixels>, cell: Size<Pixels>, baseline: Pixels, scale: f32) -> Self {
+        bounds.origin = bounds.origin.map(|axis| (axis * scale).round() / scale);
+        Self {
+            bounds,
+            cell,
+            baseline,
+            grid: GridSize {
+                cols: ((bounds.size.width / cell.width).floor() as u16).max(2),
+                rows: ((bounds.size.height / cell.height).floor() as u16).max(1),
+            },
+        }
+    }
+
+    fn cell_at(&self, position: Point<Pixels>, offset: usize) -> (CellPoint, Side) {
+        let x = (position.x - self.bounds.origin.x) / self.cell.width;
+        let y = (position.y - self.bounds.origin.y) / self.cell.height;
+        let row = (y.floor() as i32).clamp(0, i32::from(self.grid.rows) - 1);
+        let col = (x.floor() as usize).min(usize::from(self.grid.cols) - 1);
+        let side = if x - col as f32 >= 0.5 {
+            Side::Right
+        } else {
+            Side::Left
+        };
+        (CellPoint::new(Line(row - offset as i32), Column(col)), side)
+    }
+}
+
+#[derive(Clone, Default)]
+struct TerminalEvents(Rc<RefCell<Vec<Event>>>);
+
+impl EventListener for TerminalEvents {
+    fn send_event(&self, event: Event) {
+        if matches!(
+            event,
+            Event::PtyWrite(_) | Event::ColorRequest(..) | Event::TextAreaSizeRequest(_)
+        ) {
+            self.0.borrow_mut().push(event);
+        }
+    }
+}
+
+pub(super) enum Status {
+    Fitted,
+    Ready,
+    Ended { failed: bool },
+}
+
+pub(super) struct Terminal {
+    client: WeakEntity<Client>,
+    tab: usize,
+    focus: FocusHandle,
+    geometry: Option<Geometry>,
+    settings: Config,
+    term: Term<TerminalEvents>,
+    parser: Processor,
+    events: TerminalEvents,
+    pty: Option<pty::Pty>,
+    receiving: Option<Task<()>>,
+    blinking: Option<Task<()>>,
+    ready: bool,
+    cursor_on: bool,
+    selecting: bool,
+    hovered_link: Option<links::HoveredLink>,
+    pressed_link: Option<links::Link>,
+    scroll_remainder: f32,
+    marked: String,
+}
+
+impl EventEmitter<Status> for Terminal {}
+
+impl Terminal {
+    pub fn new(
+        client: WeakEntity<Client>,
+        tab: usize,
+        history: u32,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let settings = Config {
+            scrolling_history: history as usize,
+            default_cursor_style: CursorStyle {
+                shape: CursorShape::Block,
+                blinking: true,
+            },
+            ..Default::default()
+        };
+        let events = TerminalEvents::default();
+        let term = Term::new(
+            settings.clone(),
+            &GridSize { cols: 2, rows: 1 },
+            events.clone(),
+        );
+        Self {
+            client,
+            tab,
+            focus: cx.focus_handle(),
+            geometry: None,
+            settings,
+            term,
+            parser: Processor::new(),
+            events,
+            pty: None,
+            receiving: None,
+            blinking: None,
+            ready: false,
+            cursor_on: true,
+            selecting: false,
+            hovered_link: None,
+            pressed_link: None,
+            scroll_remainder: 0.,
+            marked: String::new(),
+        }
+    }
+
+    pub fn is_fitted(&self) -> bool {
+        self.geometry.is_some()
+    }
+
+    pub fn is_ready(&self) -> bool {
+        self.ready
+    }
+
+    pub fn is_alternate(&self) -> bool {
+        self.term.mode().contains(TermMode::ALT_SCREEN)
+    }
+
+    pub fn focus_handle(&self) -> FocusHandle {
+        self.focus.clone()
+    }
+
+    pub fn reset(&mut self, cx: &mut Context<Self>) {
+        if let Some(geometry) = self.geometry {
+            self.receiving = None;
+            self.blinking = None;
+            self.pty = None;
+            self.ready = false;
+            self.term = Term::new(self.settings.clone(), &geometry.grid, self.events.clone());
+            self.parser = Processor::new();
+            self.marked.clear();
+            self.hovered_link = None;
+            self.pressed_link = None;
+            cx.notify();
+        }
+    }
+
+    fn layout(&mut self, geometry: Geometry, cx: &mut Context<Self>) {
+        let previous = self.geometry.replace(geometry);
+        if previous.is_none_or(|old| old.grid != geometry.grid) {
+            self.term.resize(geometry.grid);
+            if let Some(pty) = &self.pty {
+                pty.size.send_replace(geometry.grid);
+            }
+            self.hovered_link = None;
+            self.pressed_link = None;
+            cx.notify();
+        }
+        if previous.is_none() {
+            cx.emit(Status::Fitted);
+        }
+    }
+
+    pub fn start(
+        &mut self,
+        runtime: &tokio::runtime::Handle,
+        connection: Connection,
+        initial_commands: Option<String>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(geometry) = self.geometry else {
+            return;
+        };
+        if self.pty.is_some() {
+            return;
+        }
+        let (pty, mut output) =
+            pty::Pty::spawn(runtime, connection, geometry.grid, initial_commands);
+        self.pty = Some(pty);
+        self.receiving = Some(cx.spawn_in(window, async move |this, cx| {
+            let mut messages = Vec::with_capacity(32);
+            while output.recv_many(&mut messages, 32).await != 0 {
+                if this
+                    .update_in(cx, |this, window, cx| {
+                        for message in messages.drain(..) {
+                            this.receive(message, window, cx);
+                        }
+                        cx.notify();
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        }));
+    }
+
+    fn receive(&mut self, message: pty::Output, window: &mut Window, cx: &mut Context<Self>) {
+        match message {
+            pty::Output::Opened => {
+                self.blinking = Some(cx.spawn_in(window, async move |this, cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(300))
+                        .await;
+                    if this
+                        .update_in(cx, |this, _, cx| {
+                            this.ready = true;
+                            cx.emit(Status::Ready);
+                            cx.notify();
+                        })
+                        .is_err()
+                    {
+                        return;
+                    }
+                    loop {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(600))
+                            .await;
+                        if this
+                            .update_in(cx, |this, window, cx| {
+                                if this.focus.is_focused(window) {
+                                    this.cursor_on = !this.cursor_on;
+                                    cx.notify();
+                                }
+                            })
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                }));
+            }
+            pty::Output::Data(
+                russh::ChannelMsg::Data { data } | russh::ChannelMsg::ExtendedData { data, .. },
+            ) => {
+                self.parser.advance(&mut self.term, &data);
+                self.cursor_on = true;
+                if self.hovered_link.is_some() {
+                    self.update_link_hover(Some(window.mouse_position()), cx);
+                }
+                self.reply_to_queries(window, cx);
+            }
+            pty::Output::Ended { failed } => {
+                self.ready = false;
+                self.pty = None;
+                self.blinking = None;
+                cx.emit(Status::Ended { failed });
+            }
+            pty::Output::Data(_) => {}
+        }
+    }
+
+    fn reply_to_queries(&self, window: &Window, cx: &App) {
+        let Some(pty) = &self.pty else { return };
+        let Some(client) = self.client.upgrade() else {
+            return;
+        };
+        let theme = client.read(cx).ssh_palette(window);
+        let events = self.events.0.take();
+        for event in events {
+            let reply = match event {
+                Event::PtyWrite(text) => text,
+                Event::ColorRequest(index, reply) => {
+                    let color = self.term.renderable_content().colors[index]
+                        .unwrap_or_else(|| theme.indexed_rgb(index));
+                    reply(color)
+                }
+                Event::TextAreaSizeRequest(reply) => {
+                    let Some(geometry) = self.geometry else {
+                        continue;
+                    };
+                    reply(alacritty_terminal::event::WindowSize {
+                        num_lines: geometry.grid.rows,
+                        num_cols: geometry.grid.cols,
+                        cell_width: f32::from(geometry.cell.width) as u16,
+                        cell_height: f32::from(geometry.cell.height) as u16,
+                    })
+                }
+                _ => continue,
+            };
+            let _ = pty.input.send(reply);
+        }
+    }
+
+    fn send(&mut self, text: String, cx: &mut Context<Self>) {
+        if let Some(pty) = &self.pty {
+            let _ = pty.input.send(text);
+            self.term.selection = None;
+            self.term.scroll_display(Scroll::Bottom);
+            self.cursor_on = true;
+            cx.notify();
+        }
+    }
+}
+
+impl Render for Terminal {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(client) = self.client.upgrade() else {
+            return div().id("ssh-terminal");
+        };
+        let client = client.read(cx);
+        let theme = client.ssh_palette(window);
+        let font_size = px(client.config.terminal_font_size.clamp(8, 32) as f32);
+        let family = &client.config.terminal_font_name;
+        let family = if client.ui.families.contains(family) {
+            family.as_str()
+        } else {
+            "JetBrains Mono"
+        };
+        let mut font = font(family.to_owned());
+        font.features = FontFeatures::disable_ligatures();
+        font.fallbacks = Some(FontFallbacks::from_fonts(vec!["JetBrains Mono".into()]));
+        let history = client.config.terminal_scrollback as usize;
+        let highlight = client.config.keyword_highlighting;
+        let sensitivity = f32::from(client.config.terminal_scroll_sensitivity);
+        let context_menu = client.config.enable_terminal_context_menu;
+        let link_tooltip = self.link_tooltip(client, window);
+        if self.settings.scrolling_history != history {
+            self.settings.scrolling_history = history;
+            self.term.set_options(self.settings.clone());
+        }
+        let entity = cx.entity();
+        let fitted = self.geometry;
+        let focus = self.focus.clone();
+        let text_system = window.text_system();
+        let font_id = text_system.resolve_font(&font);
+        let scale = window.scale_factor();
+        let advance = text_system
+            .advance(font_id, font_size, 'W')
+            .map_or(font_size * 0.6, |advance| advance.width);
+        // Chromium округляет ascent и descent по отдельности при измерении
+        // шрифта Canvas. xterm затем округляет высоту ячейки в пикселях экрана.
+        let ascent = text_system.ascent(font_id, font_size).abs();
+        let descent = text_system.descent(font_id, font_size).abs();
+        let height = ascent.round() + descent.round();
+        let cell = size(
+            (advance * scale).floor().max(px(1.)) / scale,
+            (height * scale).ceil().max(px(1.)) / scale,
+        );
+        // Атлас xterm рисует от идеографической базовой линии внизу ячейки.
+        let baseline = cell.height - (descent * scale).round() / scale;
+        div()
+            .id("ssh-terminal")
+            .size_full()
+            .bg(rgb(theme.background))
+            .pl(px(15.))
+            .pr(px(14.))
+            .pt(px(10.))
+            .pb(px(15.))
+            .overflow_hidden()
+            .when(link_tooltip.is_some(), |div| div.cursor_pointer())
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(Self::key_down))
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::select_start))
+            .on_mouse_move(cx.listener(Self::select_move))
+            .on_hover(cx.listener(|this, hovered, _, cx| {
+                if !hovered {
+                    this.update_link_hover(None, cx);
+                }
+            }))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::select_end))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::select_end))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, event, window, cx| {
+                    this.right_click(event, context_menu, window, cx);
+                }),
+            )
+            .on_scroll(cx.listener(move |this, event, _, cx| this.scroll(event, sensitivity, cx)))
+            .child(
+                canvas(
+                    {
+                        let entity = entity.downgrade();
+                        move |bounds, window, cx| {
+                            let geometry = Geometry::new(bounds, cell, baseline, scale);
+                            if fitted != Some(geometry) {
+                                window.defer(cx, move |_, cx| {
+                                    let _ = entity
+                                        .update(cx, |terminal, cx| terminal.layout(geometry, cx));
+                                });
+                            }
+                            geometry
+                        }
+                    },
+                    move |bounds, geometry, window, cx| {
+                        if !entity.read(cx).ready {
+                            return;
+                        }
+                        window.handle_input(
+                            &focus,
+                            ElementInputHandler::new(bounds, entity.clone()),
+                            cx,
+                        );
+                        entity.update(cx, |terminal, _| {
+                            terminal
+                                .paint_grid(geometry, theme, &font, font_size, highlight, window);
+                        });
+                    },
+                )
+                .size_full(),
+            )
+            .children(link_tooltip)
+    }
+}

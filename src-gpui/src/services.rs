@@ -91,19 +91,44 @@ impl Client {
         let runtime = self.runtime.clone();
         cx.spawn_in(w, async move |view, cx| {
             loop {
+                let revision = backend.host.log_revision();
+                let Ok(log_target) = view.update(cx, |this, _| {
+                    let Page::Remote(tab) = this.page else {
+                        return None;
+                    };
+                    let mcp = this.mcp_tabs.get(&tab)?;
+                    if !this.config.mcp_enabled || mcp.log_revision == Some(revision) {
+                        return None;
+                    }
+                    Some((tab, mcp.server.id.clone()?))
+                }) else {
+                    break;
+                };
                 let backend = backend.clone();
                 let response = runtime
                     .spawn(async move {
                         let mcp_status = mcp::status(&backend.mcp).await;
                         let tunnel_status =
                             tunnel::get_status(&backend.host, &backend.tunnel, &backend.mcp).await;
-                        (mcp_status, tunnel_status)
+                        let logs = match log_target {
+                            Some((tab, id)) => Some((tab, mcp::logs(&backend.mcp, &id).await)),
+                            None => None,
+                        };
+                        (mcp_status, tunnel_status, logs)
                     })
                     .await;
                 if view
                     .update_in(cx, |this, w, cx| {
-                        if let Ok((mcp_status, tunnel_status)) = response {
+                        if let Ok((mcp_status, tunnel_status, logs)) = response {
                             this.update_services(mcp_status, tunnel_status, w, cx);
+                            if let Some((tab, logs)) = logs
+                                && let Some(mcp) = this.mcp_tabs.get_mut(&tab)
+                            {
+                                mcp.update_logs(revision, logs);
+                                if this.page == Page::Remote(tab) {
+                                    cx.notify();
+                                }
+                            }
                         }
                     })
                     .is_err()
@@ -127,7 +152,14 @@ impl Client {
         let mut changed = services.mcp_status.as_ref().is_none_or(|old| {
             old.state != mcp_status.state
                 || old.error != mcp_status.error
-                || old.connected_agents != mcp_status.connected_agents
+                || !old
+                    .agents
+                    .iter()
+                    .map(|a| (&a.id, &a.name, &a.version))
+                    .eq(mcp_status
+                        .agents
+                        .iter()
+                        .map(|a| (&a.id, &a.name, &a.version)))
                 || old
                     .pending_confirmations
                     .iter()
@@ -243,14 +275,15 @@ impl Client {
             .mcp_allowed_server_ids
             .retain(|entry| entry != &id);
         if allowed {
-            self.config.mcp_allowed_server_ids.push(id);
-        } else {
+            self.config.mcp_allowed_server_ids.push(id.clone());
+        }
+        self.save_preferences(cx);
+        if !allowed {
             let mcp = self.services.backend.mcp.clone();
             self.runtime.spawn(async move {
                 mcp::revoke_by_server_id(&mcp, &id).await;
             });
         }
-        self.save_preferences(cx);
         cx.notify();
     }
 
@@ -324,31 +357,54 @@ impl Client {
         cx.notify();
     }
 
+    pub(super) fn mcp_confirmation_button(
+        &self,
+        request: &mcp::ConfirmationRequest,
+        approved: bool,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let busy = self.services.answering.is_some();
+        let id = request.id.clone();
+        self.button(
+            SharedString::from(format!("mcp-confirm-{id}-{approved}")),
+            self.t(if approved {
+                "common.confirm"
+            } else {
+                "common.cancel"
+            }),
+            approved,
+        )
+        .when(busy, |d| d.opacity(0.5).cursor_default())
+        .when(!busy, |d| {
+            d.on_click(cx.listener(move |this, _, _, cx| {
+                if this.services.answering.is_some() {
+                    return;
+                }
+                this.services.answering = Some(id.clone());
+                let backend = this.services.backend.clone();
+                let id = id.clone();
+                this.runtime.spawn(async move {
+                    mcp::confirm_command(&backend.host, &backend.mcp, &id, approved).await;
+                });
+                cx.notify();
+            }))
+        })
+    }
+
     pub(super) fn mcp_confirmation(&self, cx: &Context<Self>) -> Option<Div> {
         let requests = &self.services.mcp_status.as_ref()?.pending_confirmations;
-        let request = requests.iter().min_by_key(|r| &r.id)?;
-        let busy = self.services.answering.as_ref() == Some(&request.id);
-        let p = self.ui.palette();
-        let action = |approved, label| {
-            let id = request.id.clone();
-            self.button(
-                ("mcp-confirm", u32::from(approved)),
-                self.t(label),
-                approved,
-            )
-            .when(busy, |d| d.opacity(0.5).cursor_default())
-            .when(!busy, |d| {
-                d.on_click(cx.listener(move |this, _, _, cx| {
-                    this.services.answering = Some(id.clone());
-                    let backend = this.services.backend.clone();
-                    let id = id.clone();
-                    this.runtime.spawn(async move {
-                        mcp::confirm_command(&backend.host, &backend.mcp, &id, approved).await;
-                    });
-                    cx.notify();
-                }))
-            })
+        let active_id = match self.page {
+            Page::Remote(tab) if self.config.mcp_enabled => self
+                .mcp_tabs
+                .get(&tab)
+                .and_then(|mcp| mcp.server.id.as_ref()),
+            _ => None,
         };
+        let request = requests
+            .iter()
+            .filter(|request| Some(&request.connection_id) != active_id)
+            .min_by_key(|request| &request.id)?;
+        let p = self.ui.palette();
         Some(
             center()
                 .absolute()
@@ -381,8 +437,8 @@ impl Client {
                                 row()
                                     .justify_end()
                                     .gap(px(8.))
-                                    .child(action(false, "common.cancel"))
-                                    .child(action(true, "common.confirm")),
+                                    .child(self.mcp_confirmation_button(request, false, cx))
+                                    .child(self.mcp_confirmation_button(request, true, cx)),
                             ),
                     ),
                 ),

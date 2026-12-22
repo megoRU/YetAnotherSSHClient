@@ -1,9 +1,39 @@
 use super::*;
-use yassh_gpui::{backup_restore, mcp, vault};
+use yassh_gpui::{backup_restore, mcp, secrets, vault};
 
 impl Client {
+    fn backup_needs_recovery(&self) -> bool {
+        self.config.encryption.is_some()
+            && self.config.secrets_in_system_store != Some(true)
+            && config::has_sealed_secrets(&self.config)
+    }
+
+    pub(crate) fn check_backup_vault(&mut self, cx: &mut Context<Self>) {
+        if self.config_error || !self.backup_needs_recovery() || vault::is_unlocked() {
+            return;
+        }
+
+        self.settings_state.vault_checking = true;
+        let config = self.config.clone();
+        let task = self
+            .runtime
+            .spawn(async move { secrets::ensure_recovered(&config).await });
+        cx.spawn(async move |view, cx| {
+            let _ = task.await;
+            let _ = view.update(cx, |this, cx| {
+                this.settings_state.vault_checking = false;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn backup_busy(&self) -> bool {
+        self.settings_state.backup_busy || self.settings_state.vault_checking
+    }
+
     pub(super) fn import_backup(&mut self, w: &Window, cx: &mut Context<Self>) {
-        if self.settings_state.backup_busy {
+        if self.backup_busy() {
             return;
         }
         self.settings_state.backup_busy = true;
@@ -88,8 +118,7 @@ impl Client {
                 match result {
                     Ok(Ok(config)) => {
                         this.home_state = Default::default();
-                        this.settings_state.vault_locked =
-                            config.encryption.is_some() && !vault::is_unlocked();
+                        this.settings_state.vault_locked = false;
                         this.apply_backup_config(config, w, cx);
                         this.settings_state.notice = Some("settings.importSuccess".into());
                     }
@@ -108,7 +137,7 @@ impl Client {
     }
 
     pub(super) fn confirm_regeneration(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if self.settings_state.backup_busy {
+        if self.backup_busy() {
             return;
         }
         let answers = [
@@ -168,10 +197,9 @@ impl Client {
     }
 
     pub(super) fn backup_unlock(&self, cx: &Context<Self>) -> Option<Div> {
-        if !self.settings_state.vault_locked
-            && !(self.config.encryption.is_some()
-                && config::has_sealed_secrets(&self.config)
-                && !vault::is_unlocked())
+        if self.settings_state.vault_checking
+            || vault::is_unlocked()
+            || !(self.settings_state.vault_locked || self.backup_needs_recovery())
         {
             return None;
         }
@@ -209,7 +237,7 @@ impl Client {
     }
 
     fn unlock_backup(&mut self, w: &Window, cx: &mut Context<Self>) {
-        if self.settings_state.backup_busy {
+        if self.backup_busy() {
             return;
         }
         let key = self

@@ -5,6 +5,7 @@ fn main() {
         "scripts/migrate-gpui.mjs",
         "src-gpui/src",
         "src/utils/translations.ts",
+        "src/utils/theme.ts",
         "src/styles",
         "src/hooks/useSystemFonts.ts",
         "public/fonts",

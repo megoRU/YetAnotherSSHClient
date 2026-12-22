@@ -8,10 +8,13 @@ import ts from 'typescript'
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const read = file => readFileSync(join(root, file), 'utf8')
 const source = 'src/components/views/'
-const { outputText } = ts.transpileModule(read('src/utils/translations.ts'), {
-  compilerOptions: { target: ts.ScriptTarget.ESNext, module: ts.ModuleKind.ESNext },
-})
-const { translations } = await import('data:text/javascript;base64,' + Buffer.from(outputText).toString('base64'))
+function importTypeScript(file) {
+  const { outputText } = ts.transpileModule(read(file), {
+    compilerOptions: { target: ts.ScriptTarget.ESNext, module: ts.ModuleKind.ESNext },
+  })
+  return import('data:text/javascript;base64,' + Buffer.from(outputText).toString('base64'))
+}
+const { translations } = await importTypeScript('src/utils/translations.ts')
 
 function flatten(object, prefix = '') {
   return Object.entries(object).flatMap(([key, value]) => typeof value === 'string'
@@ -92,6 +95,22 @@ const expected = [...settings.match(/const SETTINGS_TAB_IDS[^=]*= \[([\s\S]*?)\]
 if (sections.map(s => s.id).join() !== expected.join()) throw Error('Изменилась структура навигации SettingsView')
 
 const themes = readdirSync(join(root, 'src/styles')).filter(f => f.endsWith('.css')).sort().map(theme)
+const { getXtermTheme } = await importTypeScript('src/utils/theme.ts')
+const terminalColors = [
+  'black', 'red', 'green', 'yellow', 'blue', 'magenta', 'cyan', 'white',
+  'brightBlack', 'brightRed', 'brightGreen', 'brightYellow', 'brightBlue',
+  'brightMagenta', 'brightCyan', 'brightWhite',
+]
+const hexColor = value => parseInt(value.slice(1), 16)
+const terminalThemes = Object.fromEntries(themes.map(({ name }) => {
+  const { background, foreground, cursor, selectionBackground, ...ansi } = getXtermTheme(name)
+  const parts = selectionBackground.match(/^rgba\((\d+),\s*(\d+),\s*(\d+),\s*([\d.]+)\)$/)
+  const selection = parts
+    ? [+parts[1], +parts[2], +parts[3], Math.round(+parts[4] * 255)].reduce((value, part) => value * 256 + part)
+    : hexColor(selectionBackground) * 256 + 255
+  return [name, { background: hexColor(background), foreground: hexColor(foreground),
+    cursor: hexColor(cursor), selection, ansi: terminalColors.map(key => hexColor(ansi[key])) }]
+}))
 const fonts = readdirSync(join(root, 'public/fonts')).filter(f => f.endsWith('.ttf')).sort()
 const families = [...read('src/hooks/useSystemFonts.ts').matchAll(/'([^']+)'/g)].map(m => m[1]).sort()
 for (const name of readdirSync(join(root, 'src-gpui/src'), { recursive: true }).filter(f => f.endsWith('.rs'))) {
@@ -116,7 +135,7 @@ const icons = new Set([...sections.map(s => s.icon),
   'lock-open', 'power', 'hard-drive', 'flame', 'users', 'activity', 'lock', 'clock', 'box',
   'share-2', 'loader-circle', 'shield-check',
   'upload', 'download', 'square-pen', 'mouse-pointer-2', 'shield',
-  'triangle-alert',
+  'triangle-alert', 'file-text', 'circle-check', 'circle-x', 'ban', 'cpu', 'memory-stick', 'arrow-down',
 ])
 const vectors = Object.fromEntries([...icons].map(name => [name, lucide(name)]))
 vectors['bookmark-filled'] = vectors.bookmark.replace('fill="none"', 'fill="black"')
@@ -128,7 +147,7 @@ for (const [i, name] of ['minimize', 'restore', 'maximize', 'close'].entries()) 
 }
 const keywords = [...settings.matchAll(/label: '([^']+)', color: '#([\da-f]{6})'/gi)]
   .map(([, label, color]) => [label, parseInt(color, 16)])
-const bundle = { locales, themes, families, sections, keywords }
+const bundle = { locales, themes, terminalThemes, families, sections, keywords }
 if (process.argv[2] === '--out') {
   const dir = process.argv[3]
   const files = ['48x48.png', ...readdirSync(join(root, 'public/icons/os')).map(f => 'os/' + f)]

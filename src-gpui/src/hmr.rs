@@ -17,6 +17,55 @@ pub(super) fn restart_requested() -> bool {
     RESTART.load(Ordering::Relaxed)
 }
 
+#[cfg(windows)]
+pub(super) fn set_window_icon(window: &Window) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use std::ptr::null;
+    use windows_sys::Win32::{
+        Foundation::HWND,
+        System::LibraryLoader::GetModuleHandleW,
+        UI::{
+            HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi},
+            WindowsAndMessaging::{
+                ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_SHARED, LoadImageW, SM_CXICON, SM_CXSMICON,
+                SM_CYICON, SM_CYSMICON, SendMessageW, WM_SETICON,
+            },
+        },
+    };
+
+    let Ok(handle) = HasWindowHandle::window_handle(window) else {
+        return;
+    };
+    let RawWindowHandle::Win32(handle) = handle.as_raw() else {
+        return;
+    };
+    let hwnd = handle.hwnd.get() as HWND;
+
+    // dx 0.7.12 добавляет значок с ID 32512, а GPUI ищет ресурс с ID 1.
+    // SAFETY: HWND получен от живого окна. LR_SHARED оставляет владение
+    // загруженными из ресурсов EXE значками у Windows.
+    unsafe {
+        let module = GetModuleHandleW(null());
+        let dpi = GetDpiForWindow(hwnd);
+        for (kind, width, height) in [
+            (ICON_SMALL, SM_CXSMICON, SM_CYSMICON),
+            (ICON_BIG, SM_CXICON, SM_CYICON),
+        ] {
+            let icon = LoadImageW(
+                module,
+                32512usize as *const u16,
+                IMAGE_ICON,
+                GetSystemMetricsForDpi(width, dpi),
+                GetSystemMetricsForDpi(height, dpi),
+                LR_SHARED,
+            );
+            if !icon.is_null() {
+                SendMessageW(hwnd, WM_SETICON, kind as usize, icon as isize);
+            }
+        }
+    }
+}
+
 pub(super) fn render<T: 'static, R>(
     content: fn(&mut T, &mut Window, &mut Context<T>) -> R,
     view: &mut T,

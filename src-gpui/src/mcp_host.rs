@@ -1,6 +1,9 @@
 use std::{
     collections::HashSet,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use serde::Serialize;
@@ -18,9 +21,14 @@ use crate::{
 pub struct AppHandle {
     batcher: Arc<ProgressBatcher>,
     connected: Arc<Mutex<HashSet<String>>>,
+    log_revision: Arc<AtomicU64>,
 }
 
 impl AppHandle {
+    pub fn log_revision(&self) -> u64 {
+        self.log_revision.load(Ordering::Acquire)
+    }
+
     pub fn connected_servers(&self, ids: HashSet<String>) {
         if let Ok(mut connected) = self.connected.lock() {
             *connected = ids;
@@ -38,6 +46,9 @@ impl Emitter for AppHandle {
     fn emit<T: Serialize + Clone>(&self, event: &str, _: T) -> Result<(), String> {
         if event == "mcp-terminal-read" {
             return Err(crate::i18n::t("mcp.terminalUnavailable", &[]));
+        }
+        if event == "mcp-log" {
+            self.log_revision.fetch_add(1, Ordering::Release);
         }
         Ok(())
     }

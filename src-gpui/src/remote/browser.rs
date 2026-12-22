@@ -1,6 +1,8 @@
 use super::file_actions::{FileAction, FileDialog};
 use super::*;
-use gpui_base::{Align, ElementExt as _, InteractiveElementExt as _, Placement, Positioner};
+use gpui_base::{
+    Align, ElementExt as _, InteractiveElementExt as _, Placement, Positioner, Scrollbar,
+};
 use std::{cell::Cell, rc::Rc, time::Instant};
 
 mod overlays;
@@ -221,7 +223,7 @@ impl Browser {
     }
 }
 
-fn size_label(bytes: u64) -> String {
+pub(super) fn size_label(bytes: u64) -> String {
     let mut value = bytes as f64;
     let mut unit = "B";
     for next in ["KB", "MB", "GB", "TB"] {
@@ -419,7 +421,7 @@ impl Remote {
                 has_hidden,
                 accent: p.accent,
                 border: p.border,
-                foreground: p.text,
+                foreground: p.muted,
             })
             .child(
                 button("refresh")
@@ -459,7 +461,7 @@ impl Remote {
         let mut header = row()
             .h(px(41.))
             .flex_none()
-            .mr(px(10.))
+            .mr(Scrollbar::width())
             .font_weight(FontWeight::BOLD)
             .border_b_1()
             .border_color(rgba(p.border))
@@ -499,6 +501,7 @@ impl Remote {
         let line = |name: String, folder: bool| {
             row()
                 .h(px(40.))
+                .flex_none()
                 .border_b_1()
                 .border_color(rgba(p.border))
                 .child(center().w(px(39.)).child(if folder {
@@ -521,10 +524,10 @@ impl Remote {
                 }
             })
         };
-        let mut list = div()
+        let mut list = column()
             .flex_1()
             .min_h_0()
-            .mr(px(10.))
+            .pr(Scrollbar::width())
             .id(("entries", tab))
             .track_focus(&self.browser.list_focus)
             .on_click(cx.listener(move |this, _, w, cx| {
@@ -676,46 +679,44 @@ impl Remote {
                     }),
             );
         }
-        let list = list
-            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, w, cx| {
-                let Some(remote) = this.remotes.get_mut(&tab) else {
-                    return;
-                };
-                let browser = &mut remote.browser;
-                if remote.pending.is_some()
-                    || browser.dialog.is_some()
-                    || browser.menu.is_some()
-                    || navigation.is_empty()
-                {
-                    return;
-                }
-                let modifiers = event.keystroke.modifiers;
-                if modifiers.control || modifiers.alt || modifiers.platform || modifiers.shift {
-                    return;
-                }
-                let selected = navigation
-                    .iter()
-                    .position(|row| browser.selected.as_ref() == Some(&row.name));
-                let next = match event.keystroke.key.as_str() {
-                    "up" => selected.map_or(0, |index| index.saturating_sub(1)),
-                    "down" => selected.map_or(0, |index| (index + 1).min(navigation.len() - 1)),
-                    "enter" => {
-                        if let Some(path) =
-                            selected.and_then(|index| navigation[index].directory.as_ref())
-                        {
-                            cx.stop_propagation();
-                            this.browse(tab, path.clone(), w, cx);
-                        }
-                        return;
+        let list = list.on_key_down(cx.listener(move |this, event: &KeyDownEvent, w, cx| {
+            let Some(remote) = this.remotes.get_mut(&tab) else {
+                return;
+            };
+            let browser = &mut remote.browser;
+            if remote.pending.is_some()
+                || browser.dialog.is_some()
+                || browser.menu.is_some()
+                || navigation.is_empty()
+            {
+                return;
+            }
+            let modifiers = event.keystroke.modifiers;
+            if modifiers.control || modifiers.alt || modifiers.platform || modifiers.shift {
+                return;
+            }
+            let selected = navigation
+                .iter()
+                .position(|row| browser.selected.as_ref() == Some(&row.name));
+            let next = match event.keystroke.key.as_str() {
+                "up" => selected.map_or(0, |index| index.saturating_sub(1)),
+                "down" => selected.map_or(0, |index| (index + 1).min(navigation.len() - 1)),
+                "enter" => {
+                    if let Some(path) =
+                        selected.and_then(|index| navigation[index].directory.as_ref())
+                    {
+                        cx.stop_propagation();
+                        this.browse(tab, path.clone(), w, cx);
                     }
-                    _ => return,
-                };
-                cx.stop_propagation();
-                browser.selected = Some(navigation[next].name.clone());
-                browser.list_scroll.scroll_to_item(navigation[next].index);
-                cx.notify();
-            }))
-            .vertical_scrollbar(&self.browser.list_scroll);
+                    return;
+                }
+                _ => return,
+            };
+            cx.stop_propagation();
+            browser.selected = Some(navigation[next].name.clone());
+            browser.list_scroll.scroll_to_item(navigation[next].index);
+            cx.notify();
+        }));
         let feedback = self
             .error
             .as_ref()
@@ -734,7 +735,14 @@ impl Remote {
                             .child(c.t(error)),
                     )
                 })
-                .child(list)
+                .child(
+                    column()
+                        .relative()
+                        .flex_1()
+                        .min_h_0()
+                        .child(list)
+                        .child(Scrollbar::vertical(&self.browser.list_scroll)),
+                )
         });
         let connection_height =
             (window.viewport_size().height - crate::shell::TITLE_BAR_HEIGHT - TOOLBAR_HEIGHT)
@@ -876,10 +884,6 @@ impl RenderOnce for HiddenFilesButton {
                     BoxShadow::new(px(0.), px(0.), accent.opacity(glow)).blur_radius(px(blur)),
                 ])
             })
-            .child(icon("eye", 18.).text_color(rgb(if self.shown {
-                self.accent
-            } else {
-                self.foreground
-            })))
+            .child(icon("eye", 18.).text_color(rgb(self.foreground)))
     }
 }

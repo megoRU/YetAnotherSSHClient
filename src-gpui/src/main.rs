@@ -6,6 +6,7 @@ mod hmr;
 mod catalog;
 mod forwarding;
 mod home;
+mod mcp_tab;
 mod onboarding;
 mod preferences;
 mod remote;
@@ -69,6 +70,8 @@ fn main() {
                     ..gpui_component::TitleBar::window_options()
                 },
                 move |window, cx| {
+                    #[cfg(all(windows, debug_assertions, feature = "hot-reload"))]
+                    hmr::set_window_icon(window);
                     window.set_window_title(concat!(
                         "YetAnotherSSHClient · ",
                         env!("CARGO_PKG_VERSION"),
@@ -111,7 +114,9 @@ struct Client {
     search: Entity<InputState>,
     sidebar_search: Entity<InputState>,
     remotes: std::collections::BTreeMap<usize, Remote>,
+    ssh_monitor: Option<remote::ActiveMonitor>,
     forwards: std::collections::BTreeMap<usize, forwarding::ForwardTab>,
+    mcp_tabs: std::collections::BTreeMap<usize, mcp_tab::McpTab>,
     next_tab: usize,
     home_state: home::HomeState,
     settings_page: usize,
@@ -195,7 +200,9 @@ impl Client {
             search,
             sidebar_search,
             remotes: Default::default(),
+            ssh_monitor: None,
             forwards: Default::default(),
+            mcp_tabs: Default::default(),
             next_tab: 0,
             home_state: Default::default(),
             settings_page,
@@ -204,6 +211,7 @@ impl Client {
         };
         client.sync_theme(window, cx);
         client.start_services(window, cx);
+        client.check_backup_vault(cx);
         client
     }
 
@@ -219,8 +227,22 @@ impl Client {
             ThemeMode::Dark
         };
         Theme::change(mode, Some(window), cx);
-        Theme::set_scrollbar_mode(ScrollbarMode::Always, cx);
         let p = self.ui.palette();
+        Theme::update(cx, |theme| {
+            theme.scrollbar_mode = ScrollbarMode::Always;
+            theme.tokens.scrollbar_thumb = Hsla::from(rgba(p.border)).into();
+            theme.tokens.scrollbar_thumb_hover = Hsla::from(rgb(p.muted)).into();
+        });
+        let scrollbar = &mut gpui_base::Theme::global_mut(cx).scrollbar;
+        let fixed_width = |style: gpui_base::ScrollbarThumbStyle| style.width(px(8.));
+        let styles = scrollbar
+            .styles()
+            .clone()
+            .thumb(fixed_width)
+            .thumb_hover(fixed_width)
+            .thumb_active(fixed_width);
+        *scrollbar = scrollbar.clone().with_styles(styles);
+
         let theme = Theme::global_mut(cx);
         theme.font_family = self.config.ui_font_name.clone().into();
         theme.font_size = px(self.font());
@@ -335,6 +357,7 @@ impl Render for Client {
 impl Client {
     #[cfg_attr(all(debug_assertions, feature = "hot-reload"), inline(never))]
     fn render_content(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        self.update_ssh_monitor(cx);
         self.services.backend.host.connected_servers(
             self.remotes
                 .values()

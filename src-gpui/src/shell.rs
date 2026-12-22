@@ -4,7 +4,11 @@ pub(super) const TITLE_BAR_HEIGHT: Pixels = px(40.);
 
 impl Client {
     pub fn title_bar(&self, window: &Window, cx: &Context<Self>) -> Div {
-        let p = self.ui.palette();
+        let p = if matches!(self.page, Page::Remote(tab) if self.remotes.get(&tab).is_some_and(Remote::is_ssh_tab)) {
+            self.ssh_ui_palette(window)
+        } else {
+            self.ui.palette()
+        };
         let (hover, text, muted, accent) = (p.hover, p.text, p.muted, p.accent);
         let mac = cfg!(target_os = "macos");
         let mut bar = row()
@@ -12,6 +16,7 @@ impl Client {
             .flex_none()
             .pl(px(if mac { 82. } else { 8. }))
             .gap(px(4.))
+            .bg(rgb(p.background))
             .border_b_1()
             .border_color(rgba(p.border))
             .when(!mac, |d| {
@@ -45,6 +50,7 @@ impl Client {
                 .iter()
                 .map(|(&tab, remote)| (tab, remote.title(self, cx)))
                 .chain(self.forwards.iter().map(|(&tab, forward)| (tab, forward.title(self))))
+                .chain(self.mcp_tabs.iter().map(|(&tab, mcp)| (tab, mcp.title())))
                 .collect();
             titles.sort_unstable_by_key(|(tab, _)| *tab);
             for (tab, title) in titles {
@@ -72,12 +78,7 @@ impl Client {
                         })
                         .on_click(cx.listener(move |this, _, w, cx| {
                             this.page = Page::Remote(tab);
-                            if let Some(forward) = this.forwards.get(&tab) {
-                                forward.focus_confirmation(w, cx);
-                            }
-                            if let Some(remote) = this.remotes.get(&tab) {
-                                remote.focus_sftp_content(w, cx);
-                            }
+                            this.focus_remote_tab(tab, w, cx);
                             cx.notify();
                         }))
                         .on_mouse_down(
@@ -95,9 +96,13 @@ impl Client {
                                 .opacity(0.6)
                                 .hover(|d| d.opacity(1.).bg(rgba(0xffffff20)))
                                 .child(icon("x", 12.))
-                                .on_click(cx.listener(move |this, _, _, cx| {
+                                .on_click(cx.listener(move |this, _, window, cx| {
                                     cx.stop_propagation();
-                                    this.close_remote(tab, cx)
+                                    let active = this.page == Page::Remote(tab);
+                                    this.close_remote(tab, cx);
+                                    if active && let Page::Remote(next) = this.page {
+                                        this.focus_remote_tab(next, window, cx);
+                                    }
                                 })),
                         ),
                 );
@@ -185,7 +190,9 @@ impl Client {
 
 impl Client {
     pub fn session(&self, tab: usize, w: &Window, cx: &Context<Self>) -> Div {
-        let view = if let Some(forward) = self.forwards.get(&tab) {
+        let view = if let Some(mcp) = self.mcp_tabs.get(&tab) {
+            mcp.view(tab, self, cx)
+        } else if let Some(forward) = self.forwards.get(&tab) {
             forward.view(tab, self, cx)
         } else {
             self.remotes[&tab].view(self, w, cx)

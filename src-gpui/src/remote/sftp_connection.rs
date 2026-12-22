@@ -133,7 +133,7 @@ impl Client {
     }
 }
 
-fn server_address(server: &SshConfig) -> String {
+pub(super) fn server_address(server: &SshConfig) -> String {
     let port = server.effective_port();
     if server.host.contains(':') && !server.host.starts_with('[') {
         format!("[{}]:{port}", server.host)
@@ -248,7 +248,7 @@ impl Remote {
         let tab = self.tab;
         let server = self.profile(cx);
         let content = if self.pending.is_some() {
-            self.sftp_connecting(c, matches!(self.phase, Phase::Ready(_)), cx)
+            self.connection_progress(c, matches!(self.phase, Phase::Ready(_)), cx)
         } else {
             self.sftp_connection_form(c, &server, cx)
         };
@@ -273,7 +273,7 @@ impl Remote {
             )
     }
 
-    fn sftp_connecting(&self, c: &Client, opening: bool, cx: &Context<Client>) -> Div {
+    pub(super) fn connection_progress(&self, c: &Client, opening: bool, cx: &Context<Client>) -> Div {
         let p = c.ui.palette();
         let tab = self.tab;
         let node = |glyph, spinning, ready| {
@@ -307,7 +307,7 @@ impl Remote {
                 )
         };
         column()
-            .gap(px(44.))
+            .gap(px(if self.files { 44. } else { 50. }))
             .child(
                 row()
                     .relative()
@@ -327,8 +327,8 @@ impl Remote {
                                 rgba(p.border)
                             }),
                     )
-                    .child(node("plug", true, true))
-                    .child(node("folder", false, opening)),
+                    .child(node("plug", self.files || !opening, true))
+                    .child(node(if self.files { "folder" } else { "terminal" }, false, opening)),
             )
             .child(
                 center()
@@ -342,8 +342,10 @@ impl Remote {
                         p.accent,
                         1000,
                     ))
-                    .child(c.t(if opening {
+                    .child(c.t(if opening && self.files {
                         "sftp.openingDirectory"
+                    } else if opening {
+                        "terminal.connected"
                     } else {
                         "terminal.connecting"
                     })),
@@ -353,6 +355,7 @@ impl Remote {
                     c.button("sftp-connection-close", c.t("common.close"), false)
                         .h(px(46.))
                         .px(px(32.))
+                        .when(!self.files, |button| button.h_auto().py(px(12.)))
                         .on_click(cx.listener(move |this, _, _, cx| this.close_remote(tab, cx))),
                 ),
             )
@@ -491,7 +494,7 @@ impl Remote {
         )
     }
 
-    pub(super) fn sftp_fingerprint(&self, c: &Client, value: &str, cx: &Context<Client>) -> Div {
+    pub(super) fn host_fingerprint(&self, c: &Client, value: &str, cx: &Context<Client>) -> Div {
         let p = c.ui.palette();
         let tab = self.tab;
         let server = self.profile(cx);

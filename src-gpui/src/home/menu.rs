@@ -7,14 +7,40 @@ impl Client {
         position: Point<Pixels>,
         cx: &Context<Self>,
     ) -> Option<AnyElement> {
-        let (server, auth, label, glyph) = if let Some(forward) = self.forwards.get(&tab) {
-            (forward.server().clone(), None, "common.edit", "pen")
+        let (server, auth, actions): (_, _, &[_]) = if let Some(mcp) = self.mcp_tabs.get(&tab) {
+            (
+                mcp.server.clone(),
+                None,
+                &[
+                    ("sftp.connectSsh", "terminal"),
+                    ("sftp.openSftp", "folder"),
+                    ("common.edit", "pen"),
+                ],
+            )
+        } else if let Some(forward) = self.forwards.get(&tab) {
+            (forward.server().clone(), None, &[("common.edit", "pen")])
         } else {
-            let (server, auth) = self.remotes.get(&tab)?.forwarding_profile(cx)?;
-            (server, Some(auth), "forward.title", "share-2")
+            let remote = self.remotes.get(&tab)?;
+            let (server, auth) = remote.forwarding_profile(cx)?;
+            let actions: &[_] = if remote.is_sftp_tab() {
+                &[
+                    ("sftp.connectSsh", "terminal"),
+                    ("mcp.openForMcp", "file-text"),
+                    ("forward.title", "share-2"),
+                    ("common.edit", "pen"),
+                ]
+            } else {
+                &[
+                    ("sftp.openSftp", "folder"),
+                    ("mcp.openForMcp", "file-text"),
+                    ("forward.title", "share-2"),
+                    ("common.edit", "pen"),
+                ]
+            };
+            (server, Some(auth), actions)
         };
         let hover = self.ui.palette().hover;
-        let menu = self
+        let mut menu = self
             .surface()
             .occlude()
             .min_w(px(200.))
@@ -24,8 +50,19 @@ impl Client {
             .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                 this.home_state.forward_tab_menu = None;
                 cx.notify();
-            }))
-            .child(
+            }));
+        let monitoring = self.remotes.get(&tab).filter(|remote| remote.is_ssh_tab()).map(|_| {
+            let label = if self.ssh_monitoring_enabled(tab) {
+                "terminal.disableMonitoring"
+            } else {
+                "terminal.enableMonitoring"
+            };
+            (label, "activity")
+        });
+        for (label, glyph) in actions.iter().copied().chain(monitoring) {
+            let server = server.clone();
+            let auth = auth.clone();
+            menu = menu.child(
                 row()
                     .id(label)
                     .px(px(16.))
@@ -41,34 +78,28 @@ impl Client {
                     .on_click(cx.listener(move |this, _, w, cx| {
                         cx.stop_propagation();
                         this.home_state.forward_tab_menu = None;
-                        if let Some(auth) = &auth {
-                            this.open_forward_for(server.clone(), auth.clone(), w, cx);
-                        } else {
-                            this.edit_connection(server.clone(), w, cx);
+                        match label {
+                            "forward.title" => {
+                                if let Some(auth) = &auth {
+                                    this.open_forward_for(server.clone(), auth.clone(), w, cx);
+                                }
+                            }
+                            "mcp.openForMcp" => this.open_mcp_tab(server.clone(), cx),
+                            "terminal.enableMonitoring" | "terminal.disableMonitoring" => {
+                                this.toggle_ssh_monitoring(tab, cx);
+                            }
+                            "common.edit" => this.edit_connection(server.clone(), w, cx),
+                            "sftp.connectSsh" | "sftp.openSftp" => this.open_remote_profile(
+                                Some(server.clone()),
+                                label == "sftp.openSftp",
+                                w,
+                                cx,
+                            ),
+                            _ => {}
                         }
                     })),
-            )
-            .when(self.remotes.get(&tab).is_some_and(Remote::can_show_console), |menu| {
-                menu.child(
-                    row()
-                        .id("remote-console")
-                        .px(px(16.))
-                        .py(px(10.))
-                        .gap(px(10.))
-                        .rounded(px(8.))
-                        .text_size(px(self.font() - 1.))
-                        .font_weight(FontWeight::MEDIUM)
-                        .child(icon("terminal", 14.))
-                        .child(self.t("gpui.console"))
-                        .cursor_pointer()
-                        .hover(move |d| d.bg(rgb(hover)))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.home_state.forward_tab_menu = None;
-                            this.show_remote_console(tab, cx);
-                            cx.notify();
-                        })),
-                )
-            });
+            );
+        }
         Some(
             anchored()
                 .position(position)
@@ -129,7 +160,9 @@ impl Client {
                                 this.open_remote(Some(index), label == "sftp.openSftp", w, cx)
                             }
                             "common.edit" => this.edit_favorite(index, w, cx),
-                            "mcp.openForMcp" => this.open_server_for_mcp(index, w, cx),
+                            "mcp.openForMcp" => {
+                                this.open_mcp_tab(this.config.favorites[index].clone(), cx)
+                            }
                             "forward.title" => this.open_forward(index, w, cx),
                             "common.duplicate" => {
                                 let server = &this.config.favorites[index];
@@ -277,64 +310,5 @@ impl Client {
             .bg(rgba(0x00000080))
             .child(panel)
             .into_any_element()
-    }
-
-    fn open_server_for_mcp(&mut self, index: usize, w: &mut Window, cx: &mut Context<Self>) {
-        let Some(section) = self
-            .ui
-            .sections
-            .iter()
-            .position(|section| section.id == "mcp")
-        else {
-            return;
-        };
-        if self.config.favorites[index].id.is_none()
-            && !self.edit_catalog(
-                |config| {
-                    config.favorites[index].id = Some(yassh_gpui::paths::new_uuid());
-                },
-                cx,
-            )
-        {
-            return;
-        }
-        let server = &self.config.favorites[index];
-        let id = server.id.clone().unwrap();
-        let name = if server.name.is_empty() {
-            &server.host
-        } else {
-            &server.name
-        };
-        let allowed = self.config.mcp_allowed_server_ids.contains(&id);
-        self.settings_page = section;
-        self.page = Page::Settings(section);
-        if !allowed {
-            let answers = [
-                PromptButton::ok(self.t("mcp.grantAccess")),
-                PromptButton::cancel(self.t("common.cancel")),
-            ];
-            let prompt = w.prompt(
-                PromptLevel::Info,
-                &self.t("mcp.openForMcp"),
-                Some(name),
-                &answers,
-                cx,
-            );
-            cx.spawn(async move |view, cx| {
-                if prompt.await == Ok(0) {
-                    let _ = view.update(cx, |this, cx| {
-                        if this
-                            .config
-                            .favorites
-                            .iter()
-                            .any(|server| server.id.as_ref() == Some(&id))
-                        {
-                            this.change_mcp_access(id, true, cx);
-                        }
-                    });
-                }
-            })
-            .detach();
-        }
     }
 }
