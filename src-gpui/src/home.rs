@@ -1,0 +1,771 @@
+use super::*;
+mod menu;
+use config::ServerCategory;
+use std::collections::HashSet;
+
+#[derive(Default)]
+pub struct HomeState {
+    pub collapsed: HashSet<usize>,
+    dialog: Option<CategoryDialog>,
+    menu: Option<(usize, Point<Pixels>)>,
+    deleting_server: Option<usize>,
+}
+struct CategoryDialog {
+    index: Option<usize>,
+    deleting: bool,
+    name: Entity<InputState>,
+}
+#[derive(Clone, Copy, PartialEq)]
+enum Layout {
+    Standard,
+    Medium,
+    Compact,
+}
+impl Layout {
+    fn metrics(self) -> (f32, f32, f32, f32) {
+        match self {
+            Self::Standard => (280., 24., 16., 208.),
+            Self::Medium => (320., 16., 12., 116.),
+            Self::Compact => (240., 12., 8., 54.),
+        }
+    }
+    fn base(self) -> Div {
+        let (_, _, radius, height) = self.metrics();
+        let card = div()
+            .flex()
+            .min_w_0()
+            .min_h(px(height))
+            .rounded(px(radius))
+            .border_1()
+            .cursor_pointer();
+        match self {
+            Self::Standard => card.flex_col().items_start().p(px(26.)).gap(px(18.)),
+            Self::Medium => card.items_center().p(px(24.)).gap(px(18.)),
+            Self::Compact => card.items_center().px(px(14.)).py(px(10.)).gap(px(16.)),
+        }
+    }
+}
+struct DragServer(usize);
+struct DragLabel(String, u32, u32);
+impl Render for DragLabel {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .p(px(14.))
+            .rounded(px(8.))
+            .bg(rgb(self.1))
+            .text_color(rgb(self.2))
+            .opacity(0.75)
+            .child(self.0.clone())
+    }
+}
+impl Client {
+    pub fn show_server_menu(
+        &mut self,
+        index: usize,
+        position: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        self.home_state.menu = Some((index, position));
+        cx.notify();
+    }
+    fn home_header(&self, width: f32, count: usize, window: &Window, cx: &Context<Self>) -> Div {
+        let p = self.ui.palette();
+        let (accent, hover) = (p.accent, p.hover);
+        let narrow = width <= 900.;
+        let mut layouts = self
+            .surface()
+            .flex()
+            .items_center()
+            .flex_none()
+            .h(px(36.))
+            .p(px(2.))
+            .gap(px(2.))
+            .text_color(rgb(p.muted));
+        for (size, name) in [
+            ("standard", "layout-grid"),
+            ("medium", "layout-list"),
+            ("compact", "rows-2"),
+        ] {
+            layouts = layouts.child(
+                self.icon_button(size, name, 16.)
+                    .w(px(32.))
+                    .h(px(30.))
+                    .when(self.config.server_card_size == size, |d| {
+                        d.bg(rgb(hover)).text_color(rgb(accent))
+                    })
+                    .hover(move |d| d.bg(rgb(hover)).text_color(rgb(accent)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.config.server_card_size = size.into();
+                        cx.notify();
+                    })),
+            );
+        }
+        row()
+            .flex_wrap()
+            .gap(px(if narrow { 8. } else { 12. }))
+            .mb(px(14.))
+            .child(
+                div()
+                    .mr_auto()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_size(px(self.font() * 1.28))
+                    .child(self.t(if count == 1 {
+                        "home.server"
+                    } else {
+                        "home.servers"
+                    })),
+            )
+            .child(layouts)
+            .when(width > 680., |d| {
+                d.child(
+                    self.search_box(window, cx)
+                        .flex_1()
+                        .min_w(px(90.))
+                        .flex_basis(px(120.))
+                        .max_w(px(300.)),
+                )
+            })
+            .child(
+                self.button("new-category", icon("folder-plus", 18.), false)
+                    .when(narrow, |d| d.px(px(10.)))
+                    .when(!narrow, |d| d.child(self.t("home.category")))
+                    .on_click(cx.listener(|this, _, w, cx| this.edit_category(None, false, w, cx))),
+            )
+            .child(
+                self.button("new", icon("plus", 18.), true)
+                    .child(self.t("home.addServer"))
+                    .on_click(cx.listener(|this, _, w, cx| this.open_remote(None, false, w, cx))),
+            )
+            .when(width <= 680., |d| {
+                d.child(self.search_box(window, cx).w_full())
+            })
+    }
+
+    pub fn search_box(&self, window: &Window, cx: &App) -> Div {
+        let p = self.ui.palette();
+        let sidebar = matches!(self.page, Page::Remote(_));
+        let field = if sidebar {
+            &self.sidebar_search
+        } else {
+            &self.search
+        };
+        self.surface()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .px(px(12.))
+            .h(px(36.))
+            .when(sidebar, |d| d.h(px(32.)).px(px(10.)).rounded(px(6.)))
+            .when(field.focus_handle(cx).is_focused(window), |d| {
+                d.border_color(rgb(p.accent))
+            })
+            .child(
+                icon("search", if sidebar { 14. } else { 16. })
+                    .text_color(rgb(p.muted))
+                    .when(sidebar, |i| i.opacity(0.5)),
+            )
+            .child(
+                div().min_w_0().flex_1().child(
+                    Input::new(field)
+                        .appearance(false)
+                        .p_0()
+                        .text_size(px(self.font() * if sidebar { 0.9 } else { 1. })),
+                ),
+            )
+    }
+
+    fn add_card(&self, layout: Layout, cx: &Context<Self>) -> Stateful<Div> {
+        let p = self.ui.palette();
+        let (accent, hover, surface) = (p.accent, p.hover, p.surface);
+        let (circle, plus, scale) = match layout {
+            Layout::Standard => (52., 26., 1.18),
+            Layout::Medium => (40., 22., 1.05),
+            Layout::Compact => (28., 20., 1.05),
+        };
+        layout
+            .base()
+            .id("add-card")
+            .group("add")
+            .border_dashed()
+            .border_color(rgba(p.border))
+            .text_color(rgb(p.muted))
+            .hover(move |d| d.bg(rgb(hover)).border_color(rgb(accent)))
+            .child(
+                center()
+                    .size(px(circle))
+                    .rounded_full()
+                    .bg(rgb(hover))
+                    .group_hover("add", move |d| d.bg(rgb(surface)).text_color(rgb(accent)))
+                    .child(icon("plus", plus)),
+            )
+            .child(
+                div()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_size(px(self.font() * scale))
+                    .child(self.t("home.addServer")),
+            )
+            .on_click(cx.listener(|this, _, w, cx| this.open_remote(None, false, w, cx)))
+    }
+    fn server_card(&self, index: usize, layout: Layout, cx: &Context<Self>) -> Stateful<Div> {
+        let p = self.ui.palette();
+        let (accent, muted, text, surface, hover) = (p.accent, p.muted, p.text, p.surface, p.hover);
+        let server = &self.config.favorites[index];
+        let name = if server.name.is_empty() {
+            server.host.clone()
+        } else {
+            server.name.clone()
+        };
+        let compact = layout == Layout::Compact;
+        let standard = layout == Layout::Standard;
+        let size = if compact { 28. } else { 60. };
+        let glyph = match layout {
+            Layout::Standard => 46.,
+            Layout::Medium => 36.,
+            Layout::Compact => 18.,
+        };
+        let logo = center().size(px(size)).text_color(rgb(muted)).child(
+            if let Some(os) = server.os_pretty_name.as_deref().filter(|s| !s.is_empty()) {
+                os_icon(os, size * 1.15).into_any_element()
+            } else {
+                icon("server", glyph).into_any_element()
+            },
+        );
+        let mut info = column()
+            .flex_1()
+            .min_w_0()
+            .when(standard, |d| d.w_full())
+            .child(
+                div()
+                    .truncate()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .line_height(relative(1.2))
+                    .child(name.clone()),
+            );
+        let mut host = row()
+            .gap(px(7.))
+            .min_w_0()
+            .text_color(rgb(muted))
+            .font_family("JetBrains Mono");
+        if compact {
+            host = host.pt(px(4.)).line_height(relative(1.)).opacity(0.7);
+        } else {
+            let tag = |label: String| {
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(self.font() - 3.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(muted))
+                    .rounded(px(4.))
+                    .px(px(6.))
+                    .py(px(2.))
+                    .bg(rgb(p.hover))
+                    .child(label)
+            };
+            info = info.child(
+                row()
+                    .gap(px(6.))
+                    .mt(px(if standard { 8. } else { 4. }))
+                    .mb(px(if standard { 0. } else { 4. }))
+                    .child(tag("SSH".into()))
+                    .when(!server.user.trim().is_empty(), |d| {
+                        d.child(tag(server.user.to_uppercase()))
+                    }),
+            );
+            host = host.child(icon("globe", 16.));
+        }
+        host = host.child(div().truncate().child(server.host.clone()));
+        let menu = self
+            .icon_button(("options", index), "ellipsis", 20.)
+            .size(px(if standard { 28. } else { 36. }))
+            .when(standard, |d| d.mr(px(-4.)))
+            .text_color(rgb(muted))
+            .opacity(0.)
+            .group_hover("server", |d| d.opacity(1.))
+            .hover(move |d| d.bg(rgb(hover)).text_color(rgb(text)))
+            .on_click(cx.listener(move |this, e: &ClickEvent, _, cx| {
+                cx.stop_propagation();
+                this.show_server_menu(index, e.position(), cx);
+            }));
+        let card = layout
+            .base()
+            .id(("server", index))
+            .group("server")
+            .border_color(rgba(p.border))
+            .bg(rgb(surface))
+            .hover(move |d| d.border_color(rgb(accent)))
+            .child(logo)
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, e: &MouseDownEvent, _, cx| {
+                    this.show_server_menu(index, e.position, cx);
+                }),
+            )
+            .on_click(
+                cx.listener(move |this, _, w, cx| this.open_remote(Some(index), false, w, cx)),
+            )
+            .on_drag(DragServer(index), move |_, _, _, cx| {
+                cx.new(|_| DragLabel(name.clone(), surface, text))
+            });
+        if standard {
+            card.child(info).child(
+                row()
+                    .w_full()
+                    .gap(px(6.))
+                    .justify_between()
+                    .child(host)
+                    .child(menu),
+            )
+        } else {
+            card.child(info.child(host)).child(menu)
+        }
+    }
+
+    fn move_server(&mut self, source: usize, group: usize, visible: &[usize], slot: usize) {
+        let servers = &mut self.config.favorites;
+        if let Some(from) = visible.iter().position(|&i| i == source) {
+            let to = slot.min(visible.len() - 1);
+            let pairs = visible[from.min(to)..=from.max(to)].windows(2);
+            if from < to {
+                for pair in pairs {
+                    servers.swap(pair[0], pair[1]);
+                }
+            } else {
+                for pair in pairs.rev() {
+                    servers.swap(pair[0], pair[1]);
+                }
+            }
+        } else {
+            let mut moved = servers.remove(source);
+            moved.category_id = self
+                .config
+                .server_categories
+                .get(group)
+                .map(|g| g.id.clone());
+            let anchor = visible
+                .get(slot)
+                .copied()
+                .or_else(|| visible.last().map(|i| i + 1))
+                .unwrap_or(servers.len() + 1);
+            servers.insert(anchor - usize::from(source < anchor), moved);
+        }
+    }
+    fn group_header(
+        &self,
+        i: usize,
+        count: usize,
+        folded: bool,
+        searching: bool,
+        cx: &Context<Self>,
+    ) -> Div {
+        let p = self.ui.palette();
+        let (accent, hover) = (p.accent, p.hover);
+        let category = self.config.server_categories.get(i);
+        let name = category
+            .map(|c| c.name.clone())
+            .unwrap_or_else(|| self.t("home.uncategorized"));
+        let mut header = row().gap(px(4.)).rounded(px(8.)).child(
+            row()
+                .id(("category", i))
+                .cursor_pointer()
+                .h(px(32.))
+                .gap(px(10.))
+                .flex_1()
+                .min_w_0()
+                .font_weight(FontWeight::SEMIBOLD)
+                .hover(move |d| d.text_color(rgb(accent)))
+                .child(
+                    icon(
+                        if folded {
+                            "chevron-right"
+                        } else {
+                            "chevron-down"
+                        },
+                        16.,
+                    )
+                    .text_color(rgb(p.muted)),
+                )
+                .child(icon("folder", 17.).text_color(rgb(if category.is_some() {
+                    p.accent
+                } else {
+                    p.muted
+                })))
+                .child(div().truncate().child(name))
+                .child(
+                    div()
+                        .flex_none()
+                        .px(px(8.))
+                        .py(px(2.))
+                        .rounded(px(12.))
+                        .bg(rgb(p.hover))
+                        .text_color(rgb(p.muted))
+                        .text_size(px((self.font() - 2.).max(8.)))
+                        .child(count.to_string()),
+                )
+                .child(div().flex_1().mx(px(8.)).h(px(1.)).bg(rgba(p.border)))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if searching {
+                        if !this.home_state.collapsed.insert(i) {
+                            this.home_state.collapsed.remove(&i);
+                        }
+                    } else if let Some(g) = this.config.server_categories.get_mut(i) {
+                        g.collapsed = !folded;
+                    } else {
+                        this.config.uncategorized_collapsed = !folded;
+                    }
+                    cx.notify();
+                })),
+        );
+        if category.is_some() {
+            for (id, deleting) in [("pencil", false), ("trash-2", true)] {
+                header = header.child(
+                    self.icon_button((id, i), id, 15.)
+                        .size(px(30.))
+                        .text_color(rgb(p.muted))
+                        .hover(move |d| {
+                            d.bg(rgb(hover)).text_color(rgb(if deleting {
+                                0xef4444
+                            } else {
+                                accent
+                            }))
+                        })
+                        .on_click(cx.listener(move |this, _, w, cx| {
+                            this.edit_category(Some(i), deleting, w, cx)
+                        })),
+                );
+            }
+        }
+        header
+    }
+
+    pub fn home(&self, window: &Window, cx: &Context<Self>) -> Div {
+        let width = f32::from(window.viewport_size().width);
+        let narrow = width <= 900.;
+        let p = self.ui.palette();
+        let accent = p.accent;
+        let query = self.search.read(cx).value().trim().to_lowercase();
+        let categories = &self.config.server_categories;
+        let mut groups = vec![vec![]; categories.len() + 1];
+        for (index, server) in self.config.favorites.iter().enumerate() {
+            let i = categories
+                .iter()
+                .position(|g| Some(&g.id) == server.category_id.as_ref())
+                .unwrap_or(categories.len());
+            let name = categories.get(i).map_or("", |g| g.name.as_str());
+            if query.is_empty()
+                || [&server.name, &server.host, &server.user, name]
+                    .iter()
+                    .any(|s| s.to_lowercase().contains(&query))
+            {
+                groups[i].push(index);
+            }
+        }
+        let count = groups.iter().map(Vec::len).sum();
+        let layout = match self.config.server_card_size.as_str() {
+            "medium" => Layout::Medium,
+            "compact" => Layout::Compact,
+            _ => Layout::Standard,
+        };
+        let (min, gap, _, _) = layout.metrics();
+        let pad = if narrow { 24. } else { 40. };
+        let cols = ((width.min(1280.) - 2. * pad + gap) / (min + gap))
+            .floor()
+            .max(1.) as u16;
+        let empty = || {
+            center()
+                .gap(px(10.))
+                .min_h(px(68.))
+                .rounded(px(12.))
+                .border_1()
+                .border_dashed()
+                .border_color(rgba(p.border))
+                .text_color(rgb(p.muted))
+        };
+        let mut content = column()
+            .w_full()
+            .max_w(px(1280.))
+            .mx_auto()
+            .px(px(pad))
+            .pt(px(if narrow { 24. } else { 32. }))
+            .pb(px(pad))
+            .child(self.home_header(width, count, window, cx))
+            .when(self.config_error, |d| d.child(self.t("gpui.issue")))
+            .when(count == 0 && !query.is_empty(), |d| {
+                d.child(empty().child(self.t("home.noResults")))
+            });
+        for (i, servers) in groups.into_iter().enumerate() {
+            if servers.is_empty() && !query.is_empty() {
+                continue;
+            }
+            let category = categories.get(i);
+            let folded = if !query.is_empty() {
+                self.home_state.collapsed.contains(&i)
+            } else {
+                !categories.is_empty()
+                    && category.map_or(self.config.uncategorized_collapsed, |c| c.collapsed)
+            };
+            let servers = std::rc::Rc::new(servers);
+            let drop_at = |slot: usize| {
+                let visible = servers.clone();
+                cx.listener(move |this, drag: &DragServer, _, cx| {
+                    this.move_server(drag.0, i, &visible, slot);
+                    cx.stop_propagation();
+                    cx.notify();
+                })
+            };
+            let mut section = column()
+                .id(("group", i))
+                .py(px(12.))
+                .flex_none()
+                .drag_over::<DragServer>(move |d, _, _, _| d.bg(rgba((accent << 8) | 16)))
+                .on_drop(drop_at(servers.len()));
+            if !categories.is_empty() {
+                section = section.child(self.group_header(
+                    i,
+                    servers.len(),
+                    folded,
+                    !query.is_empty(),
+                    cx,
+                ));
+            }
+            if !folded {
+                let body = if servers.is_empty() && category.is_some() {
+                    empty()
+                        .child(icon("folder-plus", 18.))
+                        .child(self.t("home.dropHere"))
+                } else {
+                    let mut grid = div().grid().grid_cols(cols).gap(px(gap));
+                    // grid-auto-rows: 1fr — выравниваем и последнюю строку с кнопкой добавления.
+                    let height = match layout {
+                        Layout::Standard => {
+                            208.0_f32.max(190. + 1.2 * self.font() + 1.5 * (self.font() - 3.))
+                        }
+                        Layout::Medium => {
+                            116.0_f32.max(62. + 2.7 * self.font() + 1.5 * (self.font() - 3.))
+                        }
+                        Layout::Compact => 58.0_f32.max(26. + 2.2 * self.font()),
+                    };
+                    for (slot, &index) in servers.iter().enumerate() {
+                        grid = grid.child(
+                            self.server_card(index, layout, cx)
+                                .min_h(px(height))
+                                .drag_over::<DragServer>(move |d, _, _, _| {
+                                    d.border_color(rgb(accent)).border_dashed()
+                                })
+                                .on_drop(drop_at(slot)),
+                        );
+                    }
+                    if category.is_none() {
+                        grid = grid.child(
+                            self.add_card(layout, cx)
+                                .when(!servers.is_empty(), |d| d.min_h(px(height))),
+                        );
+                    }
+                    grid
+                };
+                section = section.child(body.when(!categories.is_empty(), |d| d.mt(px(14.))));
+            }
+            content = content.child(section);
+        }
+        div().flex_1().min_h_0().child(
+            div()
+                .id("home")
+                .size_full()
+                .overflow_y_scroll()
+                .child(content),
+        )
+    }
+
+    fn edit_category(
+        &mut self,
+        index: Option<usize>,
+        deleting: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let value = index
+            .map(|i| self.config.server_categories[i].name.clone())
+            .unwrap_or_default();
+        let name = cx.new(|cx| {
+            InputState::new(w, cx)
+                .placeholder(self.t("home.categoryName"))
+                .validate(|value, _| value.chars().count() <= 80)
+                .default_value(value)
+        });
+        cx.subscribe_in(&name, w, |this, _, event, w, cx| match event {
+            InputEvent::PressEnter { .. } => this.confirm_category(w, cx),
+            InputEvent::Change => cx.notify(),
+            _ => {}
+        })
+        .detach();
+        if !deleting {
+            name.update(cx, |s, cx| {
+                s.focus(w, cx);
+                s.select_all(w, cx);
+            });
+        }
+        self.home_state.dialog = Some(CategoryDialog {
+            index,
+            deleting,
+            name,
+        });
+        cx.notify();
+    }
+
+    fn category_name(&self, dialog: &CategoryDialog, cx: &App) -> (String, bool) {
+        let name = dialog
+            .name
+            .read(cx)
+            .value()
+            .trim()
+            .chars()
+            .take(80)
+            .collect::<String>();
+        let normalized = name.to_lowercase();
+        let duplicate = !dialog.deleting
+            && (normalized == self.t("home.uncategorized").to_lowercase()
+                || self
+                    .config
+                    .server_categories
+                    .iter()
+                    .enumerate()
+                    .any(|(i, c)| Some(i) != dialog.index && c.name.to_lowercase() == normalized));
+        (name, duplicate)
+    }
+
+    fn confirm_category(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(dialog) = &self.home_state.dialog else {
+            return;
+        };
+        let (name, duplicate) = self.category_name(dialog, cx);
+        if !dialog.deleting && (name.is_empty() || duplicate) {
+            return;
+        }
+        let categories = &mut self.config.server_categories;
+        if let Some(i) = dialog.index {
+            if dialog.deleting {
+                let removed = categories.remove(i);
+                for s in &mut self.config.favorites {
+                    if s.category_id.as_ref() == Some(&removed.id) {
+                        s.category_id = None;
+                    }
+                }
+                self.config.uncategorized_collapsed = false;
+            } else {
+                categories[i].name = name;
+            }
+        } else {
+            let mut id = categories.len();
+            while categories.iter().any(|g| g.id == format!("preview-{id}")) {
+                id += 1;
+            }
+            categories.push(ServerCategory {
+                id: format!("preview-{id}"),
+                name,
+                collapsed: false,
+            });
+            self.search.update(cx, |s, cx| s.set_value("", w, cx));
+        }
+        self.home_state.collapsed.clear();
+        self.home_state.dialog = None;
+        cx.notify();
+    }
+    pub fn dismiss_overlay(&mut self, cx: &mut Context<Self>) {
+        self.dropdown = None;
+        self.home_state.menu = None;
+        self.home_state.dialog = None;
+        self.home_state.deleting_server = None;
+        cx.notify();
+    }
+    pub fn home_overlay(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        let p = self.ui.palette();
+        if let Some((index, position)) = self.home_state.menu {
+            return Some(self.server_menu(index, position, cx));
+        }
+        if let Some(index) = self.home_state.deleting_server {
+            return Some(self.delete_server_dialog(index, cx));
+        }
+        let dialog = self.home_state.dialog.as_ref()?;
+        let (name, duplicate) = self.category_name(dialog, cx);
+        let deleting = dialog.deleting;
+        let enabled = deleting || (!duplicate && !name.is_empty());
+        let title = if deleting {
+            "home.deleteCategory"
+        } else if dialog.index.is_some() {
+            "home.renameCategory"
+        } else {
+            "home.newCategory"
+        };
+        let panel = self
+            .surface()
+            .w(px(420.))
+            .rounded(px(16.))
+            .p(px(24.))
+            .shadow_lg()
+            .child(
+                div()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_size(px(self.font() * 1.25))
+                    .mb(px(18.))
+                    .child(self.t(title)),
+            )
+            .when(deleting, |d| {
+                d.child(self.t("home.confirmDelete").replace("{name}", &name))
+            })
+            .when(!deleting, |d| d.child(self.text_input(&dialog.name, 10.)))
+            .when(duplicate, |d| {
+                d.child(
+                    div()
+                        .mt(px(8.))
+                        .text_color(rgb(0xef4444))
+                        .child(self.t("home.duplicateCategory")),
+                )
+            })
+            .child(
+                div()
+                    .mt(px(8.))
+                    .text_color(rgb(p.muted))
+                    .text_size(px(self.font() - 2.))
+                    .child(self.t("gpui.preview")),
+            )
+            .child(
+                row()
+                    .justify_end()
+                    .gap(px(10.))
+                    .mt(px(22.))
+                    .child(
+                        self.button("cancel", self.t("common.cancel"), false)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.home_state.dialog = None;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        self.button(
+                            "save",
+                            self.t(if deleting {
+                                "common.delete"
+                            } else {
+                                "common.save"
+                            }),
+                            true,
+                        )
+                        .when(deleting, |d| d.bg(rgb(0xef4444)))
+                        .when(!enabled, |d| d.opacity(0.6).cursor_default())
+                        .when(enabled, |d| {
+                            d.on_click(cx.listener(|this, _, w, cx| this.confirm_category(w, cx)))
+                        }),
+                    ),
+            );
+        Some(
+            center()
+                .absolute()
+                .inset_0()
+                .size_full()
+                .occlude()
+                .bg(rgba(0x00000073))
+                .child(panel)
+                .into_any_element(),
+        )
+    }
+}

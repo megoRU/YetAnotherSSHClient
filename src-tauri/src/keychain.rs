@@ -393,7 +393,7 @@ pub fn delete_recovery_key() -> bool {
 /// бы worker-поток tokio на всё время ожидания, а чтение выполняется на
 /// каждом авторазблокировании.
 pub async fn load_recovery_key_async() -> Option<String> {
-    tauri::async_runtime::spawn_blocking(load_recovery_key)
+    crate::async_runtime::spawn_blocking(load_recovery_key)
         .await
         .ok()
         .flatten()
@@ -415,7 +415,7 @@ pub fn clear_cached_recovery_key() {
 /// Читает секрет по слоту в отдельном потоке: нужен путь подключения, где
 /// вызывающий код синхронный, а обращение к хранилищу блокирует.
 pub async fn read_slot_async(slot: Slot) -> Option<String> {
-    tauri::async_runtime::spawn_blocking(move || read_slot(&slot))
+    crate::async_runtime::spawn_blocking(move || read_slot(&slot))
         .await
         .ok()
         .flatten()
@@ -423,7 +423,7 @@ pub async fn read_slot_async(slot: Slot) -> Option<String> {
 
 /// Пишет секрет по слоту в отдельном потоке.
 pub async fn write_slot_async(slot: Slot, value: String) -> bool {
-    tauri::async_runtime::spawn_blocking(move || write_slot(&slot, &value))
+    crate::async_runtime::spawn_blocking(move || write_slot(&slot, &value))
         .await
         .unwrap_or(false)
 }

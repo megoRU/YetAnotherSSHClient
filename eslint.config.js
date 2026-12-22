@@ -5,7 +5,7 @@ import tseslint from 'typescript-eslint'
 import { defineConfig, globalIgnores } from 'eslint/config'
 
 export default defineConfig([
-  globalIgnores(['dist', 'release', 'src-tauri/target']),
+  globalIgnores(['dist', 'release', 'src-tauri/target', 'src-gpui/target']),
   {
     files: ['**/*.{ts,svelte}'],
     extends: [js.configs.recommended, tseslint.configs.recommended],

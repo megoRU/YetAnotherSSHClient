@@ -13,6 +13,7 @@ pub mod archive;
 pub mod files;
 pub mod progress;
 pub mod session;
+mod subsystem;
 pub mod transfer;
 pub mod utils;
 

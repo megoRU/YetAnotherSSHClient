@@ -493,7 +493,7 @@ pub fn open_default_application_for_file(
     let launched_at = std::time::Instant::now();
     let mut cancelled = cancel.subscribe();
     let completed_cancel = cancel.clone();
-    tauri::async_runtime::spawn(async move {
+    crate::async_runtime::spawn(async move {
         loop {
             if *cancelled.borrow() {
                 unsafe { CloseHandle(process as windows_sys::Win32::Foundation::HANDLE) };

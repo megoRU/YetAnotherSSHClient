@@ -1,6 +1,6 @@
 [package]
 name = "yassh-client"
-version = "4.7.2"
+version = "5.0.0"
 description = "YetAnotherSSHClient — desktop SSH/SFTP client (Tauri + Rust backend)"
 authors = ["YetAnotherSSHClient Team <support@megoru.ru>"]
 edition = "2021"

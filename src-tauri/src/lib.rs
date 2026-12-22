@@ -4,6 +4,8 @@
 //! команд формируется [`generate_handler`]: имена команд совпадают с каналами
 //! Electron, поэтому фронтенд переключается на мост без переписывания.
 
+pub(crate) use tauri::async_runtime;
+
 pub mod commands;
 pub mod commands_sftp;
 pub mod config;

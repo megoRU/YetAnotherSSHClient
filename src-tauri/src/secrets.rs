@@ -162,7 +162,7 @@ pub async fn flush() -> usize {
         return 0;
     }
     let total = ops.len();
-    match tauri::async_runtime::spawn_blocking(move || apply_all(&ops)).await {
+    match crate::async_runtime::spawn_blocking(move || apply_all(&ops)).await {
         Ok(applied) => {
             if applied < total {
                 logger::debug(
@@ -292,7 +292,7 @@ fn migrate_secret(report: &mut MigrationReport, kind: Kind, server_id: &str, sec
 /// Перенос в отдельном потоке — для вызовов из `async`-команд, чтобы
 /// блокирующие IPC к системному хранилищу не занимали worker tokio.
 pub async fn migrate_async(config: AppConfig) -> MigrationReport {
-    match tauri::async_runtime::spawn_blocking(move || migrate(&config)).await {
+    match crate::async_runtime::spawn_blocking(move || migrate(&config)).await {
         Ok(report) => report,
         Err(err) => {
             // Отчёт по умолчанию: `attempted == false` означает «переноса не
@@ -598,7 +598,7 @@ pub fn clear_all_secrets(config: &AppConfig) -> usize {
 /// сколько угодно: без `spawn_blocking` вся очистка выполнялась бы на worker'е
 /// tokio. Конфиг передаётся по владению, как в [`migrate_async`].
 pub async fn clear_all_secrets_async(config: AppConfig) -> usize {
-    tauri::async_runtime::spawn_blocking(move || clear_all_secrets(&config)).await.unwrap_or(0)
+    crate::async_runtime::spawn_blocking(move || clear_all_secrets(&config)).await.unwrap_or(0)
 }
 
 #[cfg(test)]

@@ -171,7 +171,7 @@ async fn build_auth_plan(config: &SshConfig, session_auth: &SessionAuth) -> Resu
     // нужен именно `SshConfig` — без `privateKey` большого блоба не обойтись.
     let owned_config = config.clone();
     let owned_auth = session_auth.clone();
-    tauri::async_runtime::spawn_blocking(move || auth::build_auth_plan(&owned_config, &owned_auth))
+    crate::async_runtime::spawn_blocking(move || auth::build_auth_plan(&owned_config, &owned_auth))
         .await
         .map_err(|err| SshError::Localized(format!("Auth plan task failed: {err}")))?
         .map_err(SshError::from)

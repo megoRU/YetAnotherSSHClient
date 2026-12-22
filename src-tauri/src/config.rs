@@ -535,6 +535,18 @@ pub(crate) fn migrate_danger_mode(value: &mut serde_json::Value) {
     object.remove("mcpRequireConfirmation");
 }
 
+/// Загружает снимок для нативного клиента без создания файла и записи clientId.
+/// Резолверы секретов читают тот же снимок через load().
+pub fn load_snapshot() -> Option<AppConfig> {
+    let config = if config_path()?.try_exists().ok()? {
+        read_from_disk()?
+    } else {
+        AppConfig { language: detect_system_language(), ..default_config() }
+    };
+    set_cache(config.clone());
+    Some(config)
+}
+
 fn read_from_disk() -> Option<AppConfig> {
     let path = config_path()?;
     if !path.exists() {

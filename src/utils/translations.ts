@@ -63,6 +63,19 @@ const categoriesRu = {
 
 export const translations = {
     ru: {
+        gpui: {
+            preview: 'Предпросмотр · Изменения действуют до закрытия окна',
+            sessionFavorite: 'В этом окне, без сохранения пароля или парольной фразы',
+            readOnly: 'Только просмотр',
+            trust: 'Сверьте отпечаток с администратором сервера. Подтверждение действует только на это подключение.',
+            console: 'Команды SSH',
+            command: 'Выполнить одну команду в новой оболочке',
+            run: 'Выполнить',
+            truncated: 'Вывод обрезан',
+            quick: 'Быстрое подключение',
+            files: 'Просмотр файлов',
+            issue: 'Не удалось прочитать конфигурацию. Файл оставлен без изменений.',
+        },
         openAiTunnel: openAiTunnelRu,
         common: {
             home: 'Главная',
@@ -687,6 +700,19 @@ export const translations = {
         }
     },
     en: {
+        gpui: {
+            preview: 'Preview · Changes last until the window closes',
+            sessionFavorite: 'In this window only, without saving passwords or passphrases',
+            readOnly: 'Preview only',
+            trust: 'Verify the fingerprint with the server administrator. Approval is valid for this connection only.',
+            console: 'SSH commands',
+            command: 'Run one command in a new shell',
+            run: 'Run',
+            truncated: 'Output truncated',
+            quick: 'Quick connect',
+            files: 'Browse files',
+            issue: 'Could not load the configuration. The file was left unchanged.',
+        },
         openAiTunnel: {
             title: 'OpenAI Tunnel',
             description: 'Connect ChatGPT or Codex to the built-in YASSH MCP server through Secure MCP Tunnel.',
@@ -1366,6 +1392,19 @@ export const translations = {
         }
     },
     sov: {
+        gpui: {
+            preview: 'Предпросмотр · Изменения действуют до закрытия окна',
+            sessionFavorite: 'В этом окне, без сохранения пароля или парольной фразы',
+            readOnly: 'Только просмотр',
+            trust: 'Сверьте отпечаток с администратором сервера. Подтверждение действует только на это подключение.',
+            console: 'Команды SSH',
+            command: 'Выполнить одну команду в новой оболочке',
+            run: 'Выполнить',
+            truncated: 'Вывод обрезан',
+            quick: 'Быстрое подключение',
+            files: 'Просмотр файлов',
+            issue: 'Не удалось прочитать конфигурацию. Файл оставлен без изменений.',
+        },
         openAiTunnel: openAiTunnelRu,
         common: {
             home: 'Главная',

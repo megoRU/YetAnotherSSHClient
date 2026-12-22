@@ -1,0 +1,265 @@
+use super::*;
+
+impl Client {
+    pub fn title_bar(&self, window: &Window, cx: &Context<Self>) -> Div {
+        let p = self.ui.palette();
+        let (hover, text, muted, accent) = (p.hover, p.text, p.muted, p.accent);
+        let mac = cfg!(target_os = "macos");
+        let mut bar = row()
+            .h(px(40.))
+            .flex_none()
+            .pl(px(if mac { 82. } else { 8. }))
+            .gap(px(4.))
+            .border_b_1()
+            .border_color(rgba(p.border))
+            .when(!mac, |d| {
+                d.child(img("app/48x48.png").size(px(20.)).flex_none().mr(px(6.)))
+            });
+        if !matches!(self.page, Page::Welcome(_)) {
+            for (id, page) in [
+                ("house", Page::Home),
+                ("terminal", Page::Home),
+                ("settings", Page::Settings(self.settings_page)),
+            ] {
+                let button = self.icon_button(id, id, 18.).rounded(px(4.));
+                if id == "terminal" {
+                    // У нативного клиента пока нет локальной PTY.
+                    bar = bar.child(button.opacity(0.5).cursor_default());
+                    continue;
+                }
+                bar = bar.child(
+                    button
+                        .hover(move |d| d.bg(rgb(hover)))
+                        .when(self.page == page, |d| d.bg(rgb(hover)))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.page = page;
+                            cx.notify();
+                        })),
+                );
+            }
+            let mut tabs = row().id("tabs").min_w_0().gap(px(4.)).overflow_x_scroll();
+            for (&tab, remote) in &self.remotes {
+                let active = self.page == Page::Remote(tab);
+                let colored = active && self.config.active_tab_color_enabled;
+                tabs = tabs.child(
+                    row()
+                        .id(("tab", tab))
+                        .h(px(28.))
+                        .max_w(px(500.))
+                        .min_w(px(48.))
+                        .gap(px(6.))
+                        .px(px(10.))
+                        .rounded(px(6.))
+                        .text_size(px(self.font() - 1.))
+                        .cursor_pointer()
+                        .text_color(rgb(if active { text } else { muted }))
+                        .when(
+                            active || self.config.always_show_hover_on_inactive_tabs,
+                            |d| d.bg(rgb(hover)),
+                        )
+                        .when(colored, |d| d.bg(rgb(accent)).text_color(rgb(0xffffff)))
+                        .when(!colored, |d| {
+                            d.hover(move |d| d.bg(rgb(hover)).text_color(rgb(text)))
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.page = Page::Remote(tab);
+                            cx.notify();
+                        }))
+                        .child(div().min_w_0().truncate().child(remote.title(self, cx)))
+                        .child(
+                            center()
+                                .id(("close", tab))
+                                .size(px(14.))
+                                .rounded(px(3.))
+                                .opacity(0.6)
+                                .hover(|d| d.opacity(1.).bg(rgba(0xffffff20)))
+                                .child(icon("x", 12.))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.close_remote(tab, cx)
+                                })),
+                        ),
+                );
+            }
+            bar = bar
+                .child(
+                    div()
+                        .flex_none()
+                        .w(px(1.))
+                        .h(px(16.))
+                        .mx(px(6.))
+                        .bg(rgba(p.border)),
+                )
+                .child(tabs)
+                .child(
+                    self.icon_button("new-tab", "plus", 18.)
+                        .rounded(px(4.))
+                        .text_color(rgb(muted))
+                        .hover(move |d| d.bg(rgb(hover)))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.page = Page::Home;
+                            cx.notify();
+                        })),
+                );
+        }
+        bar = bar.child(
+            div()
+                .flex_1()
+                .h_full()
+                .window_control_area(WindowControlArea::Drag)
+                .when(!cfg!(windows), |d| {
+                    d.on_mouse_down(MouseButton::Left, |event, w, _| {
+                        if event.click_count == 2 {
+                            w.zoom_window()
+                        } else {
+                            w.start_window_move()
+                        }
+                    })
+                }),
+        );
+        if !mac {
+            let mut controls = row().h_full().flex_none();
+            for (name, area) in [
+                ("minimize", WindowControlArea::Min),
+                (
+                    if window.is_maximized() {
+                        "restore"
+                    } else {
+                        "maximize"
+                    },
+                    WindowControlArea::Max,
+                ),
+                ("close", WindowControlArea::Close),
+            ] {
+                controls = controls.child(
+                    center()
+                        .id(name)
+                        .w(px(46.))
+                        .h_full()
+                        .cursor_pointer()
+                        .when(cfg!(windows), |d| d.window_control_area(area))
+                        .when(!cfg!(windows), |d| {
+                            d.on_click(move |_, w, _| match name {
+                                "minimize" => w.minimize_window(),
+                                "close" => w.remove_window(),
+                                _ => w.zoom_window(),
+                            })
+                        })
+                        .when(!window.is_window_active(), |d| d.text_color(rgb(muted)))
+                        .hover(move |d| {
+                            if name == "close" {
+                                d.bg(rgb(0xc42b1c)).text_color(rgb(0xffffff))
+                            } else {
+                                d.bg(rgb(hover)).text_color(rgb(text))
+                            }
+                        })
+                        .child(icon(name, 16.)),
+                );
+            }
+            bar = bar.child(controls);
+        }
+        bar
+    }
+}
+
+impl Client {
+    pub fn session(&self, tab: usize, w: &Window, cx: &Context<Self>) -> Div {
+        let view = self.remotes[&tab].view(self, w, cx);
+        if !self.config.sidebar_enabled {
+            return view;
+        }
+        let p = self.ui.palette();
+        let right = self.config.sidebar_position == "right";
+        let query = self.sidebar_search.read(cx).value().to_lowercase();
+        let mut list = div()
+            .id("favorites")
+            .overflow_y_scroll()
+            .flex_1()
+            .min_h_0()
+            .p(px(8.));
+        for (i, s) in self.config.favorites.iter().enumerate() {
+            if ![&s.name, &s.host, &s.user]
+                .iter()
+                .any(|v| v.to_lowercase().contains(&query))
+            {
+                continue;
+            }
+            let hover = p.hover;
+            let glyph = if let Some(os) = s.os_pretty_name.as_deref().filter(|v| !v.is_empty()) {
+                os_icon(os, 24.).into_any_element()
+            } else {
+                center()
+                    .size(px(24.))
+                    .child(icon("server", 16.).text_color(rgb(p.muted)))
+                    .into_any_element()
+            };
+            list = list.child(
+                row()
+                    .id(("favorite", i))
+                    .cursor_pointer()
+                    .rounded(px(8.))
+                    .gap(px(12.))
+                    .px(px(12.))
+                    .py(px(10.))
+                    .my(px(2.))
+                    .hover(move |d| d.bg(rgb(hover)))
+                    .child(glyph)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .truncate()
+                                    .mb(px(2.))
+                                    .text_size(px(self.font() * 1.05))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(if s.name.is_empty() {
+                                        s.host.clone()
+                                    } else {
+                                        s.name.clone()
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .opacity(0.8)
+                                    .text_color(rgb(p.muted))
+                                    .text_size(px(self.font() * 0.85))
+                                    .child(s.host.clone()),
+                            ),
+                    )
+                    .on_click(
+                        cx.listener(move |this, _, w, cx| this.open_remote(Some(i), false, w, cx)),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, e: &MouseDownEvent, _, cx| {
+                            this.show_server_menu(i, e.position, cx);
+                        }),
+                    ),
+            );
+        }
+        let sidebar = column()
+            .w(px(260.))
+            .flex_none()
+            .border_color(rgba(p.border))
+            .when(right, |d| d.border_l_1())
+            .when(!right, |d| d.border_r_1())
+            .child(
+                div()
+                    .p(px(16.))
+                    .border_b_1()
+                    .border_color(rgba(p.border))
+                    .child(self.search_box(w, cx)),
+            )
+            .child(list);
+        div()
+            .flex()
+            .flex_1()
+            .min_h_0()
+            .when(right, |d| d.flex_row_reverse())
+            .child(sidebar)
+            .child(view)
+    }
+}

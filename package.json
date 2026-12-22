@@ -1,7 +1,7 @@
 {
   "name": "yetanothersshclient",
   "private": true,
-  "version": "4.7.2",
+  "version": "5.0.0",
   "desktopName": "com.yash.client",
   "description": "A modern multi-platform SSH client built with Svelte and Tauri",
   "repository": {
@@ -15,7 +15,11 @@
   },
   "type": "module",
   "scripts": {
-    "dev": "npm run dev:tauri",
+    "dev": "node src-gpui/dev.mjs",
+    "dev:gpui": "node src-gpui/dev.mjs",
+    "dev:hmr": "node src-gpui/dev.mjs --hmr",
+    "build:gpui": "node scripts/gpui.mjs build",
+    "migrate:gpui": "node scripts/migrate-gpui.mjs",
     "dev:tauri": "node scripts/tauri-dev.mjs",
     "dev:vite": "vite",
     "build": "tauri build",
