@@ -18,6 +18,12 @@ impl Backend {
         mcp::sync_state(&self.host, &self.mcp).await;
     }
 
+    #[cfg(unix)]
+    pub(crate) async fn resume_after_update(&self) {
+        self.sync_mcp().await;
+        tunnel::initialize(&self.host, &self.tunnel, &self.mcp).await;
+    }
+
     pub async fn shutdown(&self) {
         tokio::join!(
             tunnel::shutdown(&self.tunnel),

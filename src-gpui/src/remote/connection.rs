@@ -381,7 +381,7 @@ impl Remote {
                         "connection.initialCommands",
                         "connection.initialCommandsDesc",
                     ))
-                    .child(c.switch(false)),
+                    .child(c.switch(false).id("initial-commands")),
             )
             .child(
                 column()

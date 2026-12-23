@@ -13,6 +13,10 @@ YetAnotherSSHClient is a lightweight and fast open-source SSH client designed fo
 
 ---
 
+## Development
+
+Build with `cargo build --locked --manifest-path src-gpui/Cargo.toml`. Run with `node src-gpui/dev.mjs` or use `node src-gpui/dev.mjs --hmr` for hot reload. See [architecture](docs/ARCHITECTURE.md) and [updates](docs/UPDATER.md).
+
 ## ⬇️ Download latest version
 
 |  Platform  |  Architecture  |                                                         Download                                                         |

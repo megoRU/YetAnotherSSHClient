@@ -1,2 +1,2 @@
 [bundle.windows]
-icon_path = "../src-tauri/icons/icon.ico"
+icon_path = "icons/icon.ico"

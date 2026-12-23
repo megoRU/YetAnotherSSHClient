@@ -201,7 +201,7 @@ impl State {
         Geometry::capture(w).is_some_and(|g| self.geometry.replace(g) != Some(g))
     }
 
-    fn flush(&self) {
+    pub(super) fn flush(&self) {
         if let Some(path) = Self::path()
             && let Ok(bytes) = serde_json::to_vec(self)
             && let Err(error) = config::write_atomic_sync(&path, &bytes)

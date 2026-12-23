@@ -12,13 +12,10 @@ type Sources = BTreeMap<PathBuf, String>;
 pub(super) fn snapshot() -> gpui::Result<Sources> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut files = Sources::new();
-    // The SSH backend is linked via #[path] outside this crate.
-    for dir in ["src", "../src-tauri/src"] {
-        for entry in walkdir::WalkDir::new(root.join(dir)) {
-            let path = entry?.into_path();
-            if path.extension().is_some_and(|ext| ext == "rs") {
-                files.insert(path.clone(), fs::read_to_string(path)?);
-            }
+    for entry in walkdir::WalkDir::new(root.join("src")) {
+        let path = entry?.into_path();
+        if path.extension().is_some_and(|ext| ext == "rs") {
+            files.insert(path.clone(), fs::read_to_string(path)?);
         }
     }
     for file in ["Cargo.toml", "Cargo.lock", "build.rs", "Dioxus.toml"] {
@@ -35,7 +32,7 @@ pub(super) fn check(base: &Sources, current: &Sources) -> gpui::Result<()> {
         let new = &current[path];
         if old != new
             && (path.extension().is_none_or(|ext| ext != "rs")
-                || path.components().any(|c| c.as_os_str() == "src-tauri")
+                || path.ends_with("updater.rs")
                 || path.ends_with("lib.rs")
                 || path.ends_with("src/ssh.rs")
                 || path.ends_with("src/sftp.rs")

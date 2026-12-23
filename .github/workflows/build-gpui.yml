@@ -1,0 +1,93 @@
+name: Build YASSH Client
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Опубликовать релиз
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        os: [windows-latest, macos-15, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    env:
+      AWS_LC_SYS_PREBUILT_NASM: '1'
+      MACOSX_DEPLOYMENT_TARGET: '15.0'
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-gpui -> target
+      - if: runner.os == 'Linux'
+        run: bash installer/linux-deps.sh
+      - if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $fxc = Get-ChildItem "${env:ProgramFiles(x86)}/Windows Kits/10/bin/*/x64/fxc.exe" | Sort-Object FullName -Descending | Select-Object -First 1
+          if (!$fxc) { throw 'Windows SDK fxc.exe' }
+          "GPUI_FXC_PATH=$($fxc.FullName)" >> $env:GITHUB_ENV
+          if (!(Test-Path "${env:ProgramFiles(x86)}/NSIS/makensis.exe")) { choco install nsis -y }
+      - run: cargo build --locked --release --manifest-path src-gpui/Cargo.toml
+      - if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path release
+          $version = node installer/release.mjs version
+          & "${env:ProgramFiles(x86)}/NSIS/makensis.exe" "/DVERSION=$version" installer/windows.nsi
+          if ($LASTEXITCODE) { throw 'NSIS failed' }
+      - if: runner.os == 'macOS'
+        run: bash installer/macos.sh "$(node installer/release.mjs version)"
+      - if: runner.os == 'Linux'
+        run: bash installer/linux.sh "$(node installer/release.mjs version)"
+      - uses: actions/upload-artifact@v6
+        with:
+          name: bundle-${{ matrix.os }}
+          path: release/*
+          if-no-files-found: error
+
+  release:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/download-artifact@v8
+        with:
+          path: release
+          pattern: bundle-*
+          merge-multiple: true
+      - run: cargo build --release --locked --manifest-path installer/signer/Cargo.toml
+      - name: Подписать пакеты действующим ключом YASSH
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: node installer/release.mjs sign
+      - name: Проверить подписи скачанных пакетов и сформировать latest.json
+        run: |
+          node installer/release.mjs verify
+          echo "TAG=$(node installer/release.mjs version)" >> "$GITHUB_ENV"
+      - name: Создать черновик
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PUBLISH: ${{ github.event_name == 'workflow_dispatch' && inputs.publish }}
+        run: |
+          set -euo pipefail
+          if draft=$(gh release view "$TAG" --json isDraft --jq .isDraft); then
+            if [[ "$draft" != true ]]; then echo "Релиз уже опубликован"; exit 0; fi
+            gh release upload "$TAG" release/* --clobber
+            gh release edit "$TAG" --target "$GITHUB_SHA" --prerelease=false
+          else
+            gh release create "$TAG" release/* --target "$GITHUB_SHA" --draft --title "$TAG" --notes "## Что нового"
+          fi
+          if [[ "$PUBLISH" == true ]]; then gh release edit "$TAG" --draft=false --latest; fi

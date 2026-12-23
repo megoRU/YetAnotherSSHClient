@@ -6,6 +6,7 @@ mod hmr;
 mod catalog;
 mod forwarding;
 mod home;
+mod instance;
 mod mcp_tab;
 mod onboarding;
 mod preferences;
@@ -14,6 +15,7 @@ mod services;
 mod settings;
 mod shell;
 mod ui;
+mod updater;
 
 use gpui::{prelude::*, *};
 use gpui_component::{
@@ -37,6 +39,14 @@ fn main() {
         return;
     }
     yassh_gpui::logger::init(env!("CARGO_PKG_VERSION"));
+    match instance::acquire() {
+        Ok(true) => {}
+        Ok(false) => return,
+        Err(error) => {
+            yassh_gpui::logger::warn("Instance", &error.to_string());
+            return;
+        }
+    }
     let runtime = tokio::runtime::Runtime::new().expect("Tokio");
     let handle = runtime.handle().clone();
     let backend = services::Backend::default();
@@ -44,7 +54,10 @@ fn main() {
     gpui_platform::application()
         .with_assets(ui::Assets)
         .run(move |cx| {
+            cx.set_app_identity("com.yash.client", "YASSH Client");
             gpui_component::init(cx);
+            #[cfg(windows)]
+            handle.spawn_blocking(updater::cleanup_packages);
             cx.text_system()
                 .add_fonts(include!(concat!(env!("OUT_DIR"), "/fonts.rs")))
                 .expect("TTF");
@@ -64,6 +77,7 @@ fn main() {
             cx.open_window(
                 WindowOptions {
                     window_bounds: Some(bounds),
+                    app_id: Some("com.yash.client".into()),
                     display_id,
                     window_min_size: Some(size(px(780.), px(520.))),
                     ..gpui_component::TitleBar::window_options()
@@ -80,12 +94,17 @@ fn main() {
                     ));
                     let view =
                         cx.new(|cx| Client::new(handle, config, state, app_backend, window, cx));
+                    if !view.read(cx).config_error {
+                        window.on_next_frame(|_, _| updater::ready());
+                    }
                     cx.new(|cx| Root::new(view, window, cx))
                 },
             )
             .detach_and_log_err(cx);
             cx.activate(true);
         });
+    #[cfg(windows)]
+    yassh_gpui::mcp::stdio::notify_app_exit();
     runtime.block_on(async {
         let _ = tokio::time::timeout(std::time::Duration::from_secs(2), backend.shutdown()).await;
     });
@@ -271,6 +290,7 @@ impl Client {
             settings_state: settings::SettingsState::new(window, cx),
             services: services::Services::new(backend, window, cx),
         };
+        instance::watch(window, cx);
         client.sync_theme(window, cx);
         client.start_services(window, cx);
         client.check_backup_vault(cx);

@@ -135,7 +135,7 @@ impl Client {
         let mut menu = self
             .surface()
             .occlude()
-            .min_w(px(200.))
+            .min_w(px(216.))
             .rounded(px(12.))
             .p(px(6.))
             .shadow_lg()
@@ -155,14 +155,14 @@ impl Client {
             let item = row()
                 .id(label)
                 .px(px(16.))
-                .py(px(10.))
+                .py(px(11.))
                 .gap(px(10.))
                 .mb(px(2.))
                 .rounded(px(8.))
-                .text_size(px(self.font() - 1.))
+                .text_size(px(self.font()))
                 .font_weight(FontWeight::MEDIUM)
                 .when(label == "common.delete", |d| d.text_color(rgb(0xef4444)))
-                .child(icon(glyph, 14.))
+                .child(icon(glyph, 16.))
                 .child(self.t(label));
             menu = menu.child(
                 item.cursor_pointer()

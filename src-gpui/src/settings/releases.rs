@@ -1,8 +1,7 @@
 use super::*;
-use std::time::Duration;
+use crate::updater::{self, Progress};
 
 const RELEASES: &str = "https://github.com/megoRU/YetAnotherSSHClient/releases";
-const LATEST: &str = "https://api.github.com/repos/megoRU/YetAnotherSSHClient/releases/latest";
 
 #[derive(Default)]
 pub(super) enum ReleaseCheck {
@@ -10,92 +9,161 @@ pub(super) enum ReleaseCheck {
     Idle,
     Pending,
     NoUpdate,
-    Available(String),
-    Failed,
-}
-
-#[derive(serde::Deserialize)]
-struct Release {
-    tag_name: String,
-}
-
-async fn latest_release() -> Result<Option<String>, ()> {
-    let response = reqwest::Client::builder()
-        .user_agent(concat!("YetAnotherSSHClient/", env!("CARGO_PKG_VERSION")))
-        .timeout(Duration::from_secs(12))
-        .build()
-        .map_err(|_| ())?
-        .get(LATEST)
-        .header("Accept", "application/vnd.github+json")
-        .send()
-        .await
-        .map_err(|_| ())?;
-    if response.status() == reqwest::StatusCode::NOT_FOUND {
-        return Ok(None);
-    }
-    let release: Release = response
-        .error_for_status()
-        .map_err(|_| ())?
-        .json()
-        .await
-        .map_err(|_| ())?;
-    let version = |version: &str| {
-        let fields: Vec<u64> = version
-            .trim_start_matches('v')
-            .split('.')
-            .map(str::parse)
-            .collect::<Result<_, _>>()
-            .ok()?;
-        <[u64; 3]>::try_from(fields).ok()
-    };
-    let latest = version(&release.tag_name).ok_or(())?;
-    let current = version(env!("CARGO_PKG_VERSION")).ok_or(())?;
-    Ok((latest > current).then_some(release.tag_name))
+    Available(Box<updater::Release>),
+    Downloading(Progress),
+    Ready(Box<updater::Downloaded>),
+    Installing,
+    Failed(&'static str),
 }
 
 impl Client {
+    fn update_action(&mut self, cx: &mut Context<Self>) {
+        use ReleaseCheck::*;
+        let error = match &self.settings_state.release_check {
+            Available(_) => "gpui.downloadFailed",
+            Ready(_) if self.settings_state.can_close() && !self.config_error => {
+                "gpui.installFailed"
+            }
+            Idle | NoUpdate | Failed(_) => "gpui.releaseCheckFailed",
+            _ => return,
+        };
+        let state = std::mem::take(&mut self.settings_state.release_check);
+        let runtime = self.runtime.clone();
+        let task = match state {
+            Available(release) => {
+                self.settings_state.release_check = Downloading(Progress::Downloading(0, None));
+                let (tx, mut rx) = tokio::sync::watch::channel(Progress::Downloading(0, None));
+                cx.spawn(async move |view, cx| {
+                    while rx.changed().await.is_ok() {
+                        let progress = *rx.borrow_and_update();
+                        if view
+                            .update(cx, |this, cx| {
+                                if matches!(this.settings_state.release_check, Downloading(_)) {
+                                    this.settings_state.release_check = Downloading(progress);
+                                    cx.notify();
+                                }
+                            })
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                })
+                .detach();
+                runtime.spawn_blocking(move || {
+                    updater::download(&release, |p| {
+                        let _ = tx.send(p);
+                    })
+                    .map(|p| Ready(Box::new(p)))
+                })
+            }
+            Ready(package) => {
+                self.settings_state.release_check = Installing;
+                self.preferences.flush();
+                #[cfg(unix)]
+                let backend = self.services.backend.clone();
+                runtime.spawn(async move {
+                    #[cfg(unix)]
+                    backend.shutdown().await;
+                    let result = tokio::task::spawn_blocking(move || updater::install(*package))
+                        .await
+                        .map_err(|e| e.to_string())
+                        .and_then(|r| r);
+                    #[cfg(unix)]
+                    if result.is_err() {
+                        backend.resume_after_update().await;
+                    }
+                    result.map(|_| Installing)
+                })
+            }
+            _ => {
+                self.settings_state.release_check = Pending;
+                runtime.spawn_blocking(|| {
+                    updater::check().map(|release| match release {
+                        Some(r) => Available(Box::new(r)),
+                        None => NoUpdate,
+                    })
+                })
+            }
+        };
+        cx.spawn(async move |view, cx| {
+            let state = task
+                .await
+                .map_err(|e| e.to_string())
+                .and_then(|r| r)
+                .unwrap_or_else(|message| {
+                    yassh_gpui::logger::warn("Updater", &message);
+                    Failed(error)
+                });
+            let _ = view.update(cx, |this, cx| {
+                let quit = matches!(state, Installing);
+                this.settings_state.release_check = state;
+                cx.notify();
+                if quit {
+                    cx.quit();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
     pub(super) fn release_check_view(&self, cx: &Context<Self>) -> Div {
+        use ReleaseCheck::*;
         let state = &self.settings_state.release_check;
-        let pending = matches!(state, ReleaseCheck::Pending);
-        let status = match state {
-            ReleaseCheck::Idle | ReleaseCheck::Pending => None,
-            ReleaseCheck::NoUpdate => Some(self.t("settings.noUpdates")),
-            ReleaseCheck::Available(version) => Some(
-                self.t("gpui.releaseAvailable")
-                    .replace("{version}", version),
+        let (label, status, enabled) = match state {
+            Idle => ("settings.checkUpdates", None, true),
+            Pending => ("settings.checkingUpdates", None, false),
+            NoUpdate => (
+                "settings.checkUpdates",
+                Some(self.t("settings.noUpdates")),
+                true,
             ),
-            ReleaseCheck::Failed => Some(self.t("gpui.releaseCheckFailed")),
+            Available(r) => (
+                "settings.downloadUpdate",
+                Some(
+                    self.t("gpui.releaseAvailable")
+                        .replace("{version}", &r.version),
+                ),
+                true,
+            ),
+            Downloading(Progress::Downloading(done, total)) => (
+                "settings.downloadingUpdate",
+                total
+                    .filter(|n| *n > 0)
+                    .map(|total| format!("{}%", done.saturating_mul(100) / total)),
+                false,
+            ),
+            Downloading(Progress::Verifying) => ("gpui.verifying", None, false),
+            Ready(_) => (
+                "settings.restartAndInstall",
+                Some(self.t("settings.readyToInstall")),
+                self.settings_state.can_close() && !self.config_error,
+            ),
+            Installing => ("settings.installingUpdate", None, false),
+            Failed(key) => ("settings.checkUpdates", Some(self.t(key)), true),
         };
         column()
             .gap(px(8.))
             .items_end()
             .child(
-                self.button("updates", icon("refresh-cw", 14.), false)
-                    .child(self.t(if pending {
-                        "common.loading"
-                    } else {
-                        "settings.checkUpdates"
-                    }))
-                    .when(pending, |d| d.opacity(0.5).cursor_default())
-                    .when(!pending, |d| {
-                        d.on_click(cx.listener(|this, _, _, cx| {
-                            this.settings_state.release_check = ReleaseCheck::Pending;
-                            let result = this.runtime.spawn(latest_release());
-                            cx.spawn(async move |view, cx| {
-                                let state = match result.await {
-                                    Ok(Ok(Some(tag))) => ReleaseCheck::Available(tag),
-                                    Ok(Ok(None)) => ReleaseCheck::NoUpdate,
-                                    _ => ReleaseCheck::Failed,
-                                };
-                                let _ = view.update(cx, |this, cx| {
-                                    this.settings_state.release_check = state;
-                                    cx.notify();
-                                });
-                            })
-                            .detach();
-                            cx.notify();
-                        }))
-                    }),
+                self.button(
+                    "updates",
+                    icon(
+                        if matches!(state, Available(_)) {
+                            "download"
+                        } else {
+                            "refresh-cw"
+                        },
+                        14.,
+                    ),
+                    false,
+                )
+                .child(self.t(label))
+                .when(!enabled, |d| d.opacity(0.5).cursor_default())
+                .when(enabled, |d| {
+                    d.on_click(cx.listener(|this, _, _, cx| this.update_action(cx)))
+                }),
             )
             .children(status.map(|status| {
                 div()
@@ -103,7 +171,7 @@ impl Client {
                     .text_size(px(self.font() - 1.))
                     .child(status)
             }))
-            .when(matches!(state, ReleaseCheck::Available(_)), |d| {
+            .when(matches!(state, Available(_) | Failed(_)), |d| {
                 d.child(
                     self.button("release-page", self.t("gpui.openReleasePage"), false)
                         .child(icon("external-link", 14.))

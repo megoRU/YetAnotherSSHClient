@@ -108,7 +108,11 @@ impl SettingsState {
             expanded: true,
             deleting: None,
             notice: None,
-            release_check: Default::default(),
+            release_check: if std::env::var_os("YASSH_UPDATE_FAILED").is_some() {
+                releases::ReleaseCheck::Failed("gpui.installFailed")
+            } else {
+                Default::default()
+            },
             sidebar: ScrollHandle::default(),
             backup_busy: false,
             vault_checking: false,
@@ -123,28 +127,90 @@ impl SettingsState {
     }
 
     pub(super) fn can_close(&self) -> bool {
-        !self.backup_busy && self.new_recovery_key.is_none()
+        !self.backup_busy
+            && self.new_recovery_key.is_none()
+            && !matches!(self.release_check, releases::ReleaseCheck::Installing)
     }
 }
 
-impl Client {
-    pub fn switch(&self, on: bool) -> Div {
-        let p = self.ui.palette();
+#[derive(IntoElement)]
+struct SwitchTrack {
+    on: bool,
+    compact: bool,
+    inactive: Rgba,
+    active: Rgba,
+}
+
+struct Motion {
+    start: std::time::Instant,
+    from: f32,
+    to: f32,
+}
+
+impl RenderOnce for SwitchTrack {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        // Each control's parent ID scopes its animation, including individual MCP rules.
+        let now = std::time::Instant::now();
+        let target = if self.on { 1. } else { 0. };
+        let state = window.use_keyed_state("switch-motion", cx, |_, _| {
+            std::cell::RefCell::new(Motion {
+                start: now,
+                from: target,
+                to: target,
+            })
+        });
+        let mut motion = state.read(cx).borrow_mut();
+        let t = (now.duration_since(motion.start).as_secs_f32() / 0.18).min(1.);
+        let position = motion.from + (motion.to - motion.from) * (t * t * (3. - 2. * t));
+        if motion.to != target {
+            *motion = Motion {
+                start: now,
+                from: position,
+                to: target,
+            };
+        }
+        if (target - position).abs() > 0.0001 {
+            window.request_animation_frame();
+        }
+        let mix = |a: f32, b: f32| a + (b - a) * position;
+        let (a, b) = (self.inactive, self.active);
+        let color = Rgba {
+            r: mix(a.r, b.r),
+            g: mix(a.g, b.g),
+            b: mix(a.b, b.b),
+            a: mix(a.a, b.a),
+        };
+        let (width, height) = if self.compact { (36., 20.) } else { (44., 22.) };
         row()
             .flex_none()
-            .w(px(44.))
-            .h(px(22.))
-            .px(px(3.))
+            .w(px(width))
+            .h(px(height))
             .rounded_full()
-            .bg(rgba(p.border))
-            .when(on, |d| d.justify_end().bg(rgb(p.accent)))
+            .bg(color)
             .child(
                 div()
-                    .size(px(16.))
+                    .size(px(height - 6.))
+                    .ml(px(3. + (width - height) * position))
                     .rounded_full()
                     .bg(rgb(0xffffff))
                     .shadow_sm(),
             )
+    }
+}
+
+impl Client {
+    fn switch_track(&self, on: bool, compact: bool) -> Div {
+        let p = self.ui.palette();
+        row().flex_none().child(SwitchTrack {
+            on,
+            compact,
+            inactive: rgba(if compact { 0x94a3b866 } else { p.border }),
+            active: rgb(p.accent),
+        })
+    }
+
+    pub fn switch(&self, on: bool) -> Div {
+        self.switch_track(on, false)
     }
 
     pub fn setting_control(&self, key: &str, cx: &Context<Self>) -> AnyElement {

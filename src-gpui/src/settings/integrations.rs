@@ -585,24 +585,7 @@ impl Client {
     }
 
     fn danger_switch(&self, enabled: bool) -> Div {
-        row()
-            .flex_none()
-            .w(px(36.))
-            .h(px(20.))
-            .px(px(3.))
-            .rounded_full()
-            .cursor_pointer()
-            .bg(rgba(0x94a3b866))
-            .when(enabled, |d| {
-                d.bg(rgb(self.ui.palette().accent)).justify_end()
-            })
-            .child(
-                div()
-                    .size(px(14.))
-                    .rounded_full()
-                    .bg(rgb(0xffffff))
-                    .shadow_sm(),
-            )
+        self.switch_track(enabled, true).cursor_pointer()
     }
 
     fn danger_preview(&self, commands: &[&String]) -> ContainerQuery {

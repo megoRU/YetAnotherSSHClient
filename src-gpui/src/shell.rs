@@ -134,7 +134,7 @@ impl Client {
                 )
                 .child(tabs)
                 .child(
-                    self.icon_button("new-tab", "plus", 18.)
+                    self.icon_button("new-tab", "tab-plus", 28.)
                         .rounded(px(4.))
                         .text_color(rgb(muted))
                         .hover(move |d| d.bg(rgb(hover)))

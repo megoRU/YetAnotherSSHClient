@@ -1,7 +1,6 @@
 use serde::Deserialize;
 use std::collections::HashMap;
 
-#[derive(Deserialize)]
 pub struct Palette {
     pub name: String,
     pub background: u32,
@@ -13,7 +12,7 @@ pub struct Palette {
     pub border: u32,
 }
 
-#[derive(Clone, Copy, Deserialize)]
+#[derive(Clone, Copy)]
 pub struct TerminalPalette {
     pub background: u32,
     pub foreground: u32,
@@ -22,7 +21,6 @@ pub struct TerminalPalette {
     pub ansi: [u32; 16],
 }
 
-#[derive(Deserialize)]
 pub struct Row {
     pub label: String,
     pub hint: Option<String>,
@@ -30,7 +28,6 @@ pub struct Row {
     pub shortcut: Option<String>,
 }
 
-#[derive(Deserialize)]
 pub struct Section {
     pub id: String,
     pub category: Option<String>,
@@ -41,22 +38,25 @@ pub struct Section {
     pub rows: Vec<Row>,
 }
 
-#[derive(Deserialize)]
 pub struct Resources {
     pub keywords: Vec<(String, u32)>,
-    locales: HashMap<String, HashMap<String, String>>,
+    locales: HashMap<&'static str, HashMap<&'static str, &'static str>>,
     pub themes: Vec<Palette>,
-    #[serde(rename = "terminalThemes")]
     terminal_themes: HashMap<String, TerminalPalette>,
     pub families: Vec<String>,
     pub sections: Vec<Section>,
-    #[serde(skip)]
     selected: usize,
+}
+
+mod catalog;
+type TranslationTable = &'static [(&'static str, &'static str)];
+fn translations(entries: TranslationTable) -> HashMap<&'static str, &'static str> {
+    entries.iter().copied().collect()
 }
 
 impl Resources {
     pub fn load() -> Self {
-        serde_json::from_str(include_str!(concat!(env!("OUT_DIR"), "/ui.json"))).expect("ui.json")
+        catalog::load()
     }
 
     pub fn select(&mut self, theme: &str, light: bool) {
@@ -74,7 +74,10 @@ impl Resources {
     }
 
     pub fn terminal_palette(&self, theme: &str) -> TerminalPalette {
-        self.terminal_themes.get(theme).copied().unwrap_or(self.terminal_themes["Light"])
+        self.terminal_themes
+            .get(theme)
+            .copied()
+            .unwrap_or(self.terminal_themes["Light"])
     }
 
     pub fn translate(&self, language: &str, key: &str) -> String {
@@ -99,8 +102,9 @@ impl Resources {
             .get(language)
             .and_then(|l| l.get(key))
             .or_else(|| self.locales["en"].get(key))
-            .cloned()
-            .unwrap_or_else(|| key.to_owned())
+            .copied()
+            .unwrap_or(key)
+            .to_owned()
     }
 }
 

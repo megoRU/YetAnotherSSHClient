@@ -1,0 +1,24 @@
+// GPUI loads the window icon from resource ID 1.
+1 ICON "icons/icon.ico"
+
+1 VERSIONINFO
+FILEVERSION YASSH_VERSION
+PRODUCTVERSION YASSH_VERSION
+FILEOS 0x40004L
+FILETYPE 0x1L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "FileDescription", "YASSH Client"
+            VALUE "FileVersion", YASSH_VERSION_TEXT
+            VALUE "ProductName", "YASSH Client"
+            VALUE "ProductVersion", YASSH_VERSION_TEXT
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END
