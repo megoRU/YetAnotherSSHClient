@@ -3,6 +3,6 @@ Type=Application
 Name=YASSH Client
 Exec=yassh-client
 Icon=yassh-client
-Categories=Development;Network;
+Categories=Network;RemoteAccess;
 Terminal=false
 StartupWMClass=com.yash.client

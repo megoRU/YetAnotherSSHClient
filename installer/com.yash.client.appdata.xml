@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <component type="desktop-application">
-  <id>yassh-client.desktop</id>
+  <id>com.yash.client</id>
   <metadata_license>CC0-1.0</metadata_license>
   <project_license>GPL-3.0-only</project_license>
   <name>YASSH Client</name>
@@ -10,7 +10,11 @@
     <p>Connect to remote servers over SSH, transfer files over SFTP, and manage saved connections.</p>
     <p xml:lang="ru">Подключайтесь к удалённым серверам по SSH, передавайте файлы по SFTP и управляйте сохранёнными подключениями.</p>
   </description>
-  <launchable type="desktop-id">yassh-client.desktop</launchable>
+  <developer id="ru.megoru">
+    <name>YetAnotherSSHClient Team</name>
+  </developer>
+  <content_rating type="oars-1.1"/>
+  <launchable type="desktop-id">com.yash.client.desktop</launchable>
   <url type="homepage">https://github.com/megoRU/YetAnotherSSHClient</url>
   <url type="bugtracker">https://github.com/megoRU/YetAnotherSSHClient/issues</url>
 </component>

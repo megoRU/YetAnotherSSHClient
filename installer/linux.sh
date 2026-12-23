@@ -7,7 +7,7 @@ trap 'rm -rf -- "$work"' EXIT
 mkdir -p "$out"
 root=$work/root
 install -Dm755 src-gpui/target/release/yassh-client "$root/usr/bin/yassh-client"
-install -Dm644 installer/yassh-client.desktop "$root/usr/share/applications/yassh-client.desktop"
+install -Dm644 installer/com.yash.client.desktop "$root/usr/share/applications/com.yash.client.desktop"
 for size in 32 128; do
   install -Dm644 "src-gpui/icons/${size}x${size}.png" "$root/usr/share/icons/hicolor/${size}x${size}/apps/yassh-client.png"
 done
@@ -41,7 +41,7 @@ cp -a "$root/usr" "%{buildroot}/"
 %files
 /usr/bin/yassh-client
 /usr/share/yassh-client
-/usr/share/applications/yassh-client.desktop
+/usr/share/applications/com.yash.client.desktop
 /usr/share/icons/hicolor/*/apps/yassh-client.png
 EOF
 rpmbuild -bb --define "_topdir $work/rpmbuild" --define 'debug_package %{nil}' "$work/yassh.spec"
@@ -50,8 +50,8 @@ cp "$work/rpmbuild/RPMS/x86_64/yassh-client-$version-1.x86_64.rpm" "$out/YASSH-C
 app=$work/YASSH.AppDir
 mkdir "$app"
 cp -R "$root/usr" "$app/"
-install -Dm644 installer/yassh-client.appdata.xml "$app/usr/share/metainfo/yassh-client.appdata.xml"
-cp installer/yassh-client.desktop "$app/"
+install -Dm644 installer/com.yash.client.appdata.xml "$app/usr/share/metainfo/com.yash.client.appdata.xml"
+cp installer/com.yash.client.desktop "$app/"
 cp src-gpui/icons/128x128@2x.png "$app/yassh-client.png"
 ln -s usr/bin/yassh-client "$app/AppRun"
 # Use the release metadata and check the downloaded tool before packaging.
