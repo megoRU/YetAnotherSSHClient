@@ -120,7 +120,12 @@ impl McpTab {
                         .id(("mcp-confirmations", tab))
                         .flex_none()
                         .max_h(px(200.))
-                        .overflow_y_scrollbar()
+                        .overflow_y_scroll()
+                        .px(px(24.))
+                        .py(px(16.))
+                        .bg(rgba(0xd9822b1f))
+                        .border_b_1()
+                        .border_color(rgba(0xd9822b4d))
                         .children(confirmations.map(|request| self.confirmation(request, c, cx))),
                 )
             })
@@ -148,7 +153,7 @@ impl McpTab {
             )
             .child(
                 div()
-                    .text_size(px(c.font() * 1.4))
+                    .text_size(px(c.font() * 1.5))
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(c.t("mcp.disabledTitle")),
             )
@@ -162,6 +167,9 @@ impl McpTab {
             )
             .child(
                 c.button("enable-mcp-from-tab", icon("power", 18.), true)
+                    .h_auto()
+                    .px(px(20.))
+                    .py(px(10.))
                     .child(c.t("mcp.enableNow"))
                     .when(disabled, |d| d.opacity(0.5).cursor_default())
                     .when(!disabled, |d| {
@@ -192,10 +200,16 @@ impl McpTab {
                 rgb(0xdc2626).into(),
             )
             .child(c.t("mcp.closeAccess"))
+            .font_weight(FontWeight::NORMAL)
         } else {
             c.button("mcp-tab-access", icon("check", 16.), true)
                 .child(c.t("mcp.grantAccess"))
-        };
+        }
+        .h(px(36.))
+        .px(px(16.))
+        .gap(px(6.))
+        .rounded(px(8.))
+        .whitespace_nowrap();
         row()
             .flex_none()
             .flex_wrap()
@@ -209,10 +223,9 @@ impl McpTab {
             .child(
                 column()
                     .flex_1()
-                    .min_w(px(160.))
+                    .min_w_0()
                     .max_w_full()
                     .items_start()
-                    .gap(px(4.))
                     .child(
                         div()
                             .max_w_full()
@@ -222,39 +235,51 @@ impl McpTab {
                             .child(self.server_name().to_owned()),
                     )
                     .child(
-                        div()
+                        column()
+                            .min_w_0()
                             .max_w_full()
-                            .truncate()
-                            .text_color(rgb(p.muted))
-                            .child(format!(
-                                "{}@{}:{}",
-                                self.server.user,
-                                self.server.host,
-                                self.server.effective_port(),
-                            )),
-                    )
-                    .child(
-                        c.button(
-                            "copy-mcp-context",
-                            icon(if copied { "check" } else { "copy" }, 13.),
-                            false,
-                        )
-                        .h(px(26.))
-                        .px(px(8.))
-                        .gap(px(5.))
-                        .text_size(px(c.font() * 0.9))
-                        .child(c.t(if copied {
-                            "common.copied"
-                        } else {
-                            "mcp.copyServerForAi"
-                        }))
-                        .on_click(
-                            cx.listener(move |this, _, _, cx| this.copy_mcp_context(tab, cx)),
-                        ),
+                            .items_start()
+                            .mt(px(4.))
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .max_w_full()
+                                    .truncate()
+                                    .text_color(rgb(p.muted))
+                                    .child(format!(
+                                        "{}@{}:{}",
+                                        self.server.user,
+                                        self.server.host,
+                                        self.server.effective_port(),
+                                    )),
+                            )
+                            .child(
+                                c.button(
+                                    "copy-mcp-context",
+                                    icon(if copied { "check" } else { "copy" }, 13.),
+                                    false,
+                                )
+                                .h_auto()
+                                .px(px(8.))
+                                .py(px(4.))
+                                .gap(px(5.))
+                                .text_size(px((c.font() - 2.).max(8.)))
+                                .child(c.t(if copied {
+                                    "common.copied"
+                                } else {
+                                    "mcp.copyServerForAi"
+                                }))
+                                .on_click(
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.copy_mcp_context(tab, cx)
+                                    }),
+                                ),
+                            ),
                     ),
             )
             .child(
                 row()
+                    .flex_shrink_1()
                     .min_w_0()
                     .max_w_full()
                     .gap(px(12.))
@@ -272,7 +297,7 @@ impl McpTab {
             )
     }
 
-    fn agents(&self, c: &Client) -> impl IntoElement {
+    fn agents(&self, c: &Client) -> AnyElement {
         let p = c.ui.palette();
         let mut agents = c
             .services
@@ -296,32 +321,42 @@ impl McpTab {
                 .h(px(36.))
                 .gap(px(6.))
                 .px(px(10.))
+                .whitespace_nowrap()
                 .rounded(px(6.))
                 .border_1()
                 .border_color(rgba(p.border))
                 .bg(rgb(p.hover))
         };
+        if agents.peek().is_none() {
+            return badge()
+                .px(px(12.))
+                .text_color(rgb(p.muted))
+                .child(c.t("mcp.waitingForAgent"))
+                .into_any_element();
+        }
         row()
             .id("mcp-agents")
             .gap(px(6.))
             .min_w_0()
+            .max_w_full()
+            .py(px(2.))
             .overflow_x_scroll()
-            .when(agents.peek().is_none(), |d| {
-                d.child(
-                    badge()
-                        .text_color(rgb(p.muted))
-                        .child(c.t("mcp.waitingForAgent")),
-                )
-            })
             .children(agents.map(|agent| {
                 let name = agent.name.split('(').next().unwrap_or_default().trim();
                 badge()
-                    .child(div().size(px(6.)).rounded_full().bg(rgb(0x2ea44f)))
+                    .child(
+                        div()
+                            .flex_none()
+                            .size(px(6.))
+                            .rounded_full()
+                            .bg(rgb(0x2ea44f)),
+                    )
                     .child(div().font_weight(FontWeight::MEDIUM).child(name.to_owned()))
-                    .when_some(agent.version.as_ref(), |d, v| {
+                    .when_some(agent.version.as_ref().filter(|v| !v.is_empty()), |d, v| {
                         d.child(div().text_color(rgb(p.muted)).child(format!("v{v}")))
                     })
             }))
+            .into_any_element()
     }
 
     fn confirmation(
@@ -333,36 +368,45 @@ impl McpTab {
         let p = c.ui.palette();
         row()
             .flex_none()
-            .gap(px(12.))
-            .px(px(24.))
-            .py(px(12.))
-            .bg(rgba(0xd9822b1f))
-            .border_b_1()
-            .border_color(rgba(0xd9822b4d))
-            .child(icon("shield", 20.).text_color(rgb(0xd9822b)))
+            .gap(px(16.))
             .child(
-                column()
+                row()
                     .flex_1()
                     .min_w_0()
-                    .gap(px(4.))
+                    .gap(px(12.))
+                    .child(icon("shield", 20.).text_color(rgb(0xd9822b)))
                     .child(
-                        div()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(c.t("mcp.commandApprovalRequired")),
-                    )
-                    .child(
-                        div()
-                            .px(px(8.))
-                            .py(px(4.))
-                            .max_h(px(100.))
-                            .overflow_y_scrollbar()
-                            .id(SharedString::from(format!("mcp-command-{}", request.id)))
-                            .rounded(px(4.))
-                            .bg(rgb(p.hover))
-                            .child(request.command.clone()),
+                        column()
+                            .min_w_0()
+                            .gap(px(4.))
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_size(px((c.font() - 2.).max(8.)))
+                                    .child(c.t("mcp.commandApprovalRequired")),
+                            )
+                            .child(
+                                div()
+                                    .px(px(8.))
+                                    .py(px(4.))
+                                    .rounded(px(4.))
+                                    .bg(rgb(p.hover))
+                                    .font_family("JetBrains Mono")
+                                    .truncate()
+                                    .child(request.command.clone()),
+                            ),
                     ),
             )
-            .child(c.mcp_confirmation_button(request, true, cx))
-            .child(c.mcp_confirmation_button(request, false, cx))
+            .child(
+                row()
+                    .flex_none()
+                    .gap(px(8.))
+                    .children([true, false].map(|approved| {
+                        c.mcp_confirmation_button(request, approved, cx)
+                            .h_auto()
+                            .px(px(14.))
+                            .py(px(6.))
+                    })),
+            )
     }
 }
