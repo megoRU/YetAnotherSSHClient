@@ -8,7 +8,7 @@ use std::time::Duration;
 use crate::config::{S3Settings, SshConfig};
 
 mod transfer;
-pub use transfer::validate_download_name;
+pub use transfer::{download_relative, validate_download_name};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Location {

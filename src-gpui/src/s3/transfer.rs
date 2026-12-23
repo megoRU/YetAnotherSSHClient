@@ -66,6 +66,18 @@ pub fn validate_download_name(name: &str) -> Result<&str, String> {
     Ok(name)
 }
 
+pub fn download_relative<'a>(folder: &Entry, object: &'a Entry) -> Result<(&'a str, bool), String> {
+    let relative = object
+        .key
+        .strip_prefix(&folder.key)
+        .ok_or("s3.unsupportedKey")?;
+    let directory = object.key.ends_with('/');
+    if object.kind != Kind::Object || (directory && object.size != 0) {
+        return Err("s3.unsupportedKey".into());
+    }
+    Ok((relative, directory))
+}
+
 async fn upload_items(path: &Path, prefix: &str) -> Result<Vec<UploadItem>, String> {
     let mut pending = vec![(path.to_owned(), format!("{prefix}{}", upload_name(path)?))];
     let mut items = Vec::new();
@@ -214,20 +226,9 @@ impl Storage {
             temporary.persist(path).map_err(|_| "s3.localError")?;
             return Ok(());
         }
-        if entry.kind != Kind::Folder || !entry.key.ends_with('/') {
-            return Err("s3.unsupportedKey".into());
-        }
-
+        let folder = download_folder_location(location, entry)?;
         require_absent(path).await?;
-        let entries = self
-            .list_entries(
-                &Location {
-                    bucket: location.bucket.clone(),
-                    prefix: entry.key.clone(),
-                },
-                true,
-            )
-            .await?;
+        let entries = self.list_entries(&folder, true).await?;
         let total = entries
             .iter()
             .map(|entry| entry.size)
@@ -240,14 +241,7 @@ impl Storage {
         fs::create_dir(&contents).await.map_err(local_error)?;
         let mut transferred = 0u64;
         for object in entries {
-            let relative = object
-                .key
-                .strip_prefix(&entry.key)
-                .ok_or("s3.unsupportedKey")?;
-            let directory = object.key.ends_with('/');
-            if object.kind != Kind::Object || (directory && object.size != 0) {
-                return Err("s3.unsupportedKey".into());
-            }
+            let (relative, directory) = download_relative(entry, &object)?;
             if relative.is_empty() {
                 continue;
             }
@@ -274,6 +268,19 @@ impl Storage {
         Ok(())
     }
 
+    pub async fn list_download_folder(
+        &self,
+        location: &Location,
+        entry: &Entry,
+    ) -> Result<Vec<Entry>, String> {
+        let folder = download_folder_location(location, entry)?;
+        self.list_entries(&folder, true).await
+    }
+
+    pub async fn open_download(&self, bucket: &str, key: &str) -> Result<reqwest::Response, String> {
+        self.empty_request(Method::GET, bucket, key, &[]).await
+    }
+
     async fn download_file(
         &self,
         bucket: &str,
@@ -281,7 +288,7 @@ impl Storage {
         file: &mut File,
         mut progress: impl FnMut(u64, Option<u64>),
     ) -> Result<u64, String> {
-        let mut response = self.empty_request(Method::GET, bucket, key, &[]).await?;
+        let mut response = self.open_download(bucket, key).await?;
         let total = response.content_length();
         let mut received = 0u64;
         progress(received, total);
@@ -293,6 +300,16 @@ impl Storage {
         file.flush().await.map_err(local_error)?;
         Ok(received)
     }
+}
+
+fn download_folder_location(location: &Location, entry: &Entry) -> Result<Location, String> {
+    if entry.kind != Kind::Folder || !entry.key.ends_with('/') {
+        return Err("s3.unsupportedKey".into());
+    }
+    Ok(Location {
+        bucket: location.bucket.clone(),
+        prefix: entry.key.clone(),
+    })
 }
 
 async fn require_absent(path: &Path) -> Result<(), String> {

@@ -1527,6 +1527,8 @@ impl S3Tab {
         let count = entries.len();
         let drop_highlight = p.accent;
         let can_drop = self.accepts_file_drop();
+        #[cfg(windows)]
+        let drag_location = self.location.clone();
         let renderer = cx.processor(move |_, range: std::ops::Range<usize>, _, cx| {
             range
                 .map(|index| {
@@ -1549,8 +1551,29 @@ impl S3Tab {
                     } else {
                         "--".into()
                     };
-                    row()
-                        .id(("s3-entry", index))
+                    let row = row().id(("s3-entry", index));
+                    #[cfg(windows)]
+                    let row = row.when(editable && can_drop && entry.kind != Kind::Bucket, |d| {
+                        let owner = cx.entity().downgrade();
+                        let location = drag_location.clone();
+                        d.on_drag(entry.clone(), move |entry, _, w, cx| {
+                            if let Some(client) = owner.upgrade()
+                                && let Some(state) = client.read(cx).s3_tabs.get(&tab)
+                                && state.accepts_file_drop()
+                                && state.location == location
+                                && let Some(storage) = state.storage.clone()
+                            {
+                                let files = crate::drag_out::RemoteFiles::S3 {
+                                    storage,
+                                    location: location.clone(),
+                                    entry: entry.clone(),
+                                };
+                                crate::drag_out::start(tab, files, owner.clone(), w, cx);
+                            }
+                            cx.new(|_| EmptyView)
+                        })
+                    });
+                    row
                         .w_full()
                         .h(px(40.))
                         .flex_none()

@@ -4,6 +4,8 @@
 mod hmr;
 
 mod catalog;
+#[cfg(windows)]
+mod drag_out;
 mod file_drag;
 mod forwarding;
 mod home;

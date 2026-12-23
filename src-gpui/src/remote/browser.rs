@@ -676,6 +676,8 @@ impl Remote {
         let first_entry = usize::from(listing.parent.is_some());
         let count = first_entry + listing.rows.len();
         let visible = listing.clone();
+        #[cfg(windows)]
+        let drag_directory = dir.path.clone();
         let render_items = cx.processor(move |_, range: std::ops::Range<usize>, _, cx| {
             let line = |name: String, folder: bool| {
                 row()
@@ -736,8 +738,43 @@ impl Remote {
                             .unwrap_or_default()
                     });
 
-                    line(f.filename.clone(), folder)
-                        .id(SharedString::from(f.filename.clone()))
+                    let entry = line(f.filename.clone(), folder)
+                        .id(SharedString::from(f.filename.clone()));
+                    #[cfg(windows)]
+                    let entry = entry.when(editable && valid_component, |d| {
+                        let owner = cx.entity().downgrade();
+                        let directory = drag_directory.clone();
+                        d.on_drag(f.filename.clone(), move |name, _, w, cx| {
+                            if let Some(client) = owner.upgrade()
+                                && let Some(remote) = client.read(cx).remotes.get(&tab)
+                                && remote.dir.path == directory
+                                && remote.pending.is_none()
+                                && remote.browser.dialog.is_none()
+                                && let Phase::Ready(connection) = &remote.phase
+                            {
+                                let names = if remote.browser.selected.contains(name) {
+                                    remote
+                                        .dir
+                                        .entries
+                                        .iter()
+                                        .map(|entry| &entry.filename)
+                                        .filter(|name| remote.browser.selected.contains(*name))
+                                        .cloned()
+                                        .collect()
+                                } else {
+                                    vec![name.clone()]
+                                };
+                                let files = crate::drag_out::RemoteFiles::Sftp {
+                                    connection: connection.clone(),
+                                    directory: directory.clone(),
+                                    names,
+                                };
+                                crate::drag_out::start(tab, files, owner.clone(), w, cx);
+                            }
+                            cx.new(|_| EmptyView)
+                        })
+                    });
+                    entry
                         .when(selected, |d| d.bg(rgb(hover)))
                         .hover(move |d| d.bg(rgb(hover)))
                         .child(cell(100.).text_color(rgb(muted)).child(row.kind.clone()))

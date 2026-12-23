@@ -9402,6 +9402,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7a5a4b21e1a62b67a2970e6831bc091d7b87e119e7f9791aef9702e3bef04448"
 
 [[package]]
+name = "yassh-dragout"
+version = "0.1.0"
+dependencies = [
+ "windows 0.62.2",
+ "windows-core 0.62.2",
+]
+
+[[package]]
 name = "yassh-gpui"
 version = "5.0.0"
 dependencies = [
@@ -9450,9 +9458,11 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tokio-tungstenite",
+ "tokio-util",
  "ureq",
  "walkdir",
  "windows-sys 0.61.2",
+ "yassh-dragout",
 ]
 
 [[package]]

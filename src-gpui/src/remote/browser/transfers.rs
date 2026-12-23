@@ -82,8 +82,26 @@ impl TransferItem {
         self.record_progress(progress.min(99), Some(transferred), total);
     }
 
-    fn record_progress(&self, progress: u32, transferred: Option<u64>, total: Option<u64>) {
+    #[cfg(windows)]
+    pub(crate) fn add_bytes(&self, bytes: u64) {
         let mut state = self.state.lock().unwrap();
+        let transferred = state.transferred.saturating_add(bytes);
+        let progress = state
+            .total
+            .map_or(0, |total| ratio_progress(transferred, total, 0));
+        Self::record_state(&mut state, progress.min(99), Some(transferred), None);
+    }
+
+    fn record_progress(&self, progress: u32, transferred: Option<u64>, total: Option<u64>) {
+        Self::record_state(&mut self.state.lock().unwrap(), progress, transferred, total);
+    }
+
+    fn record_state(
+        state: &mut TransferState,
+        progress: u32,
+        transferred: Option<u64>,
+        total: Option<u64>,
+    ) {
         if state.status != TransferStatus::Active {
             return;
         }
@@ -153,7 +171,7 @@ impl Transfer {
 }
 
 impl Client {
-    fn transfers_mut(&mut self, tab: usize) -> Option<&mut Vec<Transfer>> {
+    pub(crate) fn transfers_mut(&mut self, tab: usize) -> Option<&mut Vec<Transfer>> {
         if let Some(s3) = self.s3_tabs.get_mut(&tab) {
             return Some(&mut s3.transfers);
         }
