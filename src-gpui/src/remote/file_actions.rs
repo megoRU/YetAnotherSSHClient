@@ -10,8 +10,12 @@ use yassh_gpui::{
     },
 };
 
+mod editor;
+
 #[derive(Clone)]
 pub(super) enum FileAction {
+    Open(String),
+    OpenWith(String),
     CreateDirectory,
     Rename(String),
     Permissions { name: String, mode: u32 },
@@ -22,6 +26,17 @@ pub(super) enum FileAction {
 }
 
 pub(super) enum FileDialog {
+    Application {
+        name: String,
+        application: String,
+        // None — предложить заменить или удалить недоступную ассоциацию.
+        remember: Option<bool>,
+        focus: FocusHandle,
+    },
+    Updates {
+        entries: Vec<EditChoice>,
+        focus: FocusHandle,
+    },
     Edit {
         action: FileAction,
         input: Entity<InputState>,
@@ -35,6 +50,11 @@ pub(super) enum FileDialog {
         focus: FocusHandle,
         decision: oneshot::Sender<Vec<bool>>,
     },
+}
+
+pub(super) struct EditChoice {
+    pub file: Arc<transfer::WatchedFile>,
+    pub selected: bool,
 }
 
 pub(super) struct UploadConflict {
@@ -153,6 +173,13 @@ impl Client {
         }
         let parent = remote.dir.path.clone();
         match action {
+            FileAction::Open(name) => {
+                let extension = utils::normalized_extension(&name);
+                let application = self.config.file_associations.get(&extension)
+                    .filter(|app| !extension.is_empty() && !app.is_empty()).cloned();
+                self.open_sftp_file(tab, name, application, false, w, cx);
+            }
+            FileAction::OpenWith(name) => self.pick_sftp_application(tab, name, w, cx),
             FileAction::CreateDirectory
             | FileAction::Rename(_)
             | FileAction::Permissions { .. } => {
@@ -645,6 +672,7 @@ struct Upload {
     path: PathBuf,
     destination: String,
     directory: bool,
+    mode: Option<u32>,
 }
 
 async fn prepare_upload(
@@ -670,6 +698,7 @@ async fn prepare_upload(
             path,
             destination,
             directory: metadata.is_dir(),
+            mode: None,
         },
         exists,
     ))
@@ -742,6 +771,12 @@ async fn upload_item(
             return Ok(false);
         }
         if replace {
+            if let Some(mode) = upload.mode {
+                files::chmod(sftp, &temporary, mode & 0o777).await?;
+                if !context.active() {
+                    return Ok(false);
+                }
+            }
             utils::promote_remote_path(sftp, &temporary, destination).await?;
         } else {
             ensure_absent(sftp, destination).await?;

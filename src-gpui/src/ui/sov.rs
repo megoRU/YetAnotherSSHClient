@@ -465,6 +465,7 @@
     ("sftp.openInEditor", "Открыть в редакторе"),
     ("sftp.open", "Открыть"),
     ("sftp.openWith", "Открыть при помощи..."),
+    ("sftp.regularFileOnly", "В редакторе можно открыть только обычный файл."),
     ("sftp.openWithSelectedApplication", "Выбрана программа: {app}"),
     ("sftp.fileAssociationUnavailableTitle", "Связь с программой недоступна"),
     ("sftp.fileAssociationUnavailableMessage", "Сохранённая программа для {extension} не найдена.\n\n{applicationPath}\n\nВыберите «Да», чтобы указать новую программу, или «Нет», чтобы удалить связь."),

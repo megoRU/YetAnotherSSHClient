@@ -6,6 +6,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use russh_sftp::client::SftpSession;
@@ -234,8 +235,16 @@ pub async fn get_file(
         .metadata(remote_path.to_owned())
         .await
         .map_err(|err| err.to_string())?;
-    let total = metadata.size.unwrap_or(0);
+    download_contents(context, sftp, remote_path, local_path, metadata.size.unwrap_or(0)).await
+}
 
+async fn download_contents(
+    context: &TransferContext,
+    sftp: &SftpSession,
+    remote_path: &str,
+    local_path: &str,
+    total: u64,
+) -> Result<u64, String> {
     let mut remote = sftp.open(remote_path.to_owned()).await.map_err(|err| err.to_string())?;
     if let Some(parent) = Path::new(local_path).parent() {
         tokio::fs::create_dir_all(parent).await.map_err(|err| err.to_string())?;
@@ -470,45 +479,63 @@ fn is_cancellation_like(error: &str, active: bool) -> bool {
         || error.contains("destroyed")
 }
 
-/// Скачивает файл во временный каталог и следит за его изменениями.
-///
-/// Каталог вида `yash_<ts>_<uuid>` сохраняет префикс Electron-версии, поэтому
-/// очистка осиротевших каталогов старше суток работает одинаково.
+/// Вкладка, диалог подтверждения и передача удерживают одну временную копию.
+pub struct WatchedFile {
+    pub local: PathBuf,
+    pub remote: String,
+    pub cancel: tokio::sync::watch::Sender<bool>,
+    changed: Arc<AtomicBool>,
+    _directory: tempfile::TempDir,
+}
+
+impl WatchedFile {
+    pub fn take_change(&self) -> bool {
+        self.changed.swap(false, Ordering::AcqRel)
+    }
+
+    pub fn queue_change(&self) {
+        self.changed.store(true, Ordering::Release);
+    }
+}
+
+impl Drop for WatchedFile {
+    fn drop(&mut self) {
+        self.cancel.send_replace(true);
+    }
+}
+
 pub async fn download_and_watch(
     context: &TransferContext,
     sftp: &SftpSession,
     remote_path: &str,
     filename: &str,
-) -> Result<(PathBuf, tokio::sync::watch::Sender<bool>), String> {
+) -> Result<WatchedFile, String> {
     let filename = utils::validate_local_filename(filename)?;
-    let dir = create_private_temp_dir().await.map_err(|err| err.to_string())?;
-    let local_path = dir.join(filename);
+    let metadata = sftp.metadata(remote_path.to_owned()).await.map_err(|err| err.to_string())?;
+    if !matches!(metadata.permissions.unwrap_or(0) & 0o170000, 0 | 0o100000) {
+        return Err("sftp.regularFileOnly".into());
+    }
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("yash_");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    let dir = builder.tempdir().map_err(|err| err.to_string())?;
+    let local_path = dir.path().join(filename);
 
-    get_file(context, sftp, remote_path, &local_path.to_string_lossy()).await?;
+    let path = local_path.to_str().ok_or("errors.invalidRemoteFilename")?;
+    download_contents(context, sftp, remote_path, path, metadata.size.unwrap_or(0)).await?;
 
-    let cancellation = spawn_file_watch(
-        context.app.clone(),
-        context.session_id.clone(),
-        local_path.clone(),
-        remote_path.to_owned(),
-        filename.to_owned(),
-    );
-    Ok((local_path, cancellation))
-}
-
-/// Новый временный каталог для файла, открытого в редакторе.
-///
-/// Раньше имя было `yash_<ms>`, а каталог создавался через `create_dir_all`:
-/// заранее созданный другим пользователем каталог с таким именем молча
-/// принимался. Случайный суффикс делает имя непредсказуемым.
-async fn create_private_temp_dir() -> std::io::Result<PathBuf> {
-    let millis = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|value| value.as_millis())
-        .unwrap_or(0);
-    let dir = std::env::temp_dir().join(format!("yash_{millis}_{}", crate::paths::new_uuid()));
-    utils::create_private_dir(&dir).await?;
-    Ok(dir)
+    let changed = Arc::new(AtomicBool::new(false));
+    Ok(WatchedFile {
+        cancel: spawn_file_watch(local_path.clone(), changed.clone()),
+        local: local_path,
+        remote: remote_path.to_owned(),
+        changed,
+        _directory: dir,
+    })
 }
 
 /// Следит за локальным файлом и сообщает об изменениях с дебаунсом 500 мс.
@@ -520,28 +547,13 @@ async fn create_private_temp_dir() -> std::io::Result<PathBuf> {
 /// с дебаунсом `fs.watch` в Electron-версии, поэтому нагрузка на UI и задержка
 /// уведомления остаются прежними.
 fn spawn_file_watch(
-    app: AppHandle,
-    session_id: String,
     local_path: PathBuf,
-    remote_path: String,
-    filename: String,
+    changed: Arc<AtomicBool>,
 ) -> tokio::sync::watch::Sender<bool> {
-    use serde::Serialize;
-    use crate::mcp_host::Emitter as _;
-
-    #[derive(Clone, Serialize)]
-    struct FileChanged {
-        #[serde(rename = "localPath")]
-        local_path: String,
-        #[serde(rename = "remotePath")]
-        remote_path: String,
-        filename: String,
-    }
-
     let (cancellation, mut cancelled) = tokio::sync::watch::channel(false);
+    // Снимок нужен до запуска редактора, иначе первая быстрая правка потеряется.
+    let mut previous = file_fingerprint(&local_path);
     crate::async_runtime::spawn(async move {
-        let local_string = local_path.to_string_lossy().to_string();
-        let mut previous = file_fingerprint(&local_path);
         let mut missing_since = None;
 
         loop {
@@ -572,15 +584,13 @@ fn spawn_file_watch(
                 continue;
             }
             previous = Some(stable);
-
-            let _ = app.emit(
-                &format!("sftp-file-changed-{session_id}"),
-                FileChanged {
-                    local_path: local_string.clone(),
-                    remote_path: remote_path.clone(),
-                    filename: filename.clone(),
-                },
-            );
+            changed.store(true, Ordering::Release);
+        }
+        // Редактор может закрыться сразу после сохранения, до второго опроса.
+        if let Some(last) = file_fingerprint(&local_path)
+            && Some(last) != previous
+        {
+            changed.store(true, Ordering::Release);
         }
     });
     cancellation

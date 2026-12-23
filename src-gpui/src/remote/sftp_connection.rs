@@ -1,4 +1,5 @@
 use super::*;
+use super::file_actions::FileDialog;
 use gpui_component::text::TextView;
 
 impl Client {
@@ -20,6 +21,8 @@ impl Client {
                 return;
             }
             remote.phase = Phase::Form;
+            remote.browser.editors.clear();
+            remote.browser.dialog = None;
             remote.dir = Directory::default();
         }
         if matches!(remote.phase, Phase::Form)
@@ -75,6 +78,7 @@ impl Client {
                         return false;
                     }
                     if !connection.is_closed() {
+                        this.collect_editor_changes(tab, window, cx);
                         return true;
                     }
                     if !remote.files {
@@ -86,6 +90,7 @@ impl Client {
                     remote.phase = Phase::Form;
                     remote.dir = Directory::default();
                     remote.browser.dialog = None;
+                    remote.browser.editors.clear();
                     remote.browser.dismiss_menu();
                     remote.browser.set_directory_loading(false, cx);
                     remote.browser.finish_transfer(true);
@@ -243,7 +248,11 @@ impl Remote {
             Phase::Fingerprint(_) => self.fingerprint_focus.focus(window, cx),
             Phase::Challenge(_, _) => self.secret.update(cx, |input, cx| input.focus(window, cx)),
             Phase::Ready(_) if !self.dir.path.is_empty() => match &self.browser.dialog {
-                Some(super::file_actions::FileDialog::Overwrite { focus, .. }) => {
+                Some(
+                    FileDialog::Overwrite { focus, .. }
+                    | FileDialog::Updates { focus, .. }
+                    | FileDialog::Application { focus, .. },
+                ) => {
                     focus.focus(window, cx);
                 }
                 None => self.browser.focus_list(window, cx),

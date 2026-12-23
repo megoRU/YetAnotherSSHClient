@@ -43,6 +43,7 @@ pub(super) struct Browser {
     sort: Sort,
     descending: bool,
     pub(super) dialog: Option<FileDialog>,
+    pub(super) editors: Vec<Arc<yassh_gpui::sftp::transfer::WatchedFile>>,
     menu: Option<Menu>,
     selected: Rc<HashSet<String>>,
     selection_anchor: Option<String>,
@@ -135,6 +136,7 @@ impl Browser {
             sort: Sort::default(),
             descending: false,
             dialog: None,
+            editors: Vec::new(),
             menu: None,
             selected: Rc::default(),
             selection_anchor: None,
@@ -317,6 +319,21 @@ impl Listing {
 }
 
 impl Client {
+    fn activate_sftp_entry(
+        &mut self,
+        tab: usize,
+        name: &str,
+        directory: Option<&str>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(path) = directory {
+            self.browse(tab, path.to_owned(), w, cx);
+        } else {
+            self.start_file_action(tab, FileAction::Open(name.to_owned()), w, cx);
+        }
+    }
+
     fn toggle_sftp_hidden(&mut self, tab: usize, _: &mut Window, cx: &mut Context<Self>) {
         let browser = &mut self.remotes.get_mut(&tab).unwrap().browser;
         browser.hidden = !browser.hidden;
@@ -717,8 +734,8 @@ impl Remote {
                         && browser.selected.len() == 1 && browser.selected.contains(&name);
                     browser.select_row(&name, modifiers, &listing.navigation);
                     cx.notify();
-                    if open && let Some(path) = &destination {
-                        this.browse(tab, path.clone(), w, cx);
+                    if open {
+                        this.activate_sftp_entry(tab, &name, destination.as_deref(), w, cx);
                     }
                 })
             };
@@ -916,13 +933,12 @@ impl Remote {
                     return;
                 }
                 "enter" => {
-                    if browser.selected.len() == 1 && let Some(path) = selected
+                    if browser.selected.len() == 1 && let Some(row) = selected
                         .map(|index| &navigation[index])
                         .filter(|row| browser.selected.contains(&row.name))
-                        .and_then(|row| row.directory.as_ref())
                     {
                         cx.stop_propagation();
-                        this.browse(tab, path.clone(), w, cx);
+                        this.activate_sftp_entry(tab, &row.name, row.directory.as_deref(), w, cx);
                     }
                     return;
                 }
