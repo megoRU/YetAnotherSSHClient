@@ -1,0 +1,128 @@
+[package]
+name = "yassh-gpui"
+version = "5.0.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "yassh-client"
+path = "src/main.rs"
+
+[package.metadata.release]
+releaseType = "draft"
+identifier = "com.yash.client"
+
+[build-dependencies]
+embed-resource = "3"
+
+[dev-dependencies]
+parking_lot = "0.12"
+rand = "0.10.3"
+rsa = "0.10.0-rc.18"
+
+[lib]
+doctest = false
+
+[features]
+default = ["keychain"]
+keychain = ["dep:keyring"]
+hot-reload = [
+    "dep:dioxus-cli-config", "dep:dioxus-devtools", "dep:tokio-tungstenite",
+    "dep:quote", "dep:syn", "dep:walkdir",
+]
+
+[dependencies]
+gpui-updater-core = "=0.4.4"
+ureq = { version = "3", default-features = false, features = ["rustls"] }
+tempfile = "3"
+dirs = "6"
+dioxus-cli-config = { version = "=0.7.10", optional = true }
+dioxus-devtools = { version = "=0.7.10", optional = true }
+tokio-tungstenite = { version = "0.30", optional = true }
+quote = { version = "1", optional = true }
+syn = { version = "3", features = ["full"], optional = true }
+walkdir = { version = "2", optional = true }
+gpui = "=0.3.0"
+gpui-base = "=1.0.0"
+gpui_platform = { version = "=0.3.0", features = ["wayland", "x11", "font-kit"] }
+gpui-component = "=1.0.0"
+gpui-kit-assets = "=1.0.0"
+image = { version = "0.25", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-std", "io-util", "sync", "time", "fs", "process"] }
+futures = "0.3"
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "stream"] }
+hmac = "0.13"
+sha2 = "0.11"
+roxmltree = "0.21"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+russh = "0.63.3"
+russh-sftp = "3.0.0"
+ssh-key = { version = "=0.7.0-rc.11", default-features = false, features = [
+    "alloc", "std", "encryption", "ed25519", "rsa", "ppk", "sha1",
+] }
+aes-gcm = "0.11.1"
+aead = { version = "0.6.1", features = ["alloc"] }
+scrypt = "0.12"
+getrandom = "0.4"
+base64 = "0.23"
+hex = "0.4"
+thiserror = "2"
+keyring = { version = "4", default-features = false, features = [
+    "v1", "windows-native-keyring-store", "apple-native-keyring-store",
+], optional = true }
+alacritty_terminal = { version = "=0.26.0", default-features = false }
+regex = "1"
+portable-pty = "0.9"
+bytes = "1"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+gpui_platform = { version = "=0.3.0", features = ["runtime_shaders"] }
+
+[target.'cfg(windows)'.dependencies]
+yassh-dragout = { path = "vendor/dragout" }
+tokio-util = { version = "0.7", features = ["io"] }
+raw-window-handle = "0.6"
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation", "Win32_System_SystemInformation", "Win32_System_Threading",
+    "Win32_Media_Audio",
+    "Win32_Security", "Win32_System_LibraryLoader", "Win32_System_JobObjects",
+    "Win32_UI_HiDpi", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_System_Registry",
+    "Win32_Graphics_Gdi", "Win32_System_Com", "Win32_UI_Input_KeyboardAndMouse",
+    "Wdk_System_SystemServices",
+] }
+
+[patch.crates-io]
+gpui = { path = "vendor/gpui" }
+gpui-base = { path = "vendor/gpui-base" }
+gpui_platform_windows = { path = "vendor/gpui_platform_windows" }
+
+[profile.dev]
+debug = 0
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 0
+
+[profile.dev.package.gpui]
+opt-level = 2
+debug-assertions = false
+
+[profile.dev.package.gpui-base]
+opt-level = 2
+debug-assertions = false
+
+[profile.dev.package.gpui-component]
+opt-level = 2
+debug-assertions = false
+
+[profile.dev.package.taffy]
+opt-level = 2
+
+[profile.dev.package.gpui_renderer_d3d11]
+debug-assertions = false

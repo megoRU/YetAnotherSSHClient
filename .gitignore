@@ -27,22 +27,12 @@ release
 *.sln
 *.sw?
 
-# Tauri (Rust)
-src-tauri/target
+# Cargo and legacy local build caches
+src-gpui/target/
+installer/signer/target/
+src-tauri/target/
+src-tauri/gen/
 src-tauri/tauri.updater.generated.json
-# Схемы, которые tauri_build::build() генерирует при каждой сборке:
-# разобранные capabilities и списки разрешений плагинов. В рантайме не
-# используются, в git не попадают.
-src-tauri/gen
-# Манифест автообновления целиком генерируется в CI и публикуется ассетом
-# релиза, поэтому в ветке его нет: коммит манифеста успевал указать на тег,
-# которого ещё нет. В git не попадают ни собранный манифест, ни фрагменты.
-src-tauri/updater/*.json
-src-tauri/updater/fragment-*.json
-src-tauri/updater/fragments/
-.tauri/updater.key*
-.tauri/updater-password.txt
-# Ключи подписи резервной копии (см. docs/updater-signing.md): агент не должен
-# создавать их в репозитории — новые ключи требуют решения мейнтейнера.
+.tauri/
 keys-v2/
 *.key.bak

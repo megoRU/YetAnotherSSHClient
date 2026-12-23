@@ -1,0 +1,666 @@
+use super::*;
+
+pub(super) fn s3_size_label(bytes: u64) -> String {
+    browser::size_label(bytes)
+}
+use std::sync::Arc;
+pub(super) mod browser;
+mod connection;
+mod file_actions;
+mod local_tab;
+mod monitor;
+mod sftp_connection;
+mod ssh_tab;
+mod terminal;
+pub(super) use sftp_connection::{connection_diagram, connection_spinner};
+pub(crate) use terminal::init_terminal_keys;
+pub(crate) use monitor::ActiveMonitor;
+pub(crate) use local_tab::LocalTab;
+use std::time::{Duration, Instant};
+use yassh_gpui::{
+    config::SshConfig,
+    secrets,
+    sftp::{files, subsystem, utils},
+    ssh::{
+        auth::SessionAuth,
+        session::{self, ConnectOutcome, Connection, SecretPrompt, SshError},
+    },
+};
+
+enum Phase {
+    Form,
+    Fingerprint(String),
+    Challenge(Connection, SecretPrompt),
+    Ready(Connection),
+}
+
+#[derive(Default)]
+struct Directory {
+    path: String,
+    entries: Arc<[files::FileEntry]>,
+}
+
+pub struct Remote {
+    tab: usize,
+    pending: Option<tokio::task::AbortHandle>,
+    saved: Option<SshConfig>,
+    draft: connection::Draft,
+    host: Entity<InputState>,
+    port: Entity<InputState>,
+    user: Entity<InputState>,
+    secret: Entity<InputState>,
+    forwarding_auth: Arc<SessionAuth>,
+    terminal: Option<Entity<terminal::Terminal>>,
+    monitoring: bool,
+    ssh_connect_requested: bool,
+    ssh_reconnect: Option<Instant>,
+    phase: Phase,
+    approved_fingerprint: Option<String>,
+    fingerprint_focus: FocusHandle,
+    error: Option<String>,
+    files: bool,
+    sftp_started: bool,
+    sftp_reconnect: Option<Instant>,
+    dir: Directory,
+    browser: browser::Browser,
+}
+
+impl Remote {
+    fn accepts_external_file_drop(&self) -> bool {
+        self.files
+            && matches!(self.phase, Phase::Ready(_))
+            && !self.dir.path.is_empty()
+            && self.pending.is_none()
+            && self.browser.dialog.is_none()
+    }
+
+    pub fn forwarding_profile(&self, cx: &App) -> Option<(SshConfig, Arc<SessionAuth>)> {
+        let server = self.saved
+            .clone()
+            .or_else(|| matches!(self.phase, Phase::Ready(_)).then(|| self.profile(cx)))?;
+        Some((server, self.forwarding_auth.clone()))
+    }
+
+    pub fn connected_server_id(&self) -> Option<String> {
+        if matches!(self.phase, Phase::Ready(_)) {
+            self.saved.as_ref().and_then(|server| server.id.clone())
+        } else {
+            None
+        }
+    }
+}
+
+impl Client {
+    pub(crate) fn accepts_external_file_drop(&self) -> bool {
+        matches!(self.page, Page::Remote(tab) if self.remotes.get(&tab).is_some_and(Remote::accepts_external_file_drop)
+            || self.s3_tabs.get(&tab).is_some_and(crate::s3_tab::S3Tab::accepts_file_drop))
+    }
+
+    pub(crate) fn drop_external_files_in_current_directory(
+        &mut self,
+        paths: &ExternalPaths,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Page::Remote(tab) = self.page
+            && self.s3_tabs.get(&tab).is_some_and(crate::s3_tab::S3Tab::accepts_file_drop)
+        {
+            self.upload_s3(tab, paths.paths().to_vec(), None, w, cx);
+            return;
+        }
+        if let Page::Remote(tab) = self.page
+            && let Some(remote) = self.remotes.get(&tab)
+            && remote.accepts_external_file_drop()
+        {
+            let path = remote.dir.path.clone();
+            self.drop_external_files(tab, &path, paths, w, cx);
+        }
+    }
+
+    pub fn close_remote(&mut self, tab: usize, cx: &mut Context<Self>) {
+        if self.local_tabs.remove(&tab).is_some()
+            || self.mcp_tabs.remove(&tab).is_some()
+            || self.close_s3(tab)
+            || self.close_forwarding(tab)
+        {
+            if self.page == Page::Remote(tab) {
+                self.page = self.adjacent_remote_tab(tab);
+            }
+            cx.notify();
+            return;
+        }
+        let Some(remote) = self.remotes.remove(&tab) else {
+            return;
+        };
+        if let Some(task) = remote.pending {
+            task.abort();
+        }
+        if let Phase::Ready(conn) | Phase::Challenge(conn, _) = remote.phase {
+            self.runtime.spawn(async move {
+                conn.disconnect("Tab closed").await;
+            });
+        }
+        if self.page == Page::Remote(tab) {
+            self.page = if remote.files { Page::Home } else { self.adjacent_remote_tab(tab) };
+        }
+        cx.notify();
+    }
+
+    pub fn open_remote(
+        &mut self,
+        index: Option<usize>,
+        files: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let saved = index.map(|i| self.config.favorites[i].clone());
+        if let Some(server) = saved.as_ref().filter(|server| server.s3.is_some()) {
+            self.open_s3(Some(server.clone()), false, window, cx);
+            return;
+        }
+        self.open_remote_profile(saved, files, window, cx);
+    }
+
+    pub(super) fn open_remote_profile(
+        &mut self,
+        saved: Option<SshConfig>,
+        files: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let tab = self.next_tab;
+        self.next_tab += 1;
+        let server = saved.clone().unwrap_or_default();
+        let auto_connect = saved.is_some() && !server.user_name().is_empty();
+        let secret = input(String::new(), true, window, cx);
+        cx.subscribe_in(&secret, window, move |this, _, event, window, cx| {
+            if this.page != Page::Remote(tab) {
+                return;
+            }
+            if matches!(event, InputEvent::PressEnter { .. }) {
+                if this.remotes.get(&tab).is_some_and(|remote| remote.files && remote.sftp_started) {
+                    this.retry_sftp(tab, window, cx);
+                } else {
+                    this.connect(tab, window, cx);
+                }
+            }
+        })
+        .detach();
+        if saved.is_none() {
+            secret.update(cx, |s, cx| s.set_placeholder("••••••••", window, cx));
+        }
+        let draft = connection::Draft::new(self, window, cx);
+        let host = input(server.host.clone(), false, window, cx);
+        let port = input(server.effective_port().to_string(), false, window, cx);
+        let user = input(
+            if saved.is_none() {
+                "root".into()
+            } else {
+                server.user
+            },
+            false,
+            window,
+            cx,
+        );
+        host.update(cx, |s, cx| s.set_placeholder("127.0.0.1", window, cx));
+        for state in [&host, &port, &user] {
+            cx.subscribe(state, |_, _, _: &InputEvent, cx| cx.notify())
+                .detach();
+        }
+        cx.subscribe_in(&user, window, move |this, _, event, window, cx| {
+            if matches!(event, InputEvent::PressEnter { .. })
+                && this.page == Page::Remote(tab)
+                && this.remotes.get(&tab).is_some_and(Remote::needs_ssh_login)
+            {
+                this.connect(tab, window, cx);
+            }
+        })
+        .detach();
+        self.remotes.insert(
+            tab,
+            Remote {
+                tab,
+                pending: None,
+                saved,
+                files,
+                phase: Phase::Form,
+                approved_fingerprint: None,
+                fingerprint_focus: cx.focus_handle(),
+                sftp_started: false,
+                sftp_reconnect: None,
+                dir: Directory::default(),
+                browser: browser::Browser::new(cx),
+                error: None,
+                terminal: None,
+                monitoring: false,
+                ssh_connect_requested: false,
+                ssh_reconnect: None,
+                draft,
+                host,
+                port,
+                user,
+                secret,
+                forwarding_auth: Arc::default(),
+            },
+        );
+        self.page = Page::Remote(tab);
+        cx.notify();
+        if auto_connect {
+            self.connect(tab, window, cx);
+        } else if self.remotes[&tab].needs_ssh_login() {
+            self.focus_remote_tab(tab, window, cx);
+        }
+    }
+
+    // Не применяем результат после закрытия вкладки или начала другого запроса.
+    fn request<T: Send + 'static>(
+        &mut self,
+        tab: usize,
+        job: impl Future<Output = Result<T, String>> + Send + 'static,
+        finish: impl FnOnce(&mut Self, T, &mut Window, &mut Context<Self>) + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(remote) = self.remotes.get_mut(&tab) else {
+            return;
+        };
+        if remote.pending.is_some() {
+            return;
+        }
+        remote.error = None;
+        let task = self.runtime.spawn(job);
+        let id = task.id();
+        remote.pending = Some(task.abort_handle());
+        cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await.unwrap_or_else(|_| Err("common.error".into()));
+            let _ = this.update_in(cx, |this, window, cx| {
+                let Some(remote) = this.remotes.get_mut(&tab) else {
+                    return;
+                };
+                if remote.pending.as_ref().map(|t| t.id()) != Some(id) {
+                    return;
+                }
+                remote.pending = None;
+                remote.browser.set_directory_loading(false, cx);
+                let failed = result.is_err();
+                match result {
+                    Ok(value) => finish(this, value, window, cx),
+                    Err(key) => {
+                        if !remote.files && matches!(key.as_str(), "terminal.authFailed" | "errors.keyPassphraseRequired")
+                            && this.page == Page::Remote(tab)
+                        {
+                            remote.secret.update(cx, |input, cx| {
+                                input.set_value("", window, cx);
+                                input.focus(window, cx);
+                            });
+                        }
+                        if remote.files && matches!(remote.phase, Phase::Ready(_)) {
+                            if remote.dir.path.is_empty() {
+                                remote.error = Some(key.clone());
+                            }
+                            this.notify_error("common.error", &key, cx);
+                        } else {
+                            remote.error = Some(key);
+                        }
+                    }
+                }
+                if let Some(remote) = this.remotes.get_mut(&tab)
+                    && remote.pending.is_none()
+                {
+                    remote.browser.finish_transfer(failed);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn connect(&mut self, tab: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(remote) = self.remotes.get_mut(&tab) else { return };
+        if !remote.files {
+            remote.ssh_reconnect = None;
+            if remote.terminal.as_ref().is_none_or(|terminal| !terminal.read(cx).is_fitted()) {
+                remote.ssh_connect_requested = true;
+                remote.error = None;
+                self.prepare_ssh_terminal(tab, window, cx);
+                cx.notify();
+                return;
+            }
+        }
+        self.connect_remote(tab, false, window, cx);
+    }
+
+    fn accept_fingerprint(&mut self, tab: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.connect_remote(tab, true, window, cx);
+    }
+
+    fn connect_remote(
+        &mut self,
+        tab: usize,
+        accept_fingerprint: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(r) = self.remotes.get_mut(&tab) else {
+            return;
+        };
+        if r.pending.is_some() {
+            return;
+        }
+        if matches!(r.phase, Phase::Ready(_))
+            || matches!(r.phase, Phase::Fingerprint(_)) != accept_fingerprint
+        {
+            return;
+        }
+        r.sftp_reconnect = None;
+        let mut server = r.profile(cx);
+        let invalid = if server.host.is_empty() {
+            Some("connection.hostRequired")
+        } else if server.port == 0 {
+            Some("forward.invalidPort")
+        } else if server.user.is_empty() {
+            Some("terminal.loginRequired")
+        } else {
+            None
+        };
+        if let Some(key) = invalid {
+            r.error = Some(key.into());
+            cx.notify();
+            return;
+        }
+        if server.auth_type_is_key()
+            && r.saved.is_none()
+            && server.private_key_path.is_none()
+            && server.private_key.is_none()
+        {
+            r.error = Some("connection.keyNotSet".into());
+            cx.notify();
+            return;
+        }
+        let secret = r.secret.read(cx).value().to_string();
+        if r.files {
+            r.sftp_started = true;
+        }
+        let mut auth = if r.files { SessionAuth::default() } else { (*r.forwarding_auth).clone() };
+        if !secret.is_empty() {
+            if server.auth_type_is_key() {
+                auth.key_passphrase = Some(secret.clone());
+            } else {
+                auth.password = Some(secret.clone());
+            }
+        }
+        let mut approved = None;
+        let challenge = match std::mem::replace(&mut r.phase, Phase::Form) {
+            Phase::Challenge(conn, prompt) => {
+                approved = r.approved_fingerprint.take();
+                Some((conn, prompt))
+            }
+            Phase::Fingerprint(value) => {
+                approved = Some(value);
+                None
+            }
+            _ => None,
+        };
+        if approved.is_some() {
+            server.fingerprint.clone_from(&approved);
+        }
+        let forwarding_auth = match &challenge {
+            Some((_, SecretPrompt::Passphrase)) => SessionAuth {
+                key_passphrase: Some(secret.clone()),
+                ..Default::default()
+            },
+            Some((_, SecretPrompt::Password { .. })) => SessionAuth {
+                password: Some(secret.clone()),
+                ..Default::default()
+            },
+            None => auth.clone(),
+        };
+        let profile = server.clone();
+        let recover = r.saved.is_some() || server.id.is_some();
+        let job = async move {
+            let handshake = async {
+                if let Some((conn, prompt)) = challenge {
+                    return match session::resume_with_secret(
+                        &conn,
+                        &server,
+                        &SessionAuth::default(),
+                        &prompt,
+                        &secret,
+                    )
+                    .await?
+                    {
+                        true => Ok(ConnectOutcome::Ready(conn)),
+                        false => Err(SshError::AuthRejected),
+                    };
+                }
+                if recover {
+                    secrets::ensure_recovered(&config::load()).await;
+                }
+                session::connect(&server, &auth).await
+            };
+            tokio::time::timeout(Duration::from_secs(45), handshake)
+                .await
+                .map_err(|_| "common.tcpTimeout".to_owned())?
+                .map_err(|e| match e {
+                    SshError::AuthRejected => "terminal.authFailed".into(),
+                    SshError::PrivateKey(e)
+                        if matches!(e.failure, yassh_gpui::keys::PrivateKeyFailure::Passphrase) =>
+                    {
+                        "errors.keyPassphraseRequired".into()
+                    }
+                    SshError::PrivateKey(e) => e.localized(),
+                    SshError::VaultLocked => "errors.vaultLocked".into(),
+                    SshError::Localized(message) => message,
+                    SshError::Io(error) => {
+                        yassh_gpui::i18n::t("errors.socketError", &[("message", &error.to_string())])
+                    }
+                    _ => "common.networkError".into(),
+                })
+        };
+        self.request(
+            tab,
+            job,
+            move |this, outcome, window, cx| {
+                let r = this.remotes.get_mut(&tab).unwrap();
+                if !matches!(outcome, ConnectOutcome::NeedsFingerprint { .. }) {
+                    r.secret.update(cx, |s, cx| {
+                        s.set_value("", window, cx);
+                        s.set_masked(true, window, cx);
+                    });
+                }
+                r.phase = match outcome {
+                    ConnectOutcome::NeedsFingerprint { fingerprint } => {
+                        Phase::Fingerprint(fingerprint)
+                    }
+                    ConnectOutcome::NeedsSecret { connection, prompt } => {
+                        Phase::Challenge(connection, prompt)
+                    }
+                    ConnectOutcome::Ready(conn) => Phase::Ready(conn),
+                };
+                if !matches!(r.phase, Phase::Ready(_)) {
+                    if matches!(r.phase, Phase::Challenge(..)) {
+                        r.approved_fingerprint = approved;
+                    }
+                    if this.page == Page::Remote(tab) {
+                        this.focus_remote_tab(tab, window, cx);
+                    }
+                    return;
+                }
+                r.forwarding_auth = Arc::new(forwarding_auth);
+                let browse = r.files;
+                let previous = r.saved.clone().or_else(|| r.draft.original.clone());
+                let is_new = r.saved.is_none() && r.draft.favorite;
+                let path = profile.sftp_default_directory.clone().unwrap_or_default();
+                let initial_commands = profile.initial_commands.clone();
+                let result = this.save_connected_profile(profile, previous, approved, is_new, cx);
+                if browse {
+                    this.browse(tab, path, window, cx);
+                } else {
+                    this.start_remote_shell(tab, initial_commands, window, cx);
+                }
+                let remote = this.remotes.get_mut(&tab).unwrap();
+                match result {
+                    Ok(Some(saved)) => remote.saved = Some(saved),
+                    Ok(None) => {}
+                    Err(key) => remote.error = Some(key.into()),
+                }
+            },
+            window,
+            cx,
+        );
+    }
+
+    fn save_connected_profile(
+        &mut self,
+        mut profile: SshConfig,
+        previous: Option<SshConfig>,
+        approved: Option<String>,
+        is_new: bool,
+        cx: &mut Context<Self>,
+    ) -> Result<Option<SshConfig>, &'static str> {
+        if !is_new && (approved.is_none() || previous.is_none()) {
+            return Ok(None);
+        }
+        if previous.as_ref().is_some_and(|previous| {
+            !self.config.favorites.iter().any(|server| catalog::same_server(server, previous))
+        }) {
+            self.home_state.notice = Some("gpui.catalogConflict");
+            self.notify_error("common.error", "gpui.catalogConflict", cx);
+            return Err("gpui.catalogConflict");
+        }
+        let saved = if is_new {
+            if profile.id.is_none() {
+                profile.id = Some(yassh_gpui::paths::new_uuid());
+            }
+            self.edit_catalog(|config| Remote::store_profile(config, previous.as_ref(), profile.clone()), cx)
+        } else {
+            let previous = previous.unwrap();
+            self.edit_catalog(|config| {
+                if let Some(server) = config.favorites.iter_mut().find(|server| catalog::same_server(server, &previous)) {
+                    server.fingerprint = approved;
+                    profile = server.clone();
+                }
+            }, cx)
+        };
+        if saved {
+            Ok(Some(profile))
+        } else {
+            Err(self.home_state.notice.unwrap_or("gpui.catalogSaveError"))
+        }
+    }
+
+    fn browse(&mut self, tab: usize, path: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(r) = self.remotes.get_mut(&tab) else {
+            return;
+        };
+        let Phase::Ready(conn) = &r.phase else { return };
+        if r.pending.is_some() || r.browser.dialog.is_some() {
+            return;
+        }
+        r.browser.dismiss_menu();
+        r.browser.clear_selection();
+        if r.files && !r.dir.path.is_empty() && self.page == Page::Remote(tab) {
+            r.browser.focus_list(window, cx);
+        }
+        r.browser.set_directory_loading(true, cx);
+        let conn = conn.clone();
+        self.request(
+            tab,
+            async move {
+                tokio::time::timeout(Duration::from_secs(45), async {
+                    let sftp = subsystem::open_subsystem(&conn)
+                        .await
+                        .map_err(|error| {
+                            yassh_gpui::i18n::t("errors.sftpOpenError", &[("message", &error.to_string())])
+                        })?;
+                    let path = files::realpath(&sftp, if path.is_empty() { "." } else { &path })
+                        .await
+                        .map_err(|message| yassh_gpui::i18n::t("errors.readdirError", &[("message", &message)]))?;
+                    let entries = files::readdir(&sftp, &path).await?;
+                    Ok(Directory { path, entries: entries.into() })
+                })
+                .await
+                .map_err(|_| "common.tcpTimeout".to_owned())?
+            },
+            move |this, dir, window, cx| {
+                let remote = this.remotes.get_mut(&tab).unwrap();
+                let opened = remote.dir.path.is_empty();
+                if remote.dir.path != dir.path {
+                    remote.browser.reset_scroll();
+                }
+                remote.dir = dir;
+                if opened && this.page == Page::Remote(tab) {
+                    remote.focus_sftp_content(window, cx);
+                }
+                if opened && let Phase::Ready(connection) = &remote.phase {
+                    let connection = connection.clone();
+                    this.watch_sftp_connection(tab, connection, window, cx);
+                }
+            },
+            window,
+            cx,
+        );
+    }
+}
+
+impl Remote {
+    pub(crate) fn is_sftp_tab(&self) -> bool {
+        self.files
+    }
+
+    pub fn title(&self, client: &Client, cx: &App) -> String {
+        if self.saved.is_none() && self.terminal.is_none() && matches!(self.phase, Phase::Form) {
+            if let Some(server) = &self.draft.original {
+                return client.t("tabs.editConnection").replace(
+                    "{name}",
+                    if server.name.is_empty() {
+                        &server.host
+                    } else {
+                        &server.name
+                    },
+                );
+            }
+            return client.t("tabs.connection");
+        }
+        let label = self.saved.as_ref().map_or_else(
+            || {
+                let host = self.host.read(cx).value();
+                let label = self.draft.name.read(cx).value();
+                if !label.trim().is_empty() {
+                    return label.to_string();
+                }
+                if host.is_empty() {
+                    client.t("gpui.quick")
+                } else {
+                    host.to_string()
+                }
+            },
+            |s| {
+                if s.name.is_empty() {
+                    s.host.clone()
+                } else {
+                    s.name.clone()
+                }
+            },
+        );
+        if self.files {
+            client.t("tabs.sftp").replace("{name}", &label)
+        } else {
+            label
+        }
+    }
+
+    pub fn view(&self, c: &Client, window: &Window, cx: &Context<Client>) -> Div {
+        if self.files && let Phase::Fingerprint(value) = &self.phase {
+            return self.host_fingerprint(c, value, cx);
+        }
+        if self.files && (self.sftp_started || self.saved.is_some()) {
+            return self.file_browser(c, window, cx);
+        }
+        if self.saved.is_none() && self.terminal.is_none() && matches!(self.phase, Phase::Form) {
+            return self.connection_view(c, window, cx);
+        }
+        self.ssh_view(c, window, cx)
+    }
+}

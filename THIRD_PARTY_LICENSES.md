@@ -4,19 +4,14 @@ YetAnotherSSHClient uses the following third-party software.
 
 ## Runtime dependencies
 
-### Frontend
+### Native UI
 
-| Component                     | License          |
-|-------------------------------|------------------|
-| Tauri                         | Apache-2.0 / MIT |
-| Tauri API (`@tauri-apps/api`) | Apache-2.0 / MIT |
-| Svelte                        | MIT              |
-| xterm.js (`@xterm/xterm`)     | MIT              |
-| xterm Fit Addon               | MIT              |
-| xterm Clipboard Addon         | MIT              |
-| xterm Web Links Addon         | MIT              |
-| xterm WebGL Addon             | MIT              |
-| Lucide Svelte (@lucide/svelte)                  | ISC              |
+| Component | License |
+|---|---|
+| GPUI, GPUI Component | Apache-2.0 |
+| alacritty_terminal | Apache-2.0 |
+| gpui-updater-core | MIT / Apache-2.0 |
+| Lucide icons | [ISC / MIT](src-gpui/assets/LICENSE-Lucide) |
 
 ### Backend (Rust)
 
@@ -46,36 +41,13 @@ YetAnotherSSHClient uses the following third-party software.
 | png                        | Apache-2.0       |
 | windows-sys                | Apache-2.0 / MIT |
 
-### Tauri plugins
+## Build tools
 
-| Component                      | License          |
-|--------------------------------|------------------|
-| tauri-plugin-updater           | Apache-2.0 / MIT |
-| tauri-plugin-dialog            | Apache-2.0 / MIT |
-| tauri-plugin-opener            | Apache-2.0 / MIT |
-| tauri-plugin-clipboard-manager | Apache-2.0 / MIT |
-| tauri-plugin-single-instance   | Apache-2.0 / MIT |
-
-## Build tools and development dependencies
-
-| Component                   | License          |
-|-----------------------------|------------------|
-| TypeScript                  | Apache-2.0       |
-| typescript-eslint           | Apache-2.0       |
-| Vite                        | MIT              |
-| `@sveltejs/vite-plugin-svelte`      | MIT              |
-| ESLint                      | MIT              |
-| `@eslint/js`                | MIT              |
-| eslint-plugin-svelte        | MIT              |
-| svelte-check                | MIT              |
-| globals                     | MIT              |
-| zod                         | MIT              |
-| MCP SDK                     | MIT              |
-| `@tauri-apps/cli`           | Apache-2.0 / MIT |
-| `@types/node`               | MIT              |
-| tauri-build                 | Apache-2.0 / MIT |
-| rand (tests only)           | Apache-2.0 / MIT |
-| rsa (tests only)            | Apache-2.0 / MIT |
+| Component | License |
+|---|---|
+| minisign | MIT |
+| rand (tests only) | Apache-2.0 / MIT |
+| rsa (tests only) | Apache-2.0 / MIT |
 
 ## Fonts
 
