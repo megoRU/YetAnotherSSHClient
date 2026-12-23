@@ -136,6 +136,10 @@ impl SettingsState {
         }
     }
 
+    pub(super) fn has_available_update(&self) -> bool {
+        self.release_info.is_some()
+    }
+
     pub(super) fn can_close(&self) -> bool {
         !self.backup_busy
             && self.new_recovery_key.is_none()
@@ -543,7 +547,7 @@ impl Client {
                             .child(self.t(&s.title)),
                     )
                     .when(
-                        (s.id == "about" && self.settings_state.release_info.is_some())
+                        (s.id == "about" && self.settings_state.has_available_update())
                             || (s.id == "mcp" && self.config.mcp_enabled)
                             || (s.id == "openai-tunnel"
                                 && self

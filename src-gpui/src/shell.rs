@@ -47,6 +47,20 @@ impl Client {
                     button
                         .hover(move |d| d.bg(rgb(hover)))
                         .when(page == Some(self.page), |d| d.bg(rgb(hover)))
+                        .when(
+                            id == "settings" && self.settings_state.has_available_update(),
+                            |d| {
+                                d.relative().child(
+                                    div()
+                                        .absolute()
+                                        .top(px(2.))
+                                        .right(px(2.))
+                                        .size(px(8.))
+                                        .rounded_full()
+                                        .bg(rgb(0xefc55a)),
+                                )
+                            },
+                        )
                         .when(page.is_none(), |button| {
                             let title = self.t("localTerminal.title");
                             button.tooltip(move |window, cx| {
