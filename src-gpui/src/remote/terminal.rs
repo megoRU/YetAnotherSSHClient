@@ -70,11 +70,9 @@ impl Geometry {
             rows: ((bounds.size.height / cell.height).floor() as u16).max(1),
         };
         if source == Source::Ssh {
-            // Остаток высоты меньше строки оставляем над сеткой, чтобы нижний
-            // отступ не увеличивался, когда смещение прокрутки возвращается к нулю.
-            let height = (cell.height * f32::from(grid.rows)).min(bounds.size.height);
-            bounds.origin.y += bounds.size.height - height;
-            bounds.size.height = height;
+            // Сетка начинается у верхнего отступа. Маска прокрутки и полоса
+            // прокрутки охватывают только целые строки.
+            bounds.size.height = (cell.height * f32::from(grid.rows)).min(bounds.size.height);
         }
         bounds.origin = bounds.origin.map(|axis| (axis * scale).round() / scale);
         Self {
@@ -492,8 +490,8 @@ impl Render for Terminal {
             .bg(rgb(theme.background))
             .pl(px(15.))
             .pr(RIGHT_PADDING)
-            .pt(px(10.))
-            .pb(px(if local { 20. } else { 15. }))
+            .pt(px(if local { 10. } else { 8. }))
+            .pb(px(if local { 20. } else { 8. }))
             .overflow_hidden()
             .when(link_tooltip.is_some(), |div| div.cursor_pointer())
             .track_focus(&self.focus)

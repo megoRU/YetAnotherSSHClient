@@ -205,15 +205,15 @@ fn run_bridge(load_config: Option<LoadConfig>) {
         .build()
         .expect("failed to start MCP runtime");
     runtime.block_on(async {
+        // GPUI supplies a config loader too. Its bridges must release the
+        // executable on GUI exit even if the agent keeps stdin open.
         #[cfg(windows)]
-        if load_config.is_none() {
-            tokio::select! {
-                biased;
-                _ = windows::wait_for_app_exit() => {}
-                _ = serve(load_config) => {}
-            }
-            return;
+        tokio::select! {
+            biased;
+            _ = windows::wait_for_app_exit() => {}
+            _ = serve(load_config) => {}
         }
+        #[cfg(not(windows))]
         serve(load_config).await;
     });
     // У агента может оставаться открытым stdin. Блокирующее чтение Tokio

@@ -27,6 +27,15 @@ Var ChildHandle
 Var InstallLock
 Var ParentHandle
 Var Ready
+Var Backup
+
+!define BACKUP_SLOTS 32
+!macro CleanupBackups
+  Delete "$INSTDIR\yassh.previous.exe"
+  ${For} $4 1 ${BACKUP_SLOTS}
+    Delete "$INSTDIR\yassh.previous.$4.exe"
+  ${Next}
+!macroend
 
 Function .onInit
   SetRegView 64
@@ -94,10 +103,19 @@ Section "YASSH Client"
   Rename "$INSTDIR\yassh.new.exe" "$INSTDIR\${APP}"
   IfErrors failed installed
 replace:
-  Delete "$INSTDIR\yassh.previous.exe"
+  ; A bridge from an older release can still be running from the last backup.
+  ; Never reuse that path for rollback while the file is in use.
+  StrCpy $Backup "$INSTDIR\yassh.previous.exe"
+  IfFileExists "$Backup" 0 backup_ready
+  ${For} $4 1 ${BACKUP_SLOTS}
+    StrCpy $Backup "$INSTDIR\yassh.previous.$4.exe"
+    IfFileExists "$Backup" 0 backup_ready
+  ${Next}
+  Goto failed
+backup_ready:
   StrCpy $3 100
 retry:
-  System::Call 'kernel32::ReplaceFileW(w "$INSTDIR\${APP}", w "$INSTDIR\yassh.new.exe", w "$INSTDIR\yassh.previous.exe", i 0, p 0, p 0) i.r0'
+  System::Call 'kernel32::ReplaceFileW(w "$INSTDIR\${APP}", w "$INSTDIR\yassh.new.exe", w "$Backup", i 0, p 0, p 0) i.r0'
   StrCmp $0 1 installed
   IfFileExists "$INSTDIR\${APP}" +2
   Goto rollback
@@ -157,7 +175,7 @@ commit:
     CreateShortcut "$SMPROGRAMS\YASSH Client.lnk" "$INSTDIR\${APP}"
     CreateShortcut "$DESKTOP\YASSH Client.lnk" "$INSTDIR\${APP}"
   ${EndIf}
-  Delete "$INSTDIR\yassh.previous.exe"
+  !insertmacro CleanupBackups
   Goto done
 rollback:
   ${If} $ChildHandle != ""
@@ -165,8 +183,8 @@ rollback:
     System::Call 'kernel32::WaitForSingleObject(p $ChildHandle, i 5000)'
   ${EndIf}
   ${If} $Existing == "1"
-    IfFileExists "$INSTDIR\yassh.previous.exe" 0 failed
-    System::Call 'kernel32::MoveFileExW(w "$INSTDIR\yassh.previous.exe", w "$INSTDIR\${APP}", i 9) i.r0'
+    IfFileExists "$Backup" 0 failed
+    System::Call 'kernel32::MoveFileExW(w "$Backup", w "$INSTDIR\${APP}", i 9) i.r0'
     StrCmp $0 1 failed
     ; Keep the backup for manual recovery if another process locked the destination.
     SetErrorLevel 1
@@ -195,7 +213,7 @@ Section "Uninstall"
     SetRegView 32
   ${EndIf}
   Delete "$INSTDIR\${APP}"
-  Delete "$INSTDIR\yassh.previous.exe"
+  !insertmacro CleanupBackups
   Delete "$INSTDIR\uninstall.exe"
   Delete "$SMPROGRAMS\YASSH Client.lnk"
   Delete "$DESKTOP\YASSH Client.lnk"
