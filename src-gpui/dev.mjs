@@ -32,6 +32,10 @@ export async function gpui(command, args) {
   const cwd = fileURLToPath(new URL("./", import.meta.url));
   if (process.platform === "win32") env.AWS_LC_SYS_PREBUILT_NASM ??= "1";
   if (command === "run" && args[0] === "--hmr") {
+    // dx invokes rustc from dependency directories as well as the project.
+    // Ignore their rust-toolchain.toml files and never download a toolchain.
+    env.RUSTUP_AUTO_INSTALL = "0";
+    if (process.platform === "win32") env.RUSTUP_TOOLCHAIN = "stable";
     const hmrArgs = args.slice(1);
     const commandArgs = [
       "serve", "--desktop", "--bin", "yassh-client", "--hot-patch", "--features", "hot-reload",
@@ -55,7 +59,7 @@ export async function gpui(command, args) {
     // rustc >= 1.100, причём dx вызывает его напрямую при сборке патча.
     // Подменяем только cargo в PATH дочернего процесса, оставляя единый rustc.
     const cargo = execFileSync("rustup", ["which", "--toolchain", "1.99.0", "cargo"],
-      { encoding: "utf8" }).trim();
+      { cwd, env, encoding: "utf8" }).trim();
     // Windows сначала ищет cargo.exe рядом с dx.exe (обычно в .cargo/bin).
     const dx = process.env.PATH.split(delimiter)
       .filter(isAbsolute)

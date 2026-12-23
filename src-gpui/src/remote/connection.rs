@@ -32,6 +32,10 @@ impl Client {
     }
 
     pub fn edit_connection(&mut self, s: SshConfig, w: &mut Window, cx: &mut Context<Self>) {
+        if s.s3.is_some() {
+            self.open_s3(Some(s), true, w, cx);
+            return;
+        }
         let tab = self.next_tab;
         self.open_remote(None, false, w, cx);
         let remote = self.remotes.get_mut(&tab).unwrap();
@@ -451,7 +455,7 @@ impl Remote {
                         }
                         if original.as_ref().is_some_and(|original| !this.config.favorites.iter().any(|server| catalog::same_server(server, original))) {
                             this.remotes.get_mut(&tab).unwrap().error = Some("gpui.catalogConflict".into());
-                            cx.notify();
+                            this.notify_error("common.error", "gpui.catalogConflict", cx);
                             return;
                         }
                         if this.edit_catalog(|config| Self::store_profile(config, original.as_ref(), server), cx) {

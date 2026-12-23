@@ -1,8 +1,13 @@
 use super::*;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
+use tokio::sync::oneshot;
 use yassh_gpui::{
     paths,
-    sftp::transfer::{self, Direction, TransferContext},
+    sftp::{
+        progress::{AggregateState, ProgressBatcher},
+        transfer::{self, Direction, TransferContext},
+    },
 };
 
 #[derive(Clone)]
@@ -10,9 +15,10 @@ pub(super) enum FileAction {
     CreateDirectory,
     Rename(String),
     Permissions { name: String, mode: u32 },
-    Delete { name: String, directory: bool },
+    Delete(Vec<(String, bool)>),
     Upload,
     Download { name: String, directory: bool },
+    DownloadSelected(Vec<(String, bool)>),
 }
 
 pub(super) enum FileDialog {
@@ -21,11 +27,20 @@ pub(super) enum FileDialog {
         input: Entity<InputState>,
     },
     Delete {
-        name: String,
-        path: String,
-        directory: bool,
+        entries: Vec<(String, String, bool)>,
         focus: FocusHandle,
     },
+    Overwrite {
+        entries: Vec<UploadConflict>,
+        focus: FocusHandle,
+        decision: oneshot::Sender<Vec<bool>>,
+    },
+}
+
+pub(super) struct UploadConflict {
+    pub path: String,
+    pub directory: bool,
+    pub selected: bool,
 }
 
 fn remote_path(parent: &str, name: &str) -> Result<String, String> {
@@ -65,6 +80,20 @@ impl Drop for DownloadTemp {
 }
 
 impl Client {
+    pub(super) fn drop_external_files(
+        &mut self,
+        tab: usize,
+        target: &str,
+        paths: &ExternalPaths,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.page != Page::Remote(tab) || !self.accepts_external_file_drop() {
+            return;
+        }
+        self.upload_files(tab, target.to_owned(), paths.paths().to_vec(), w, cx);
+    }
+
     pub(super) fn set_sftp_directory(
         &mut self,
         tab: usize,
@@ -157,20 +186,22 @@ impl Client {
                     input: field,
                 });
             }
-            FileAction::Delete { name, directory } => {
-                let Ok(path) = remote_path(&parent, &name) else {
+            FileAction::Delete(items) => {
+                let entries: Result<Vec<_>, _> = items
+                    .into_iter()
+                    .map(|(name, directory)| {
+                        Ok::<_, String>((name.clone(), remote_path(&parent, &name)?, directory))
+                    })
+                    .collect();
+                let Ok(entries) = entries else { return };
+                if entries.is_empty() {
                     return;
-                };
+                }
                 let focus = cx.focus_handle();
                 focus.focus(w, cx);
                 let remote = self.remotes.get_mut(&tab).unwrap();
                 remote.error = None;
-                remote.browser.dialog = Some(FileDialog::Delete {
-                    name,
-                    path,
-                    directory,
-                    focus,
-                });
+                remote.browser.dialog = Some(FileDialog::Delete { entries, focus });
             }
             FileAction::Upload => {
                 let picker = cx.prompt_for_paths(PathPromptOptions {
@@ -193,9 +224,7 @@ impl Client {
                     return;
                 };
                 if utils::validate_local_filename(&name).is_err() {
-                    self.remotes.get_mut(&tab).unwrap().error =
-                        Some("errors.invalidRemoteFilename".into());
-                    cx.notify();
+                    self.notify_error("common.error", "errors.invalidRemoteFilename", cx);
                     return;
                 }
                 let Some(home) = paths::home_dir() else {
@@ -205,8 +234,49 @@ impl Client {
                 cx.spawn_in(w, async move |view, cx| {
                     if let Ok(Ok(Some(path))) = picker.await {
                         let _ = view.update_in(cx, |this, w, cx| {
-                            this.download_file(tab, remote, path, name, directory, w, cx);
+                            this.download_files(
+                                tab,
+                                vec![Download {
+                                    remote,
+                                    path,
+                                    name,
+                                    directory,
+                                    overwrite: true,
+                                }],
+                                w,
+                                cx,
+                            );
                         });
+                    }
+                })
+                .detach();
+            }
+            FileAction::DownloadSelected(entries) => {
+                let picker = cx.prompt_for_paths(PathPromptOptions {
+                    files: false,
+                    directories: true,
+                    multiple: false,
+                    prompt: Some(self.t("sftp.download").into()),
+                });
+                cx.spawn_in(w, async move |view, cx| {
+                    if let Ok(Ok(Some(paths))) = picker.await
+                        && let Some(path) = paths.first()
+                    {
+                        let files = entries
+                            .into_iter()
+                            .filter_map(|(name, directory)| {
+                                utils::validate_local_filename(&name).ok()?;
+                                Some(Download {
+                                    remote: remote_path(&parent, &name).ok()?,
+                                    path: path.join(&name),
+                                    name,
+                                    directory,
+                                    overwrite: false,
+                                })
+                            })
+                            .collect();
+                        let _ = view
+                            .update_in(cx, |this, w, cx| this.download_files(tab, files, w, cx));
                     }
                 })
                 .detach();
@@ -289,18 +359,23 @@ impl Client {
         let Some(remote) = self.remotes.get(&tab) else {
             return;
         };
-        let Some(FileDialog::Delete {
-            path, directory, ..
-        }) = &remote.browser.dialog
-        else {
+        let Some(FileDialog::Delete { entries, .. }) = &remote.browser.dialog else {
             return;
         };
-        let (path, directory) = (path.clone(), *directory);
+        let entries = entries.clone();
         self.mutate_files(
             tab,
             remote.dir.path.clone(),
             true,
-            move |sftp| async move { files::remove(&sftp, &path, directory).await },
+            move |sftp| async move {
+                let mut first_error = None;
+                for (_, path, directory) in entries {
+                    if let Err(error) = files::remove(&sftp, &path, directory).await {
+                        first_error.get_or_insert(error);
+                    }
+                }
+                first_error.map_or(Ok(()), Err)
+            },
             w,
             cx,
         );
@@ -338,42 +413,51 @@ impl Client {
             },
             move |this, (parent, result, entries), w, cx| {
                 let remote = this.remotes.get_mut(&tab).unwrap();
+                if matches!(remote.browser.dialog, Some(FileDialog::Overwrite { .. })) {
+                    remote.browser.dialog = None;
+                    if this.page == Page::Remote(tab) {
+                        remote.focus_sftp_content(w, cx);
+                    }
+                }
+                let mut listing_error = None;
                 if remote.dir.path == parent {
                     match entries {
                         Ok(entries) => {
-                            remote.dir.entries = entries;
+                            if result.is_err()
+                                && let Some(FileDialog::Delete {
+                                    entries: targets, ..
+                                }) = &mut remote.browser.dialog
+                            {
+                                targets.retain(|(name, _, _)| {
+                                    entries.iter().any(|entry| &entry.filename == name)
+                                });
+                                if targets.is_empty() {
+                                    remote.browser.dialog = None;
+                                }
+                            }
+                            remote.dir.entries = entries.into();
                             remote.browser.clear_selection();
                         }
-                        Err(error) => remote.error = Some(error),
+                        Err(error) => listing_error = Some(error),
                     }
                 }
                 if let Err(error) = result {
                     remote.browser.finish_transfer(true);
-                    remote.error = Some(error);
+                    this.notify_error("common.error", &error, cx);
+                    return;
                 } else if close_dialog && remote.browser.dialog.is_some() {
                     remote.browser.dialog = None;
                     if this.page == Page::Remote(tab) {
                         remote.focus_sftp_content(w, cx);
                     }
                 }
+                if let Some(error) = listing_error {
+                    this.notify_error("common.error", &error, cx);
+                }
             },
             w,
             cx,
         );
-    }
-
-    fn transfer_context(&self, tab: usize, direction: Direction) -> TransferContext {
-        let app = self.services.backend.host.clone();
-        TransferContext {
-            batcher: std::sync::Arc::new(yassh_gpui::sftp::progress::ProgressBatcher::new()),
-            app,
-            transfer_id: paths::new_uuid(),
-            session_id: format!("gpui-{tab}"),
-            direction,
-            is_active: std::sync::Arc::new(|| true),
-            aggregate: None,
-            group_cleanup_paths: None,
-        }
     }
 
     fn upload_files(
@@ -387,61 +471,122 @@ impl Client {
         let Some(remote) = self.remotes.get_mut(&tab) else {
             return;
         };
-        if remote.pending.is_some() || remote.browser.dialog.is_some() || paths.is_empty() {
+        if !remote.accepts_external_file_drop() || paths.is_empty() {
             return;
         }
-        let label = paths
-            .iter()
-            .filter_map(|path| path.file_name())
-            .map(|name| name.to_string_lossy())
-            .collect::<Vec<_>>()
-            .join(", ");
-        remote.browser.transfers.push(browser::Transfer {
-            label,
-            upload: true,
-            status: browser::TransferStatus::Active,
-        });
-        let context = self.transfer_context(tab, Direction::Upload);
+        let group = browser::Transfer::new(
+            Direction::Upload,
+            paths.iter().map(|path| {
+                path.file_name()
+                    .unwrap_or(path.as_os_str())
+                    .to_string_lossy()
+                    .into_owned()
+            }),
+        );
+        remote.browser.transfers.push(group.clone());
+        self.watch_transfer(tab, &group, cx);
+        let app = self.services.backend.host.clone();
         let directory = parent.clone();
+        let cancelled = group.cancelled.clone();
+        let (show_prompt, prompt) = oneshot::channel();
         self.mutate_files(
             tab,
             parent,
             false,
             move |sftp| async move {
-                for path in paths {
-                    let name = path
-                        .file_name()
-                        .and_then(|name| name.to_str())
-                        .ok_or("errors.invalidRemoteFilename")?;
-                    let destination = remote_path(&directory, name)?;
-                    ensure_absent(&sftp, &destination).await?;
-                    let temporary = utils::temp_remote_path(&destination, &context.transfer_id);
-                    let source = path.to_str().ok_or("errors.invalidRemoteFilename")?;
-                    let result = async {
-                        transfer::put_file(&context, &sftp, source, &temporary).await?;
-                        ensure_absent(&sftp, &destination).await?;
-                        files::rename(&sftp, &temporary, &destination).await
+                let mut first_error = None;
+                let mut fresh = Vec::new();
+                let mut conflicts = Vec::new();
+                for (path, item) in paths.into_iter().zip(&group.items) {
+                    if group.cancelled.load(Ordering::Relaxed) {
+                        break;
                     }
-                    .await;
-                    if result.is_err() {
-                        let _ = sftp.remove_file(temporary).await;
+                    match prepare_upload(&sftp, &directory, path, item).await {
+                        Ok((upload, true)) => conflicts.push((upload, item)),
+                        Ok((upload, false)) => fresh.push((upload, item)),
+                        Err(error) => complete_item(item, Err(error), &mut first_error),
                     }
-                    result?;
                 }
-                Ok(())
+
+                let mut decision = None;
+                if !conflicts.is_empty() && !group.cancelled.load(Ordering::Relaxed) {
+                    let entries = conflicts
+                        .iter()
+                        .map(|(upload, _)| UploadConflict {
+                            path: upload.destination.clone(),
+                            directory: upload.directory,
+                            selected: conflicts.len() == 1,
+                        })
+                        .collect();
+                    let (submit, selection) = oneshot::channel();
+                    if show_prompt.send((entries, submit)).is_ok() {
+                        decision = Some(selection);
+                    }
+                }
+
+                for (replace, batch) in [(false, fresh), (true, conflicts)] {
+                    if batch.is_empty() || group.cancelled.load(Ordering::Relaxed) {
+                        continue;
+                    }
+                    let selection = if replace && let Some(decision) = decision.take() {
+                        decision.await.unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
+                    for (index, (upload, item)) in batch.into_iter().enumerate() {
+                        if group.cancelled.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        if replace && !selection.get(index).copied().unwrap_or(false) {
+                            item.finish(browser::TransferStatus::Cancelled);
+                            continue;
+                        }
+                        let mut context =
+                            transfer_context(&app, tab, Direction::Upload, &group, item);
+                        let result = upload_item(&mut context, &sftp, &upload, replace).await;
+                        complete_item(item, result, &mut first_error);
+                    }
+                }
+                group.finish(false);
+                first_error.map_or(Ok(()), Err)
             },
             w,
             cx,
         );
+        let request = self.remotes[&tab].pending.as_ref().map(|task| task.id());
+        cx.spawn_in(w, async move |owner, cx| {
+            if let Ok((entries, decision)) = prompt.await {
+                let _ = owner.update_in(cx, |this, w, cx| {
+                    let Some(remote) = this.remotes.get_mut(&tab) else {
+                        return;
+                    };
+                    if remote.pending.as_ref().map(|task| task.id()) != request
+                        || remote.browser.dialog.is_some()
+                        || cancelled.load(Ordering::Relaxed)
+                        || decision.is_closed()
+                    {
+                        return;
+                    }
+                    let focus = cx.focus_handle();
+                    if this.page == Page::Remote(tab) {
+                        focus.focus(w, cx);
+                    }
+                    remote.browser.dialog = Some(FileDialog::Overwrite {
+                        entries,
+                        focus,
+                        decision,
+                    });
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
     }
 
-    fn download_file(
+    fn download_files(
         &mut self,
         tab: usize,
-        path: String,
-        destination: PathBuf,
-        name: String,
-        directory: bool,
+        files: Vec<Download>,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -451,48 +596,35 @@ impl Client {
         let Phase::Ready(connection) = &remote.phase else {
             return;
         };
-        if remote.pending.is_some() || remote.browser.dialog.is_some() {
+        if remote.pending.is_some() || remote.browser.dialog.is_some() || files.is_empty() {
             return;
         }
         let connection = connection.clone();
-        remote.browser.transfers.push(browser::Transfer {
-            label: name,
-            upload: false,
-            status: browser::TransferStatus::Active,
-        });
-        let context = self.transfer_context(tab, Direction::Download);
+        let group = browser::Transfer::new(
+            Direction::Download,
+            files.iter().map(|file| file.name.clone()),
+        );
+        remote.browser.transfers.push(group.clone());
+        self.watch_transfer(tab, &group, cx);
+        let app = self.services.backend.host.clone();
         self.request(
             tab,
             async move {
                 let sftp = subsystem::open_subsystem(&connection)
                     .await
                     .map_err(|_| "errors.sftpClientNotFound".to_owned())?;
-                let parent = destination.parent().unwrap_or_else(|| Path::new("."));
-                let temporary_path = parent.join(format!(".yassh-{}.part", context.transfer_id));
-                if directory {
-                    std::fs::create_dir(&temporary_path).map_err(|error| error.to_string())?;
-                } else {
-                    std::fs::OpenOptions::new()
-                        .write(true)
-                        .create_new(true)
-                        .open(&temporary_path)
-                        .map_err(|error| error.to_string())?;
+                let mut first_error = None;
+                for (file, item) in files.into_iter().zip(&group.items) {
+                    if group.cancelled.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let mut context =
+                        transfer_context(&app, tab, Direction::Download, &group, item);
+                    let result = download_item(&mut context, &sftp, file).await;
+                    complete_item(item, result, &mut first_error);
                 }
-                let temporary = DownloadTemp {
-                    path: temporary_path,
-                    directory,
-                };
-                if directory {
-                    transfer::download_recursive(&context, &sftp, &path, &temporary.path).await?;
-                } else {
-                    let path_on_disk = temporary
-                        .path
-                        .to_str()
-                        .ok_or("errors.invalidRemoteFilename")?;
-                    transfer::get_file(&context, &sftp, &path, path_on_disk).await?;
-                }
-                std::fs::rename(&temporary.path, destination).map_err(|error| error.to_string())?;
-                Ok(())
+                group.finish(false);
+                first_error.map_or(Ok(()), Err)
             },
             |_, (), _, _| {},
             w,
@@ -501,10 +633,205 @@ impl Client {
     }
 }
 
+struct Download {
+    remote: String,
+    path: PathBuf,
+    name: String,
+    directory: bool,
+    overwrite: bool,
+}
+
+struct Upload {
+    path: PathBuf,
+    destination: String,
+    directory: bool,
+}
+
+async fn prepare_upload(
+    sftp: &russh_sftp::client::SftpSession,
+    parent: &str,
+    path: PathBuf,
+    item: &browser::TransferItem,
+) -> Result<(Upload, bool), String> {
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or("errors.invalidRemoteFilename")?;
+    let destination = remote_path(parent, name)?;
+    let metadata = tokio::fs::symlink_metadata(&path)
+        .await
+        .map_err(|error| error.to_string())?;
+    if metadata.is_file() {
+        item.set_total(metadata.len());
+    }
+    let exists = remote_path_exists(sftp, &destination).await?;
+    Ok((
+        Upload {
+            path,
+            destination,
+            directory: metadata.is_dir(),
+        },
+        exists,
+    ))
+}
+
+fn transfer_context(
+    app: &yassh_gpui::mcp_host::AppHandle,
+    tab: usize,
+    direction: Direction,
+    group: &browser::Transfer,
+    item: &browser::TransferItem,
+) -> TransferContext {
+    let update = item.clone();
+    let cancelled = group.cancelled.clone();
+    TransferContext {
+        batcher: Arc::new(ProgressBatcher::with_listener(move |progress| {
+            update.update(progress)
+        })),
+        app: app.clone(),
+        transfer_id: item.id.clone(),
+        session_id: format!("gpui-{tab}"),
+        direction,
+        is_active: Arc::new(move || !cancelled.load(Ordering::Relaxed)),
+        aggregate: None,
+        group_cleanup_paths: None,
+    }
+}
+
+fn complete_item(
+    item: &browser::TransferItem,
+    result: Result<bool, String>,
+    first_error: &mut Option<String>,
+) {
+    use browser::TransferStatus::*;
+    item.finish(match result {
+        Ok(true) => Done,
+        Ok(false) => Cancelled,
+        Err(error) => {
+            first_error.get_or_insert(error);
+            Failed
+        }
+    });
+}
+
+async fn upload_item(
+    context: &mut TransferContext,
+    sftp: &russh_sftp::client::SftpSession,
+    upload: &Upload,
+    replace: bool,
+) -> Result<bool, String> {
+    let destination = &upload.destination;
+    if !replace {
+        ensure_absent(sftp, destination).await?;
+    }
+    let temporary = utils::temp_remote_path(destination, &context.transfer_id);
+    ensure_absent(sftp, &temporary).await?;
+    if upload.directory {
+        context.aggregate = Some(AggregateState::new(
+            destination,
+            utils::local_folder_size(&upload.path).await,
+        ));
+    }
+    if !context.active() {
+        return Ok(false);
+    }
+    let result = async {
+        let outcome =
+            transfer::upload_recursive(context, sftp, &upload.path, &temporary, true).await?;
+        if !context.active() || outcome.cancelled == Some(true) {
+            return Ok(false);
+        }
+        if replace {
+            utils::promote_remote_path(sftp, &temporary, destination).await?;
+        } else {
+            ensure_absent(sftp, destination).await?;
+            if !context.active() {
+                return Ok(false);
+            }
+            files::rename(sftp, &temporary, destination).await?;
+        }
+        Ok(true)
+    }
+    .await;
+    if result != Ok(true) {
+        utils::remove_remote_path(sftp, &temporary).await;
+    }
+    result
+}
+
+async fn download_item(
+    context: &mut TransferContext,
+    sftp: &russh_sftp::client::SftpSession,
+    file: Download,
+) -> Result<bool, String> {
+    let check_destination = || {
+        if !file.overwrite && file.path.symlink_metadata().is_ok() {
+            return Err("gpui.sftpNameExists".to_owned());
+        }
+        Ok(())
+    };
+    check_destination()?;
+    let parent = file.path.parent().unwrap_or_else(|| Path::new("."));
+    let temporary_path = parent.join(format!(".yassh-{}.part", context.transfer_id));
+    if file.directory {
+        context.aggregate = Some(AggregateState::new(
+            &file.remote,
+            utils::remote_folder_size(sftp, &file.remote, 0).await,
+        ));
+    }
+    if !context.active() {
+        return Ok(false);
+    }
+    if file.directory {
+        std::fs::create_dir(&temporary_path).map_err(|error| error.to_string())?;
+    } else {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary_path)
+            .map_err(|error| error.to_string())?;
+    }
+    let temporary = DownloadTemp {
+        path: temporary_path,
+        directory: file.directory,
+    };
+    if file.directory {
+        let result =
+            transfer::download_recursive(context, sftp, &file.remote, &temporary.path).await;
+        if !context.active() {
+            return Ok(false);
+        }
+        result?;
+    } else {
+        let path_on_disk = temporary
+            .path
+            .to_str()
+            .ok_or("errors.invalidRemoteFilename")?;
+        let result = transfer::get_file(context, sftp, &file.remote, path_on_disk).await;
+        if !context.active() {
+            return Ok(false);
+        }
+        result?;
+    }
+    check_destination()?;
+    std::fs::rename(&temporary.path, file.path).map_err(|error| error.to_string())?;
+    Ok(true)
+}
+
 async fn ensure_absent(sftp: &russh_sftp::client::SftpSession, path: &str) -> Result<(), String> {
+    if remote_path_exists(sftp, path).await? {
+        return Err("gpui.sftpNameExists".into());
+    }
+    Ok(())
+}
+
+async fn remote_path_exists(
+    sftp: &russh_sftp::client::SftpSession,
+    path: &str,
+) -> Result<bool, String> {
     match sftp.symlink_metadata(path.to_owned()).await {
-        Ok(_) => Err("gpui.sftpNameExists".into()),
-        Err(error) if utils::is_no_such_file(&error.to_string()) => Ok(()),
+        Ok(_) => Ok(true),
+        Err(error) if utils::is_no_such_file(&error.to_string()) => Ok(false),
         Err(error) => Err(error.to_string()),
     }
 }

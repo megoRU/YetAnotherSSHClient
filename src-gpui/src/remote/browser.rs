@@ -3,9 +3,16 @@ use super::*;
 use gpui_base::{
     Align, ElementExt as _, InteractiveElementExt as _, Placement, Positioner, Scrollbar,
 };
-use std::{cell::Cell, rc::Rc, time::Instant};
+use std::{
+    cell::{Cell, OnceCell, RefCell},
+    collections::HashSet,
+    rc::Rc,
+    time::Instant,
+};
 
 mod overlays;
+mod transfers;
+pub(crate) use transfers::{Transfer, TransferItem, TransferStatus};
 
 const REFRESH_TURN_NS: u32 = 1_000_000_000;
 const TOOLBAR_HEIGHT: Pixels = px(54.);
@@ -25,9 +32,11 @@ pub(super) struct Browser {
     descending: bool,
     pub(super) dialog: Option<FileDialog>,
     menu: Option<Menu>,
-    selected: Option<String>,
+    selected: Rc<HashSet<String>>,
+    selection_anchor: Option<String>,
     list_focus: FocusHandle,
-    list_scroll: ScrollHandle,
+    list_scroll: UniformListScrollHandle,
+    listing: RefCell<Option<Rc<Listing>>>,
     pub(super) transfers: Vec<Transfer>,
     loading_directory: bool,
     refreshing: bool,
@@ -67,26 +76,36 @@ struct Menu {
     entry: Option<files::FileEntry>,
 }
 
-pub(super) struct Transfer {
-    pub(super) label: String,
-    pub(super) upload: bool,
-    pub(super) status: TransferStatus,
-}
-
-#[derive(PartialEq, Eq)]
-pub(super) enum TransferStatus {
-    Active,
-    Done,
-    Failed,
-}
-
 #[derive(Clone, Copy)]
-struct RefreshRotation {
+pub(crate) struct RefreshRotation {
     started_at: Instant,
     stop_at: Option<Instant>,
 }
 
 impl RefreshRotation {
+    pub(crate) fn update(rotation: &mut Option<Self>, active: bool, cx: &App) {
+        if cx.reduce_motion() {
+            *rotation = None;
+            return;
+        }
+        let now = cx.background_executor().now();
+        if active {
+            let started_at = rotation
+                .filter(|rotation| rotation.is_running(now))
+                .map_or(now, |rotation| rotation.started_at);
+            *rotation = Some(Self {
+                started_at,
+                stop_at: None,
+            });
+        } else if let Some(rotation) = rotation
+            && rotation.stop_at.is_none()
+        {
+            let position = rotation.position_in_turn(now);
+            let remaining = (REFRESH_TURN_NS - position) % REFRESH_TURN_NS;
+            rotation.stop_at = Some(now + Duration::from_nanos(u64::from(remaining)));
+        }
+    }
+
     fn is_running(self, now: Instant) -> bool {
         self.stop_at.is_none_or(|stop| now < stop)
     }
@@ -105,9 +124,11 @@ impl Browser {
             descending: false,
             dialog: None,
             menu: None,
-            selected: None,
+            selected: Rc::default(),
+            selection_anchor: None,
             list_focus: cx.focus_handle().tab_stop(true),
-            list_scroll: ScrollHandle::new(),
+            list_scroll: UniformListScrollHandle::new(),
+            listing: RefCell::default(),
             transfers: Vec::new(),
             loading_directory: false,
             refreshing: false,
@@ -162,13 +183,8 @@ impl Browser {
 
     pub(super) fn finish_transfer(&mut self, failed: bool) {
         if let Some(transfer) = self.transfers.last_mut()
-            && transfer.status == TransferStatus::Active
         {
-            transfer.status = if failed {
-                TransferStatus::Failed
-            } else {
-                TransferStatus::Done
-            };
+            transfer.finish(failed);
         }
     }
 
@@ -177,7 +193,33 @@ impl Browser {
     }
 
     pub(super) fn clear_selection(&mut self) {
-        self.selected = None;
+        self.selected = Rc::default();
+        self.selection_anchor = None;
+    }
+
+    fn select_only(&mut self, name: String) {
+        self.selected = Rc::new(HashSet::from([name.clone()]));
+        self.selection_anchor = Some(name);
+    }
+
+    fn select_row(&mut self, name: &str, modifiers: Modifiers, navigation: &[NavigationRow]) {
+        if modifiers.shift
+            && let Some(anchor) = self.selection_anchor.as_ref()
+            && let Some(start) = navigation.iter().position(|row| row.name == *anchor)
+            && let Some(end) = navigation.iter().position(|row| row.name == name)
+        {
+            Rc::make_mut(&mut self.selected).extend(
+                navigation[start.min(end)..=start.max(end)].iter().map(|row| row.name.clone()),
+            );
+        } else if modifiers.control || modifiers.platform {
+            let selected = Rc::make_mut(&mut self.selected);
+            if !selected.remove(name) {
+                selected.insert(name.to_owned());
+            }
+            self.selection_anchor = Some(name.to_owned());
+        } else {
+            self.select_only(name.to_owned());
+        }
     }
 
     pub(super) fn focus_list(&self, window: &mut Window, cx: &mut App) {
@@ -185,7 +227,7 @@ impl Browser {
     }
 
     pub(super) fn reset_scroll(&mut self) {
-        self.list_scroll = ScrollHandle::new();
+        self.list_scroll = UniformListScrollHandle::new();
     }
 
     pub(super) fn set_directory_loading(&mut self, loading: bool, cx: &App) {
@@ -199,27 +241,11 @@ impl Browser {
     }
 
     fn update_refresh_rotation(&mut self, cx: &App) {
-        if cx.reduce_motion() {
-            self.refresh_rotation = None;
-            return;
-        }
-        let now = cx.background_executor().now();
-        if self.loading_directory || self.refreshing {
-            let started_at = self
-                .refresh_rotation
-                .filter(|rotation| rotation.is_running(now))
-                .map_or(now, |rotation| rotation.started_at);
-            self.refresh_rotation = Some(RefreshRotation {
-                started_at,
-                stop_at: None,
-            });
-        } else if let Some(rotation) = &mut self.refresh_rotation
-            && rotation.stop_at.is_none()
-        {
-            let position = rotation.position_in_turn(now);
-            let remaining = (REFRESH_TURN_NS - position) % REFRESH_TURN_NS;
-            rotation.stop_at = Some(now + Duration::from_nanos(u64::from(remaining)));
-        }
+        RefreshRotation::update(
+            &mut self.refresh_rotation,
+            self.loading_directory || self.refreshing,
+            cx,
+        );
     }
 }
 
@@ -240,6 +266,42 @@ struct NavigationRow {
     index: usize,
     name: String,
     directory: Option<String>,
+}
+
+struct FileRow {
+    entry: usize,
+    folder: bool,
+    kind: String,
+    modified: OnceCell<String>,
+    valid: bool,
+    destination: Option<String>,
+}
+
+struct Listing {
+    entries: Arc<[files::FileEntry]>,
+    sort: Sort,
+    descending: bool,
+    hidden: bool,
+    language: String,
+    has_hidden: bool,
+    parent: Option<String>,
+    rows: Vec<FileRow>,
+    navigation: Vec<NavigationRow>,
+}
+
+impl Listing {
+    fn selected_deletions(&self, selected: &HashSet<String>) -> Vec<(String, bool)> {
+        self.rows
+            .iter()
+            .filter(|row| row.valid)
+            .map(|row| &self.entries[row.entry])
+            .filter(|entry| selected.contains(&entry.filename))
+            .map(|entry| {
+                let directory = entry.attrs.mode & 0o170000 == 0o040000;
+                (entry.filename.clone(), directory)
+            })
+            .collect()
+    }
 }
 
 impl Client {
@@ -281,6 +343,120 @@ impl Client {
 }
 
 impl Remote {
+    fn listing(&self, c: &Client) -> Rc<Listing> {
+        let dir = &self.dir;
+        let mut cache = self.browser.listing.borrow_mut();
+        if let Some(listing) = cache.as_ref()
+            && Arc::ptr_eq(&listing.entries, &dir.entries)
+            && listing.sort == self.browser.sort
+            && listing.descending == self.browser.descending
+            && listing.hidden == self.browser.hidden
+            && listing.language == c.config.language
+        {
+            return listing.clone();
+        }
+        let parent = dir
+            .path
+            .rsplit_once('/')
+            .filter(|_| dir.path != "/")
+            .map(|(path, _)| {
+                if path.is_empty() {
+                    "/".to_owned()
+                } else {
+                    path.to_owned()
+                }
+            });
+        let mut navigation = Vec::new();
+        if let Some(path) = &parent {
+            navigation.push(NavigationRow {
+                index: 0,
+                name: "..".into(),
+                directory: Some(path.clone()),
+            });
+        }
+        let mut entries: Vec<_> = dir
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| self.browser.hidden || !f.filename.starts_with('.'))
+            .map(|(index, f)| {
+                let attrs = f.target_attrs.unwrap_or(f.attrs);
+                let folder = attrs.mode & 0o170000 == 0o040000;
+                let kind = if folder {
+                    c.t("sftp.folder")
+                } else if f.attrs.mode & 0o170000 == 0o120000 {
+                    c.t("sftp.link")
+                } else if let Some((_, ext)) = f.filename.rsplit_once('.')
+                    && ext.len() <= 4
+                {
+                    ext.to_uppercase()
+                } else {
+                    c.t("sftp.file")
+                };
+                (
+                    f,
+                    folder,
+                    kind,
+                    attrs.size,
+                    f.filename.to_lowercase(),
+                    index,
+                )
+            })
+            .collect();
+        entries.sort_by(|a, b| {
+            b.1.cmp(&a.1).then_with(|| {
+                let order = match self.browser.sort {
+                    Sort::Name => a.4.cmp(&b.4),
+                    Sort::Type => a.2.cmp(&b.2),
+                    Sort::Size => a.3.cmp(&b.3),
+                    Sort::Modified => a.0.attrs.mtime.cmp(&b.0.attrs.mtime),
+                };
+                if self.browser.descending {
+                    order.reverse()
+                } else {
+                    order
+                }
+            })
+        });
+
+        let first_entry = navigation.len();
+        let mut rows = Vec::with_capacity(entries.len());
+        for (index, (f, folder, kind, _, _, entry)) in entries.into_iter().enumerate() {
+            let valid_component =
+                !matches!(f.filename.as_str(), "." | "..") && !f.filename.contains(['/', '\0']);
+            let destination = (folder && valid_component)
+                .then(|| utils::normalize_remote_path(&format!("{}/{}", dir.path, f.filename)));
+            if valid_component {
+                navigation.push(NavigationRow {
+                    index: first_entry + index,
+                    name: f.filename.clone(),
+                    directory: destination.clone(),
+                });
+            }
+            rows.push(FileRow {
+                entry,
+                folder,
+                kind,
+                modified: OnceCell::new(),
+                valid: valid_component,
+                destination,
+            });
+        }
+        let listing = Rc::new(Listing {
+            entries: dir.entries.clone(),
+            sort: self.browser.sort,
+            descending: self.browser.descending,
+            hidden: self.browser.hidden,
+            language: c.config.language.clone(),
+            has_hidden: dir.entries.iter().any(|e| e.filename.starts_with('.')),
+            parent,
+            rows,
+            navigation,
+        });
+        *cache = Some(listing.clone());
+        listing
+    }
+
     pub(super) fn file_browser(&self, c: &Client, window: &Window, cx: &Context<Client>) -> Div {
         let tab = self.tab;
         let dir = &self.dir;
@@ -290,7 +466,8 @@ impl Remote {
         let can_navigate = connected && self.pending.is_none() && self.browser.dialog.is_none();
         let editable = show_files && can_navigate;
         let hover = p.hover;
-        let has_hidden = dir.entries.iter().any(|e| e.filename.starts_with('.'));
+        let listing = self.listing(c);
+        let has_hidden = listing.has_hidden;
         let active =
             show_files && self.profile(cx).sftp_default_directory.as_ref() == Some(&dir.path);
         let updating = self.browser.loading_directory || self.browser.refreshing;
@@ -409,19 +586,14 @@ impl Remote {
             ))
             .child(HiddenFilesButton {
                 button: with_tooltip(
-                    center()
-                        .id("hidden")
-                        .size(px(30.))
-                        .rounded(px(9.))
-                        .cursor_pointer(),
+                    button("hidden"),
                     ToolbarTooltip::Hidden,
                     Some(Client::toggle_sftp_hidden),
                 ),
                 shown: self.browser.hidden,
                 has_hidden,
                 accent: p.accent,
-                border: p.border,
-                foreground: p.muted,
+                background: p.hover,
             })
             .child(
                 button("refresh")
@@ -498,38 +670,131 @@ impl Remote {
                     })),
             );
         }
-        let line = |name: String, folder: bool| {
-            row()
-                .h(px(40.))
-                .flex_none()
-                .border_b_1()
-                .border_color(rgba(p.border))
-                .child(center().w(px(39.)).child(if folder {
-                    icon("folder", 18.).text_color(rgb(0xf59e0b))
-                } else {
-                    icon("file", 18.).text_color(rgb(p.muted))
-                }))
-                .child(cell(0.).child(name))
-        };
-        let select_row = |name: String, destination: Option<String>| {
-            cx.listener(move |this, event: &ClickEvent, w, cx| {
-                cx.stop_propagation();
-                let browser = &mut this.remotes.get_mut(&tab).unwrap().browser;
-                browser.focus_list(w, cx);
-                let open = event.click_count() == 2 && browser.selected.as_ref() == Some(&name);
-                browser.selected = Some(name.clone());
-                cx.notify();
-                if open && let Some(path) = &destination {
-                    this.browse(tab, path.clone(), w, cx);
-                }
-            })
-        };
-        let mut list = column()
+        let (border, muted) = (p.border, p.muted);
+        let drop_highlight = p.accent;
+        let selected = self.browser.selected.clone();
+        let first_entry = usize::from(listing.parent.is_some());
+        let count = first_entry + listing.rows.len();
+        let visible = listing.clone();
+        let render_items = cx.processor(move |_, range: std::ops::Range<usize>, _, cx| {
+            let line = |name: String, folder: bool| {
+                row()
+                    .w_full()
+                    .h(px(40.))
+                    .flex_none()
+                    .border_b_1()
+                    .border_color(rgba(border))
+                    .child(center().w(px(39.)).child(if folder {
+                        icon("folder", 18.).text_color(rgb(0xf59e0b))
+                    } else {
+                        icon("file", 18.).text_color(rgb(muted))
+                    }))
+                    .child(cell(0.).child(name))
+            };
+            let select_row = |name: String, destination: Option<String>| {
+                let listing = visible.clone();
+                cx.listener(move |this, event: &ClickEvent, w, cx| {
+                    cx.stop_propagation();
+                    let browser = &mut this.remotes.get_mut(&tab).unwrap().browser;
+                    browser.focus_list(w, cx);
+                    let modifiers = event.modifiers();
+                    let open = event.click_count() == 2
+                        && !modifiers.shift && !modifiers.control && !modifiers.platform
+                        && browser.selected.len() == 1 && browser.selected.contains(&name);
+                    browser.select_row(&name, modifiers, &listing.navigation);
+                    cx.notify();
+                    if open && let Some(path) = &destination {
+                        this.browse(tab, path.clone(), w, cx);
+                    }
+                })
+            };
+
+            range
+                .map(|index| {
+                    if index < first_entry {
+                        return line("..".into(), true)
+                            .id(("sftp-parent", tab))
+                            .font_weight(FontWeight::BOLD)
+                            .cursor_pointer()
+                            .when(selected.contains(".."), |d| d.bg(rgb(hover)))
+                            .hover(move |d| d.bg(rgb(hover)))
+                            .on_click(select_row("..".into(), visible.parent.clone()))
+                            .into_any_element();
+                    }
+                    let row = &visible.rows[index - first_entry];
+                    let f = &visible.entries[row.entry];
+                    let folder = row.folder;
+                    let valid_component = row.valid;
+                    let selected = selected.contains(&f.filename);
+                    let modified = row.modified.get_or_init(|| {
+                        chrono::DateTime::from_timestamp(i64::from(f.attrs.mtime), 0)
+                            .map(|d| {
+                                d.with_timezone(&chrono::Local)
+                                    .format("%d.%m.%Y %H:%M")
+                                    .to_string()
+                            })
+                            .unwrap_or_default()
+                    });
+
+                    line(f.filename.clone(), folder)
+                        .id(SharedString::from(f.filename.clone()))
+                        .when(selected, |d| d.bg(rgb(hover)))
+                        .hover(move |d| d.bg(rgb(hover)))
+                        .child(cell(100.).text_color(rgb(muted)).child(row.kind.clone()))
+                        .child(cell(140.).text_color(rgb(muted)).child(if folder {
+                            "--".into()
+                        } else {
+                            size_label(f.target_attrs.unwrap_or(f.attrs).size)
+                        }))
+                        .child(cell(180.).text_color(rgb(muted)).child(modified.clone()))
+                        .when_some(row.destination.clone().filter(|_| editable), |d, path| {
+                            d.drag_over::<ExternalPaths>(move |d, _, _, _| {
+                                d.bg(Hsla::from(rgb(drop_highlight)).opacity(0.18))
+                            })
+                            .on_drop(cx.listener(move |this, paths: &ExternalPaths, w, cx| {
+                                this.drop_external_files(tab, &path, paths, w, cx);
+                            }))
+                        })
+                        .when(editable && valid_component, |d| {
+                            let entry = f.clone();
+                            d.on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(move |this, e: &MouseDownEvent, w, cx| {
+                                    cx.stop_propagation();
+                                    let browser = &mut this.remotes.get_mut(&tab).unwrap().browser;
+                                    browser.focus_list(w, cx);
+                                    if !browser.selected.contains(&entry.filename) {
+                                        browser.select_only(entry.filename.clone());
+                                    }
+                                    browser.menu = Some(Menu {
+                                        position: e.position,
+                                        entry: Some(entry.clone()),
+                                    });
+                                    cx.notify();
+                                }),
+                            )
+                        })
+                        .when(valid_component, |d| {
+                            d.cursor_pointer()
+                                .on_click(select_row(f.filename.clone(), row.destination.clone()))
+                        })
+                        .into_any_element()
+                })
+                .collect::<Vec<_>>()
+        });
+        let empty = listing.rows.is_empty() && !dir.path.is_empty() && self.pending.is_none();
+        let list = column()
             .flex_1()
             .min_h_0()
             .pr(Scrollbar::width())
             .id(("entries", tab))
             .track_focus(&self.browser.list_focus)
+            .when(editable, |d| {
+                let path = dir.path.clone();
+                d.on_drop(cx.listener(move |this, paths: &ExternalPaths, w, cx| {
+                    this.drop_external_files(tab, &path, paths, w, cx);
+                }))
+            })
             .on_click(cx.listener(move |this, _, w, cx| {
                 let browser = &mut this.remotes.get_mut(&tab).unwrap().browser;
                 browser.focus_list(w, cx);
@@ -550,136 +815,26 @@ impl Remote {
                     }),
                 )
             })
-            .overflow_y_scroll()
-            .lock_scroll_axis()
-            .track_scroll(&self.browser.list_scroll);
-        let mut navigation = Vec::new();
-        if let Some((parent, _)) = dir.path.rsplit_once('/')
-            && dir.path != "/"
-        {
-            let destination = if parent.is_empty() {
-                "/".into()
-            } else {
-                parent.to_owned()
-            };
-            navigation.push(NavigationRow {
-                index: 0,
-                name: "..".into(),
-                directory: Some(destination.clone()),
+            .child(
+                uniform_list(("sftp-rows", tab), count, render_items)
+                    .track_scroll(&self.browser.list_scroll)
+                    .id(("sftp-rows", tab))
+                    .lock_scroll_axis()
+                    .w_full()
+                    .min_h_0()
+                    .when(!empty, |d| d.flex_1())
+                    .when(empty, |d| d.h(px(40. * count as f32))),
+            )
+            .when(empty, |d| {
+                d.child(
+                    center()
+                        .py(px(24.))
+                        .text_color(rgb(muted))
+                        .child(c.t("sftp.empty")),
+                )
             });
-            list = list.child(
-                line("..".into(), true)
-                    .id(("sftp-parent", tab))
-                    .font_weight(FontWeight::BOLD)
-                    .cursor_pointer()
-                    .when(self.browser.selected.as_deref() == Some(".."), |d| {
-                        d.bg(rgb(hover))
-                    })
-                    .hover(move |d| d.bg(rgb(hover)))
-                    .on_click(select_row("..".into(), Some(destination))),
-            );
-        }
-        let mut entries: Vec<_> = dir
-            .entries
-            .iter()
-            .filter(|f| self.browser.hidden || !f.filename.starts_with('.'))
-            .map(|f| {
-                let attrs = f.target_attrs.unwrap_or(f.attrs);
-                let folder = attrs.mode & 0o170000 == 0o040000;
-                let kind = if folder {
-                    c.t("sftp.folder")
-                } else if f.attrs.mode & 0o170000 == 0o120000 {
-                    c.t("sftp.link")
-                } else if let Some((_, ext)) = f.filename.rsplit_once('.')
-                    && ext.len() <= 4
-                {
-                    ext.to_uppercase()
-                } else {
-                    c.t("sftp.file")
-                };
-                (f, folder, kind, attrs.size, f.filename.to_lowercase())
-            })
-            .collect();
-        entries.sort_by(|a, b| {
-            b.1.cmp(&a.1).then_with(|| {
-                let order = match self.browser.sort {
-                    Sort::Name => a.4.cmp(&b.4),
-                    Sort::Type => a.2.cmp(&b.2),
-                    Sort::Size => a.3.cmp(&b.3),
-                    Sort::Modified => a.0.attrs.mtime.cmp(&b.0.attrs.mtime),
-                };
-                if self.browser.descending {
-                    order.reverse()
-                } else {
-                    order
-                }
-            })
-        });
-        if entries.is_empty() && !dir.path.is_empty() && self.pending.is_none() {
-            list = list.child(
-                center()
-                    .py(px(24.))
-                    .text_color(rgb(p.muted))
-                    .child(c.t("sftp.empty")),
-            );
-        }
-        let first_entry = navigation.len();
-        for (index, (f, folder, kind, bytes, _)) in entries.into_iter().enumerate() {
-            let valid_component =
-                !matches!(f.filename.as_str(), "." | "..") && !f.filename.contains(['/', '\0']);
-            let selected = self.browser.selected.as_ref() == Some(&f.filename);
-            let entry = (*f).clone();
-            let destination = (folder && valid_component)
-                .then(|| utils::normalize_remote_path(&format!("{}/{}", dir.path, f.filename)));
-            if valid_component {
-                navigation.push(NavigationRow {
-                    index: first_entry + index,
-                    name: f.filename.clone(),
-                    directory: destination.clone(),
-                });
-            }
-            let modified = chrono::DateTime::from_timestamp(i64::from(f.attrs.mtime), 0)
-                .map(|d| {
-                    d.with_timezone(&chrono::Local)
-                        .format("%d.%m.%Y %H:%M")
-                        .to_string()
-                })
-                .unwrap_or_default();
-            list = list.child(
-                line(f.filename.clone(), folder)
-                    .id(SharedString::from(f.filename.clone()))
-                    .when(selected, |d| d.bg(rgb(hover)))
-                    .hover(move |d| d.bg(rgb(hover)))
-                    .child(cell(100.).text_color(rgb(p.muted)).child(kind))
-                    .child(cell(140.).text_color(rgb(p.muted)).child(if folder {
-                        "--".into()
-                    } else {
-                        size_label(bytes)
-                    }))
-                    .child(cell(180.).text_color(rgb(p.muted)).child(modified))
-                    .when(editable && valid_component, |d| {
-                        d.on_mouse_down(
-                            MouseButton::Right,
-                            cx.listener(move |this, e: &MouseDownEvent, w, cx| {
-                                cx.stop_propagation();
-                                let browser = &mut this.remotes.get_mut(&tab).unwrap().browser;
-                                browser.focus_list(w, cx);
-                                browser.selected = Some(entry.filename.clone());
-                                browser.menu = Some(Menu {
-                                    position: e.position,
-                                    entry: Some(entry.clone()),
-                                });
-                                cx.notify();
-                            }),
-                        )
-                    })
-                    .when(valid_component, |d| {
-                        d.cursor_pointer()
-                            .on_click(select_row(f.filename.clone(), destination))
-                    }),
-            );
-        }
         let list = list.on_key_down(cx.listener(move |this, event: &KeyDownEvent, w, cx| {
+            let navigation = &listing.navigation;
             let Some(remote) = this.remotes.get_mut(&tab) else {
                 return;
             };
@@ -697,13 +852,23 @@ impl Remote {
             }
             let selected = navigation
                 .iter()
-                .position(|row| browser.selected.as_ref() == Some(&row.name));
+                .position(|row| browser.selection_anchor.as_ref() == Some(&row.name));
             let next = match event.keystroke.key.as_str() {
                 "up" => selected.map_or(0, |index| index.saturating_sub(1)),
                 "down" => selected.map_or(0, |index| (index + 1).min(navigation.len() - 1)),
+                "delete" => {
+                    if !browser.selected.is_empty() {
+                        let entries = listing.selected_deletions(&browser.selected);
+                        cx.stop_propagation();
+                        this.start_file_action(tab, FileAction::Delete(entries), w, cx);
+                    }
+                    return;
+                }
                 "enter" => {
-                    if let Some(path) =
-                        selected.and_then(|index| navigation[index].directory.as_ref())
+                    if browser.selected.len() == 1 && let Some(path) = selected
+                        .map(|index| &navigation[index])
+                        .filter(|row| browser.selected.contains(&row.name))
+                        .and_then(|row| row.directory.as_ref())
                     {
                         cx.stop_propagation();
                         this.browse(tab, path.clone(), w, cx);
@@ -713,8 +878,10 @@ impl Remote {
                 _ => return,
             };
             cx.stop_propagation();
-            browser.selected = Some(navigation[next].name.clone());
-            browser.list_scroll.scroll_to_item(navigation[next].index);
+            browser.select_only(navigation[next].name.clone());
+            browser
+                .list_scroll
+                .scroll_to_item(navigation[next].index, ScrollStrategy::Nearest);
             cx.notify();
         }));
         let feedback = self
@@ -772,7 +939,7 @@ impl Remote {
                         )
                     }),
             )
-            .child(self.transfer_panel(c, cx))
+            .child(c.transfer_panel(tab, &self.browser.transfers, cx))
             .when_some(self.browser.menu.as_ref(), |d, menu| {
                 d.child(self.file_menu(c, menu, cx))
             })
@@ -830,7 +997,7 @@ impl Remote {
 }
 
 #[derive(IntoElement)]
-struct RefreshIcon(Option<RefreshRotation>);
+pub(crate) struct RefreshIcon(pub(crate) Option<RefreshRotation>);
 
 impl RenderOnce for RefreshIcon {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
@@ -854,38 +1021,31 @@ struct HiddenFilesButton {
     shown: bool,
     has_hidden: bool,
     accent: u32,
-    border: u32,
-    foreground: u32,
+    background: u32,
 }
 
 impl RenderOnce for HiddenFilesButton {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let opacity = gpui_base::transition(
             "sftp-hidden-opacity",
-            if self.shown { 1. } else { 0. },
+            if self.has_hidden && self.shown { 1. } else { 0. },
             gpui_base::Transition::new(Duration::from_millis(200)),
             window,
             cx,
         );
-        let (blur, glow) = if self.has_hidden {
-            (4. + 4. * opacity, 0.3 + 0.2 * opacity)
-        } else {
-            (8. * opacity, 0.5 * opacity)
-        };
         let accent = Hsla::from(rgb(self.accent));
         self.button
-            .border_1()
-            .border_color(if self.has_hidden || self.shown {
-                accent
-            } else {
-                rgba(self.border).into()
+            .when(self.has_hidden, |d| {
+                let fill = Hsla::from(rgb(self.background)).blend(accent.opacity(0.15 * opacity));
+                d.border_1()
+                    .border_color(accent)
+                    .bg(fill)
+                    .hover(move |d| d.bg(fill.blend(rgba(0xffffff15).into())))
+                    .shadow(vec![
+                        BoxShadow::new(px(0.), px(0.), accent.opacity(0.3 + 0.2 * opacity))
+                            .blur_radius(px(4. + 4. * opacity)),
+                    ])
             })
-            .bg(accent.opacity(0.15 * opacity))
-            .when(glow > 0., |d| {
-                d.shadow(vec![
-                    BoxShadow::new(px(0.), px(0.), accent.opacity(glow)).blur_radius(px(blur)),
-                ])
-            })
-            .child(icon("eye", 18.).text_color(rgb(self.foreground)))
+            .child(icon("eye", 18.))
     }
 }

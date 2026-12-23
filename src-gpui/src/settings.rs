@@ -70,9 +70,10 @@ impl RenderOnce for VolumeSlider {
 pub(super) struct SettingsState {
     extension: Entity<InputState>,
     expanded: bool,
-    deleting: Option<String>,
-    notice: Option<String>,
     release_check: releases::ReleaseCheck,
+    release_info: Option<updater::Release>,
+    show_release_notes: bool,
+    last_release_check: Option<std::time::Instant>,
     format: integrations::McpClientFormat,
     copied_format: Option<integrations::McpClientFormat>,
     copy_reset: Option<Task<()>>,
@@ -83,6 +84,7 @@ pub(super) struct SettingsState {
     backup_busy: bool,
     vault_checking: bool,
     vault_locked: bool,
+    vault_unlock_prompt: bool,
     recovery_input: Entity<InputState>,
     new_recovery_key: Option<String>,
 }
@@ -97,6 +99,16 @@ impl SettingsState {
             cx.notify();
         })
         .detach();
+        let recovery_input = input(String::new(), true, w, cx);
+        cx.subscribe_in(&recovery_input, w, |this, _, event, w, cx| {
+            if this.settings_state.vault_unlock_prompt
+                && matches!(event, InputEvent::PressEnter { .. })
+            {
+                this.unlock_backup(w, cx);
+            }
+            cx.notify();
+        })
+        .detach();
         Self {
             filter,
             format: integrations::McpClientFormat::Claude,
@@ -106,8 +118,9 @@ impl SettingsState {
             danger_search_collapsed: HashSet::new(),
             extension: cx.new(|cx| InputState::new(w, cx).placeholder(".css")),
             expanded: true,
-            deleting: None,
-            notice: None,
+            release_info: None,
+            show_release_notes: false,
+            last_release_check: None,
             release_check: if std::env::var_os("YASSH_UPDATE_FAILED").is_some() {
                 releases::ReleaseCheck::Failed("gpui.installFailed")
             } else {
@@ -117,13 +130,10 @@ impl SettingsState {
             backup_busy: false,
             vault_checking: false,
             vault_locked: false,
-            recovery_input: input(String::new(), true, w, cx),
+            vault_unlock_prompt: false,
+            recovery_input,
             new_recovery_key: None,
         }
-    }
-
-    pub(super) fn set_notice(&mut self, notice: Option<String>) {
-        self.notice = notice;
     }
 
     pub(super) fn can_close(&self) -> bool {
@@ -533,7 +543,8 @@ impl Client {
                             .child(self.t(&s.title)),
                     )
                     .when(
-                        (s.id == "mcp" && self.config.mcp_enabled)
+                        (s.id == "about" && self.settings_state.release_info.is_some())
+                            || (s.id == "mcp" && self.config.mcp_enabled)
                             || (s.id == "openai-tunnel"
                                 && self
                                     .services
@@ -546,14 +557,12 @@ impl Client {
                                     .ml_auto()
                                     .size(px(8.))
                                     .rounded_full()
-                                    .bg(rgb(0x2ea44f)),
+                                    .bg(rgb(if s.id == "about" { 0xefc55a } else { 0x2ea44f })),
                             )
                         },
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.settings_page = i;
-                        this.settings_state.notice = None;
-                        this.settings_state.deleting = None;
                         this.preferences.section = this.ui.sections[i].id.clone();
                         this.schedule_save(cx);
                         this.page = Page::Settings(i);
@@ -734,9 +743,10 @@ impl Client {
                             .py(px(16.))
                             .border_b_1()
                             .border_color(rgba(p.border))
-                            .child(info().child(heading))
+                            .child(info().child(heading).child(hint(self.release_status())))
                             .child(self.release_check_view(cx)),
                     )
+                    .children(self.release_notes_view())
                     .child(
                         row()
                             .gap(px(24.))
@@ -780,9 +790,6 @@ impl Client {
             ),
             _ => panel,
         };
-        if let Some(key) = self.settings_state.notice.as_deref() {
-            panel = panel.child(hint(self.t(key)).mt(px(12.)));
-        }
         div().flex().flex_1().min_h_0().child(sidebar).child(panel)
     }
 }

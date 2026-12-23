@@ -49,6 +49,16 @@ pub struct EncryptionInfo {
     pub check: Option<EncryptedSecret>,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct S3Settings {
+    pub region: String,
+    #[serde(default)]
+    pub bucket: String,
+    #[serde(default)]
+    pub path_style: bool,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SshConfig {
@@ -92,6 +102,8 @@ pub struct SshConfig {
     /// присылает его в `save_config` (см. [`preserve_fingerprints`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fingerprint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub s3: Option<S3Settings>,
 }
 
 /// Electron reads favorite objects as plain JSON and historically allowed a

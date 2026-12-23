@@ -102,7 +102,7 @@ pub fn is_no_such_file(error: &str) -> bool {
 pub async fn remove_remote_path_strict(sftp: &SftpSession, remote_path: &str) -> Result<(), String> {
     let normalized = normalize_remote_path(remote_path);
 
-    let metadata = match sftp.metadata(normalized.clone()).await {
+    let metadata = match sftp.symlink_metadata(normalized.clone()).await {
         Ok(metadata) => metadata,
         Err(err) => {
             let text = err.to_string();
@@ -181,18 +181,18 @@ async fn merge_and_remove_remote_dir(sftp: &SftpSession, source_dir: &str, dest_
         let item_is_dir = is_dir(&entry.metadata());
 
         if item_is_dir {
-            let dest_is_dir = match sftp.metadata(dest_item.clone()).await {
+            let dest_is_dir = match sftp.symlink_metadata(dest_item.clone()).await {
                 Ok(metadata) => is_dir(&metadata),
                 Err(_) => false,
             };
-            if !dest_is_dir {
-                if let Err(err) = sftp.create_dir(dest_item.clone()).await {
-                    let text = err.to_string();
-                    let already_exists = text.contains("EEXIST") || text.contains("Status error: 4") || text.contains("code: 4");
-                    if !already_exists {
-                        return Err(text);
-                    }
-                }
+            if !dest_is_dir
+                && let Err(err) = sftp.create_dir(dest_item.clone()).await
+                && !sftp
+                    .symlink_metadata(dest_item.clone())
+                    .await
+                    .is_ok_and(|metadata| is_dir(&metadata))
+            {
+                return Err(err.to_string());
             }
             Box::pin(merge_and_remove_remote_dir(sftp, &source_item, &dest_item)).await?;
         } else {
@@ -224,7 +224,7 @@ pub async fn promote_remote_path(sftp: &SftpSession, temp_path: &str, target_pat
         .map(|err| err.to_string())
         .unwrap_or_else(|| "rename failed".to_owned());
 
-    let target_is_dir = match sftp.metadata(target.clone()).await {
+    let target_is_dir = match sftp.symlink_metadata(target.clone()).await {
         Ok(metadata) => is_dir(&metadata),
         // Цели нет — исходная ошибка rename фатальна.
         Err(_) => return Err(rename_error),

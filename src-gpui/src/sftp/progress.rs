@@ -43,6 +43,7 @@ struct PendingBatch {
 
 #[derive(Default)]
 pub struct ProgressBatcher {
+    listener: Option<Box<dyn Fn(SftpProgress) + Send + Sync>>,
     batches: Mutex<HashMap<String, PendingBatch>>,
     /// Запланированные отправки: `session_id -> JoinHandle`.
     scheduled: Mutex<HashMap<String, tokio::task::JoinHandle<()>>>,
@@ -53,12 +54,20 @@ impl ProgressBatcher {
         ProgressBatcher::default()
     }
 
+    pub fn with_listener(listener: impl Fn(SftpProgress) + Send + Sync + 'static) -> Self {
+        Self { listener: Some(Box::new(listener)), ..Self::default() }
+    }
+
     /// Кладёт обновление в пачку; при 100% отправляет немедленно.
     ///
     /// `self: &Arc<Self>` — чтобы задача отложенной отправки могла держать
     /// сильную ссылку на батчер и не зависеть от времени жизни владельца.
     pub async fn push(self: &Arc<Self>, app: &AppHandle, session_id: &str, progress: SftpProgress) {
         if progress.id.is_empty() {
+            return;
+        }
+        if let Some(listener) = &self.listener {
+            listener(progress);
             return;
         }
         let is_complete = progress.progress >= 100;

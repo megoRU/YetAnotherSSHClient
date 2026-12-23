@@ -109,7 +109,7 @@ impl Resources {
 }
 
 use gpui::{prelude::*, *};
-use std::borrow::Cow;
+use std::{borrow::Cow, sync::Arc};
 
 pub struct Assets;
 impl AssetSource for Assets {
@@ -119,6 +119,12 @@ impl AssetSource for Assets {
     }
     fn list(&self, path: &str) -> Result<Vec<SharedString>> {
         gpui_kit_assets::AllAssets.list(path)
+    }
+
+    fn snap_svg_strokes(&self, path: &str) -> bool {
+        path.ends_with(".svg")
+            && (path.starts_with("icons/")
+                || path.strip_prefix("app/").is_some_and(|name| !name.contains('/')))
     }
 }
 
@@ -145,8 +151,86 @@ pub fn os_icon(os: &str, size: f32) -> Img {
     .into_iter()
     .find(|name| os.contains(name))
     .unwrap_or("default");
-    img(SharedString::from(format!("app/os/{name}.svg")))
-        .size(px(size))
+    Logo::Os(name).element(size)
+}
+
+pub fn title_logo() -> Img {
+    Logo::App.element(20.)
+}
+
+#[derive(Clone, Copy, Hash)]
+enum Logo {
+    App,
+    Os(&'static str),
+}
+
+impl Logo {
+    fn element(self, logical_size: f32) -> Img {
+        img(move |window: &mut Window, cx: &mut App| {
+            let width = (logical_size * window.scale_factor()).round().max(1.) as u32;
+            window.use_asset::<AssetLogger<Logo>>(&(self, width), cx)
+        })
+        .size(px(logical_size))
         .flex_none()
         .object_fit(ObjectFit::Contain)
+    }
+}
+
+impl Asset for Logo {
+    type Source = (Self, u32);
+    type Output = Result<Arc<RenderImage>, ImageCacheError>;
+
+    fn load(
+        (logo, width): Self::Source,
+        cx: &mut App,
+    ) -> impl Future<Output = Self::Output> + Send + 'static {
+        let renderer = cx.svg_renderer();
+        let assets = cx.asset_source().clone();
+        async move {
+            // Растеризуем SVG в двойном размере и подбираем PNG с запасом для сглаживания.
+            let path = match logo {
+                Self::App if width * 2 <= 48 => "app/48x48.png".to_owned(),
+                Self::App => "app/128x128.png".to_owned(),
+                Self::Os(name) => format!("app/os/{name}.svg"),
+            };
+            let invalid_asset = || ImageCacheError::Asset(path.clone().into());
+            let bytes = assets.load(&path)?.ok_or_else(invalid_asset)?;
+            let source = match logo {
+                Self::App => Image::from_bytes(ImageFormat::Png, bytes.into_owned())
+                    .to_image_data(renderer)?,
+                Self::Os(_) => {
+                    let svg = renderer.parse_svg(&bytes)?;
+                    let side = DevicePixels((width * 2) as i32);
+                    renderer.render_parsed(&svg, SvgSize::Size(size(side, side)))?
+                }
+            };
+            let dimensions = source.size(0);
+            let w = dimensions.width.0 as u32;
+            let h = dimensions.height.0 as u32;
+            let mut pixels = source
+                .as_bytes(0)
+                .filter(|_| w > 0 && h > 0)
+                .and_then(|data| image::RgbaImage::from_raw(w, h, data.to_vec()))
+                .ok_or_else(invalid_asset)?;
+            let height = ((h * width + w / 2) / w).max(1);
+            // Фильтруем с учётом прозрачности, чтобы края не темнели на светлом фоне.
+            for image::Rgba(pixel) in pixels.pixels_mut() {
+                pixel.swap(0, 2);
+                let alpha = u16::from(pixel[3]);
+                for channel in &mut pixel[..3] {
+                    *channel = ((u16::from(*channel) * alpha + 127) / 255) as u8;
+                }
+            }
+            let mut output = image::imageops::resize(
+                &pixels,
+                width,
+                height,
+                image::imageops::FilterType::Triangle,
+            );
+            for image::Rgba(pixel) in output.pixels_mut() {
+                swap_rgba_pa_to_bgra(pixel);
+            }
+            Ok(Arc::new(RenderImage::new([image::Frame::new(output)])))
+        }
+    }
 }

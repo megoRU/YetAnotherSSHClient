@@ -1,13 +1,17 @@
 use super::*;
 mod menu;
 use config::ServerCategory;
-use gpui_base::ElementExt as _;
+use gpui_base::{ElementExt as _, MotionReveal, Spring, spring};
 use std::cell::Cell;
 use std::collections::HashSet;
 use std::rc::{Rc, Weak};
+use std::time::Duration;
 
 #[derive(Default)]
 pub struct HomeState {
+    add_hovered: bool,
+    header_add_menu: Option<Bounds<Pixels>>,
+    header_add_close: Option<Task<()>>,
     pub collapsed: HashSet<usize>,
     pub notice: Option<&'static str>,
     dialog: Option<CategoryDialog>,
@@ -28,6 +32,66 @@ enum Layout {
     Compact,
 }
 impl Layout {
+    fn selector_icon(self) -> impl IntoElement {
+        canvas(
+            |_, _, _| (),
+            move |bounds, (), window, _| {
+                // Выравниваем контуры по физическим пикселям при любом масштабе окна.
+                let cell = window.pixel_snap(px(6.));
+                let gap = window.pixel_snap(px(4. / 3.));
+                let stroke = window.pixel_snap(px(1.5));
+                let offset = cell + gap;
+                let side = offset + cell;
+                let origin = window.pixel_snap_point(bounds.center() - point(side / 2., side / 2.));
+                let color = window.text_style().color;
+                let outline = |x, y, side, radius| {
+                    quad(
+                        Bounds::new(origin + point(x, y), size(side, side)),
+                        radius,
+                        transparent_black(),
+                        stroke,
+                        color,
+                        BorderStyle::Solid,
+                    )
+                };
+
+                match self {
+                    Self::Standard => {
+                        for y in [px(0.), offset] {
+                            for x in [px(0.), offset] {
+                                window.paint_quad(outline(x, y, cell, px(4. / 3.)));
+                            }
+                        }
+                    }
+                    Self::Medium => {
+                        let inset = window.pixel_snap(px(0.5));
+                        for y in [px(0.), offset] {
+                            window.paint_quad(outline(px(0.), y, cell, px(4. / 3.)));
+                            for line_y in [y + inset, y + cell - inset - stroke] {
+                                let line =
+                                    Bounds::new(origin + point(offset, line_y), size(cell, stroke));
+                                window.paint_quad(fill(line, color).corner_radii(stroke / 2.));
+                            }
+                        }
+                    }
+                    Self::Compact => {
+                        window.paint_quad(outline(px(0.), px(0.), side, px(2.)));
+                        let y = window.pixel_snap((side - stroke) / 2.);
+                        window.paint_quad(fill(
+                            Bounds::new(
+                                origin + point(stroke, y),
+                                size(side - stroke * 2., stroke),
+                            ),
+                            color,
+                        ));
+                    }
+                }
+            },
+        )
+        .size(px(16.))
+        .flex_none()
+    }
+
     fn metrics(self) -> (f32, f32, f32, f32) {
         match self {
             Self::Standard => (280., 24., 16., 208.),
@@ -179,6 +243,7 @@ impl Client {
         let p = self.ui.palette();
         let (accent, hover) = (p.accent, p.hover);
         let narrow = width <= 900.;
+        let add_anchor = Rc::new(Cell::new(None));
         let mut layouts = self
             .surface()
             .flex()
@@ -188,15 +253,19 @@ impl Client {
             .p(px(2.))
             .gap(px(2.))
             .text_color(rgb(p.muted));
-        for (size, name) in [
-            ("standard", "layout-grid"),
-            ("medium", "layout-list"),
-            ("compact", "rows-2"),
+        for (size, layout) in [
+            ("standard", Layout::Standard),
+            ("medium", Layout::Medium),
+            ("compact", Layout::Compact),
         ] {
             layouts = layouts.child(
-                self.icon_button(size, name, 16.)
+                center()
+                    .id(size)
+                    .rounded(px(6.))
                     .w(px(32.))
                     .h(px(30.))
+                    .cursor_pointer()
+                    .child(layout.selector_icon())
                     .when(self.config.server_card_size == size, |d| {
                         d.bg(rgb(hover)).text_color(rgb(accent))
                     })
@@ -242,7 +311,23 @@ impl Client {
             .child(
                 self.button("new", icon("plus", 18.), true)
                     .child(self.t("home.addServer"))
-                    .on_click(cx.listener(|this, _, w, cx| this.open_remote(None, false, w, cx))),
+                    .on_prepaint({
+                        let anchor = add_anchor.clone();
+                        move |bounds, _, _| anchor.set(Some(bounds))
+                    })
+                    .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                        if *hovered {
+                            this.home_state.header_add_close = None;
+                            this.home_state.header_add_menu = add_anchor.get();
+                            cx.notify();
+                        } else {
+                            this.schedule_header_add_close(cx);
+                        }
+                    }))
+                    .on_click(cx.listener(|this, _, w, cx| {
+                        this.home_state.header_add_menu = None;
+                        this.open_remote(None, false, w, cx);
+                    })),
             )
             .when(width <= 680., |d| {
                 d.child(self.search_box(window, cx).w_full())
@@ -293,26 +378,62 @@ impl Client {
         layout
             .base()
             .id("add-card")
+            .relative()
             .group("add")
             .border_dashed()
             .border_color(rgba(p.border))
             .text_color(rgb(p.muted))
             .hover(move |d| d.bg(rgb(hover)).border_color(rgb(accent)))
-            .child(
+            .when(layout != Layout::Compact || !self.home_state.add_hovered, |card| card.child(
                 center()
                     .size(px(circle))
                     .rounded_full()
                     .bg(rgb(hover))
                     .group_hover("add", move |d| d.bg(rgb(surface)).text_color(rgb(accent)))
                     .child(icon("plus", plus)),
-            )
+            ))
             .child(
                 div()
+                    .when(layout == Layout::Compact && self.home_state.add_hovered, |d| d.max_w(relative(0.52)).truncate())
                     .font_weight(FontWeight::MEDIUM)
                     .text_size(px(self.font() * scale))
                     .child(self.t("home.addServer")),
             )
-            .on_click(cx.listener(|this, _, w, cx| this.open_remote(None, false, w, cx)))
+            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                this.home_state.add_hovered = *hovered;
+                cx.notify();
+            }))
+            .when(self.home_state.add_hovered, |card| {
+                card.child(
+                    row()
+                        .id("add-s3")
+                        .absolute()
+                        .bottom(px(7.))
+                        .right(px(8.))
+                        .when(layout == Layout::Standard, |d| d.left(px(8.)).justify_center())
+                        .gap(px(7.))
+                        .px(px(11.))
+                        .py(px(5.))
+                        .rounded(px(7.))
+                        .bg(rgb(accent))
+                        .text_color(rgb(0xffffff))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_size(px(self.font() - 1.))
+                        .cursor_pointer()
+                        .hover(move |d| d.bg(Hsla::from(rgb(accent)).blend(rgba(0xffffff25).into())))
+                        .child(icon("box", 16.))
+                        .child(self.t("s3.add"))
+                        .on_click(cx.listener(|this, _, w, cx| {
+                            cx.stop_propagation();
+                            this.home_state.add_hovered = false;
+                            this.open_s3(None, true, w, cx);
+                        })),
+                )
+            })
+            .on_click(cx.listener(|this, _, w, cx| {
+                this.home_state.add_hovered = false;
+                this.open_remote(None, false, w, cx);
+            }))
     }
     fn server_card_body(
         &self,
@@ -336,7 +457,9 @@ impl Client {
             Layout::Compact => 18.,
         };
         let logo = center().size(px(size)).text_color(rgb(muted)).child(
-            if let Some(os) = server.os_pretty_name.as_deref().filter(|s| !s.is_empty()) {
+            if server.s3.is_some() {
+                icon("box", glyph).text_color(rgb(p.accent)).into_any_element()
+            } else if let Some(os) = server.os_pretty_name.as_deref().filter(|s| !s.is_empty()) {
                 os_icon(os, size * 1.15).into_any_element()
             } else {
                 icon("server", glyph).into_any_element()
@@ -360,6 +483,9 @@ impl Client {
             .font_family("JetBrains Mono");
         if compact {
             host = host.pt(px(4.)).line_height(relative(1.)).opacity(0.7);
+            if server.s3.is_some() {
+                host = host.child(div().flex_none().child("S3"));
+            }
         } else {
             let tag = |label: String| {
                 div()
@@ -379,9 +505,12 @@ impl Client {
                     .gap(px(6.))
                     .mt(px(if standard { 8. } else { 4. }))
                     .mb(px(if standard { 0. } else { 4. }))
-                    .child(tag("SSH".into()))
-                    .when(!server.user.trim().is_empty(), |d| {
+                    .child(tag(if server.s3.is_some() { "S3" } else { "SSH" }.into()))
+                    .when(server.s3.is_none() && !server.user.trim().is_empty(), |d| {
                         d.child(tag(server.user.to_uppercase()))
+                    })
+                    .when_some(server.s3.as_ref().filter(|s3| !s3.bucket.is_empty()), |d, s3| {
+                        d.child(tag(s3.bucket.clone()))
                     }),
             );
             host = host.child(icon("globe", 16.));
@@ -492,8 +621,8 @@ impl Client {
         &self,
         i: usize,
         count: usize,
-        folded: bool,
         searching: bool,
+        progress: f32,
         cx: &Context<Self>,
     ) -> Div {
         let p = self.ui.palette();
@@ -513,15 +642,9 @@ impl Client {
                 .font_weight(FontWeight::SEMIBOLD)
                 .hover(move |d| d.text_color(rgb(accent)))
                 .child(
-                    icon(
-                        if folded {
-                            "chevron-right"
-                        } else {
-                            "chevron-down"
-                        },
-                        16.,
-                    )
-                    .text_color(rgb(p.muted)),
+                    icon("chevron-right", 16.)
+                        .text_color(rgb(p.muted))
+                        .transform(Transformation::rotate(percentage(progress * 0.25))),
                 )
                 .child(icon("folder", 17.).text_color(rgb(if category.is_some() {
                     p.accent
@@ -547,13 +670,17 @@ impl Client {
                             this.home_state.collapsed.remove(&i);
                         }
                     } else {
-                        this.edit_catalog(|config| {
-                            if let Some(g) = config.server_categories.get_mut(i) {
-                                g.collapsed = !folded;
-                            } else {
-                                config.uncategorized_collapsed = !folded;
-                            }
-                        }, cx);
+                        this.edit_catalog(
+                            |config| {
+                                if let Some(category) = config.server_categories.get_mut(i) {
+                                    category.collapsed = !category.collapsed;
+                                } else {
+                                    config.uncategorized_collapsed =
+                                        !config.uncategorized_collapsed;
+                                }
+                            },
+                            cx,
+                        );
                     }
                     cx.notify();
                 })),
@@ -580,13 +707,15 @@ impl Client {
         header
     }
 
-    pub fn home(&self, window: &Window, cx: &Context<Self>) -> Div {
+    pub fn home(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let width = f32::from(window.viewport_size().width);
         let narrow = width <= 900.;
         let p = self.ui.palette();
         let accent = p.accent;
         let query = self.search.read(cx).value().trim().to_lowercase();
+        let searching = !query.is_empty();
         let categories = &self.config.server_categories;
+        let has_headers = !categories.is_empty();
         let mut groups = vec![vec![]; categories.len() + 1];
         for (index, server) in self.config.favorites.iter().enumerate() {
             let i = categories
@@ -594,7 +723,7 @@ impl Client {
                 .position(|g| Some(&g.id) == server.category_id.as_ref())
                 .unwrap_or(categories.len());
             let name = categories.get(i).map_or("", |g| g.name.as_str());
-            if query.is_empty()
+            if !searching
                 || [&server.name, &server.host, &server.user, name]
                     .iter()
                     .any(|s| s.to_lowercase().contains(&query))
@@ -636,7 +765,7 @@ impl Client {
             groups: Vec::new(),
             columns: usize::from(cols),
             gap: px(gap),
-            has_headers: !categories.is_empty(),
+            has_headers,
         };
         let empty = || {
             center()
@@ -660,19 +789,34 @@ impl Client {
             .when_some(self.home_state.notice, |d, key| {
                 d.child(div().text_color(rgb(0xef4444)).child(self.t(key)))
             })
-            .when(count == 0 && !query.is_empty(), |d| {
+            .when(count == 0 && searching, |d| {
                 d.child(empty().child(self.t("home.noResults")))
             });
         for (i, servers) in groups.into_iter().enumerate() {
-            if servers.is_empty() && !query.is_empty() {
+            if servers.is_empty() && searching {
                 continue;
             }
             let category = categories.get(i);
-            let folded = if !query.is_empty() {
+            let folded = if searching {
                 self.home_state.collapsed.contains(&i)
             } else {
-                !categories.is_empty()
-                    && category.map_or(self.config.uncategorized_collapsed, |c| c.collapsed)
+                has_headers && category.map_or(self.config.uncategorized_collapsed, |c| c.collapsed)
+            };
+            let section_id = category.map_or_else(
+                || ElementId::from("uncategorized-group"),
+                |category| (ElementId::from("server-group"), category.id.clone()).into(),
+            );
+            let progress = if has_headers {
+                spring(
+                    (section_id.clone(), query.clone()),
+                    if folded { 0.0_f32 } else { 1.0 },
+                    Spring::new(Duration::from_millis(120)),
+                    window,
+                    cx,
+                )
+                .clamp(0., 1.)
+            } else {
+                1.
             };
             let group = Rc::new(DropGroup {
                 index: i,
@@ -682,13 +826,12 @@ impl Client {
                 first_cell: Cell::new(None),
             });
             let target = target.filter(|target| target.group == i);
-            let mut section = column().id(("group", i)).py(px(12.)).flex_none();
-            if !categories.is_empty() {
-                let header =
-                    self.group_header(i, group.servers.len(), folded, !query.is_empty(), cx);
+            let mut section = column().id(section_id).py(px(12.)).flex_none();
+            if has_headers {
+                let header = self.group_header(i, group.servers.len(), searching, progress, cx);
                 section = section.child(header.when(
                     target.is_some_and(|target| {
-                        folded || (target.header && !group.servers.is_empty())
+                        folded || target.header && !group.servers.is_empty()
                     }),
                     |header| {
                         header.relative().child(drop_outline(
@@ -698,7 +841,7 @@ impl Client {
                     },
                 ));
             }
-            if !folded {
+            if !folded || progress > 0. {
                 let body = if group.servers.is_empty() && category.is_some() {
                     empty()
                         .when(target.is_some(), |zone| drop_outline(zone, accent))
@@ -723,7 +866,11 @@ impl Client {
                         .gap(px(gap))
                         .on_children_prepainted({
                             let group = group.clone();
-                            move |bounds, _, _| group.first_cell.set(bounds.first().copied())
+                            move |bounds, _, _| {
+                                if !folded {
+                                    group.first_cell.set(bounds.first().copied());
+                                }
+                            }
                         });
                     for (slot, &index) in items.iter().enumerate() {
                         if insert_at == Some(slot) {
@@ -749,7 +896,15 @@ impl Client {
                     }
                     grid
                 };
-                section = section.child(body.when(!categories.is_empty(), |d| d.mt(px(14.))));
+                section = if has_headers {
+                    section.child(MotionReveal::new(
+                        "category-body",
+                        progress,
+                        column().w_full().pt(px(14.)).child(body).into_any_element(),
+                    ))
+                } else {
+                    section.child(body)
+                };
             }
             content = content.child(section.on_prepaint({
                 let group = group.clone();
@@ -898,6 +1053,9 @@ impl Client {
         cx.notify();
     }
     pub fn dismiss_overlay(&mut self, cx: &mut Context<Self>) {
+        self.dismiss_s3_dialog();
+        self.home_state.header_add_menu = None;
+        self.home_state.header_add_close = None;
         self.home_state.menu = None;
         self.home_state.forward_tab_menu = None;
         self.home_state.dialog = None;
@@ -915,6 +1073,49 @@ impl Client {
             && let Some(menu) = self.forward_tab_menu(tab, position, cx)
         {
             return Some(menu);
+        }
+        if self.page == Page::Home && self.home_state.dialog.is_none()
+            && let Some(bounds) = self.home_state.header_add_menu
+        {
+            let p = self.ui.palette();
+            let button = Self::button_with_colors(
+                "header-add-s3",
+                icon("box", 18.).text_color(rgb(p.accent)),
+                rgb(p.surface),
+                rgb(p.text),
+                rgb(p.hover).into(),
+            )
+            .w(bounds.size.width)
+            .h(bounds.size.height)
+            .justify_start()
+            .px(px(14.))
+            .border_1()
+            .border_color(rgba(p.border))
+            .occlude()
+            .shadow_lg()
+            .child(self.t("s3.add"))
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                this.home_state.header_add_menu = None;
+                cx.notify();
+            }))
+            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                if *hovered {
+                    this.home_state.header_add_close = None;
+                } else {
+                    this.schedule_header_add_close(cx);
+                }
+            }))
+            .on_click(cx.listener(|this, _, w, cx| {
+                this.home_state.header_add_menu = None;
+                this.home_state.header_add_close = None;
+                this.open_s3(None, true, w, cx);
+            }));
+            return Some(anchored()
+                .position(bounds.bottom_left())
+                .offset(point(px(0.), px(4.)))
+                .snap_to_window_with_margin(px(8.))
+                .child(button)
+                .into_any_element());
         }
         let dialog = self.home_state.dialog.as_ref()?;
         let (name, duplicate) = self.category_name(dialog, cx);
@@ -998,5 +1199,16 @@ impl Client {
                 .child(panel)
                 .into_any_element(),
         )
+    }
+
+    fn schedule_header_add_close(&mut self, cx: &mut Context<Self>) {
+        self.home_state.header_add_close = Some(cx.spawn(async move |view, cx| {
+            cx.background_executor().timer(std::time::Duration::from_millis(220)).await;
+            let _ = view.update(cx, |this, cx| {
+                this.home_state.header_add_menu = None;
+                this.home_state.header_add_close = None;
+                cx.notify();
+            });
+        }));
     }
 }

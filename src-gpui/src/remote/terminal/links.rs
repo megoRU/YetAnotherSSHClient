@@ -36,7 +36,8 @@ impl Terminal {
             .geometry
             .filter(|geometry| self.ready && geometry.bounds.contains(&pixel))?;
         let grid = self.term.grid();
-        let (mut position, _) = geometry.cell_at(pixel, grid.display_offset());
+        let (mut position, _) =
+            geometry.cell_at(pixel, grid.display_offset(), self.history_motion.shift);
         if grid[position].flags.contains(Flags::WIDE_CHAR_SPACER) && position.column.0 > 0 {
             position.column -= 1;
         }

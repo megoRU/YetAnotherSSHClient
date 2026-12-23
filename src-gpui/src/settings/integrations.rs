@@ -375,7 +375,6 @@ impl Client {
                 || preferences::State::store_mcp_token(token).is_ok())
         {
             cx.write_to_clipboard(ClipboardItem::new_string(settings));
-            self.settings_state.notice = None;
             self.settings_state.copied_format = Some(format);
             self.settings_state.copy_reset = Some(cx.spawn(async move |client, cx| {
                 cx.background_executor()
@@ -387,7 +386,7 @@ impl Client {
                 });
             }));
         } else {
-            self.settings_state.notice = Some("mcp.clientConfigCopyError".into());
+            self.notify_error("mcp.clientConfigTitle", "mcp.clientConfigCopyError", cx);
         }
         cx.notify();
     }
@@ -406,7 +405,11 @@ impl Client {
             }
             Err(_) => "gpui.mcpTokenSaveError",
         };
-        self.settings_state.notice = Some(notice.into());
+        if notice == "mcp.tokenRegenerated" {
+            self.notify_success(notice, cx);
+        } else {
+            self.notify_error("common.error", notice, cx);
+        }
         cx.notify();
     }
 
@@ -416,6 +419,7 @@ impl Client {
             .config
             .favorites
             .iter()
+            .filter(|server| server.s3.is_none())
             .filter_map(|server| Some((server, server.id.as_ref()?)))
             .collect();
         let panel = column()

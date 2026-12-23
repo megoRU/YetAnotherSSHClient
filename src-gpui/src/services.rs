@@ -185,6 +185,14 @@ impl Client {
             services.answering = None;
             changed = true;
         }
+        let mcp_error = if mcp_status.state == mcp::ServerState::Failed
+            && services.mcp_status.as_ref().is_none_or(|old| {
+                old.state != mcp::ServerState::Failed || old.error != mcp_status.error
+            }) {
+            mcp_status.error.clone()
+        } else {
+            None
+        };
         services.mcp_status = Some(mcp_status);
         if !services.tunnel_busy {
             match tunnel_status {
@@ -205,6 +213,9 @@ impl Client {
                 }
             }
         }
+        if let Some(error) = mcp_error {
+            self.notify_error("settings.mcpAiAgents", &error, cx);
+        }
         if changed {
             cx.notify();
         }
@@ -217,7 +228,6 @@ impl Client {
         self.config.telemetry_enabled = enabled;
         self.save_preferences(cx);
         self.services.telemetry_busy = true;
-        self.settings_state.set_notice(None);
         let backend = self.services.backend.clone();
         let task = self.runtime.spawn(async move {
             let _operation = backend.telemetry_operations.lock().await;
@@ -240,8 +250,19 @@ impl Client {
             let result = task.await;
             let _ = view.update(cx, |this, cx| {
                 this.services.telemetry_busy = false;
-                this.settings_state
-                    .set_notice(result.unwrap_or(Some("settings.telemetryDeleteError".into())));
+                match result {
+                    Ok(Some(message))
+                        if message == "settings.telemetryDeleted"
+                            || message == "settings.telemetryNotFound" =>
+                    {
+                        this.notify_success(&message, cx)
+                    }
+                    Ok(Some(message)) => this.notify_error("settings.telemetry", &message, cx),
+                    Err(_) => {
+                        this.notify_error("settings.telemetry", "settings.telemetryDeleteError", cx)
+                    }
+                    Ok(None) => {}
+                }
                 cx.notify();
             });
         })
@@ -353,8 +374,15 @@ impl Client {
                         }
                         services.tunnel_status = Some(status);
                     }
-                    Ok(Err(err)) => services.tunnel_save_error = Some(err.localized()),
-                    Err(_) => services.tunnel_save_error = Some("openAiTunnel.saveError".into()),
+                    Ok(Err(err)) => {
+                        let error = err.localized();
+                        services.tunnel_save_error = Some(error.clone());
+                        this.notify_error("openAiTunnel.title", &error, cx);
+                    }
+                    Err(_) => {
+                        services.tunnel_save_error = Some("openAiTunnel.saveError".into());
+                        this.notify_error("openAiTunnel.title", "openAiTunnel.saveError", cx);
+                    }
                 }
                 cx.notify();
             });

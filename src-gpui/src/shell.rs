@@ -3,6 +3,7 @@ use gpui_component::ElementExt;
 use std::{cell::Cell, rc::Rc};
 
 pub(super) const TITLE_BAR_HEIGHT: Pixels = px(40.);
+const TAB_RADIUS: Pixels = px(6.);
 
 impl Client {
     pub fn title_bar(&self, window: &Window, cx: &Context<Self>) -> Div {
@@ -22,9 +23,7 @@ impl Client {
             .bg(rgb(p.background))
             .border_b_1()
             .border_color(rgba(p.border))
-            .when(!mac, |d| {
-                d.child(img("app/48x48.png").size(px(20.)).flex_none().mr(px(6.)))
-            });
+            .when(!mac, |d| d.child(ui::title_logo().mr(px(6.))));
         if !matches!(self.page, Page::Welcome(_)) {
             for (id, page) in [
                 ("house", Some(Page::Home)),
@@ -58,6 +57,7 @@ impl Client {
                 .iter()
                 .map(|(&tab, remote)| (tab, remote.title(self, cx)))
                 .chain(self.forwards.iter().map(|(&tab, forward)| (tab, forward.title(self))))
+                .chain(self.s3_tabs.iter().map(|(&tab, s3)| (tab, s3.title(self, cx))))
                 .chain(self.mcp_tabs.iter().map(|(&tab, mcp)| (tab, mcp.title())))
                 .chain(self.local_tabs.keys().map(|&tab| (tab, self.t("localTerminal.tabTitle"))))
                 .collect();
@@ -73,7 +73,7 @@ impl Client {
                         .min_w(px(48.))
                         .gap(px(6.))
                         .px(px(10.))
-                        .rounded(px(6.))
+                        .rounded(TAB_RADIUS)
                         .text_size(px(self.font() - 1.))
                         .cursor_pointer()
                         .text_color(rgb(if active { text } else { muted }))
@@ -90,7 +90,7 @@ impl Client {
                             this.focus_remote_tab(tab, w, cx);
                             cx.notify();
                         }))
-                        .when(!self.local_tabs.contains_key(&tab), |row| {
+                        .when(!self.local_tabs.contains_key(&tab) && !self.s3_tabs.contains_key(&tab), |row| {
                             let anchor = Rc::new(Cell::new(Point::default()));
                             let painted_anchor = anchor.clone();
                             row.on_prepaint(move |bounds, _, _| {
@@ -135,7 +135,7 @@ impl Client {
                 .child(tabs)
                 .child(
                     self.icon_button("new-tab", "tab-plus", 28.)
-                        .rounded(px(4.))
+                        .rounded(TAB_RADIUS)
                         .text_color(rgb(muted))
                         .hover(move |d| d.bg(rgb(hover)))
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -208,6 +208,8 @@ impl Client {
     pub fn session(&self, tab: usize, w: &Window, cx: &Context<Self>) -> Div {
         let view = if let Some(local) = self.local_tabs.get(&tab) {
             local.view(tab, self, w, cx)
+        } else if let Some(s3) = self.s3_tabs.get(&tab) {
+            s3.view(tab, self, w, cx)
         } else if let Some(mcp) = self.mcp_tabs.get(&tab) {
             mcp.view(tab, self, cx)
         } else if let Some(forward) = self.forwards.get(&tab) {
@@ -236,7 +238,9 @@ impl Client {
                 continue;
             }
             let hover = p.hover;
-            let glyph = if let Some(os) = s.os_pretty_name.as_deref().filter(|v| !v.is_empty()) {
+            let glyph = if s.s3.is_some() {
+                center().size(px(24.)).child(icon("box", 18.).text_color(rgb(p.accent))).into_any_element()
+            } else if let Some(os) = s.os_pretty_name.as_deref().filter(|v| !v.is_empty()) {
                 os_icon(os, 24.).into_any_element()
             } else {
                 center()

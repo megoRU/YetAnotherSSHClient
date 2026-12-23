@@ -187,6 +187,7 @@ impl Client {
     fn tab_ids(&self) -> impl Iterator<Item = usize> + Clone + '_ {
         self.remotes
             .keys()
+            .chain(self.s3_tabs.keys())
             .chain(self.forwards.keys())
             .chain(self.mcp_tabs.keys())
             .chain(self.local_tabs.keys())

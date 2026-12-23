@@ -8,7 +8,7 @@ impl Client {
             && config::has_sealed_secrets(&self.config)
     }
 
-    pub(crate) fn check_backup_vault(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn check_backup_vault(&mut self, w: &Window, cx: &mut Context<Self>) {
         if self.config_error || !self.backup_needs_recovery() || vault::is_unlocked() {
             return;
         }
@@ -18,10 +18,18 @@ impl Client {
         let task = self
             .runtime
             .spawn(async move { secrets::ensure_recovered(&config).await });
-        cx.spawn(async move |view, cx| {
-            let _ = task.await;
-            let _ = view.update(cx, |this, cx| {
+        cx.spawn_in(w, async move |view, cx| {
+            let recovered = task.await.unwrap_or(false);
+            let _ = view.update_in(cx, |this, w, cx| {
                 this.settings_state.vault_checking = false;
+                if !recovered && this.backup_needs_recovery() && this.config.is_onboarding_completed
+                {
+                    this.settings_state.vault_unlock_prompt = true;
+                    this.settings_state.recovery_input.update(cx, |field, cx| {
+                        field.set_placeholder(this.t("vault.keyPlaceholder"), w, cx);
+                        field.focus(w, cx);
+                    });
+                }
                 cx.notify();
             });
         })
@@ -37,7 +45,6 @@ impl Client {
             return;
         }
         self.settings_state.backup_busy = true;
-        self.settings_state.notice = None;
         let runtime = self.runtime.clone();
         let picker = cx.prompt_for_paths(PathPromptOptions {
             files: true,
@@ -48,7 +55,14 @@ impl Client {
         cx.spawn_in(w, async move |view, cx| {
             let path = match picker.await {
                 Ok(Ok(Some(mut paths))) => paths.pop(),
-                _ => None,
+                Ok(Ok(None)) => None,
+                _ => {
+                    let _ = view.update_in(cx, |this, _, cx| {
+                        this.settings_state.backup_busy = false;
+                        this.notify_error("settings.import", "common.error", cx);
+                    });
+                    return;
+                }
             };
             let Some(path) = path else {
                 let _ = view.update_in(cx, |this, _, cx| {
@@ -65,31 +79,28 @@ impl Client {
                 result => {
                     let _ = view.update_in(cx, |this, _, cx| {
                         this.settings_state.backup_busy = false;
-                        this.settings_state.notice = Some(match result {
+                        let error = match result {
                             Ok(Err(err)) => err.localized(),
                             _ => "errors.invalidConfigFormat".into(),
-                        });
+                        };
+                        this.notify_error("settings.import", &error, cx);
                         cx.notify();
                     });
                     return;
                 }
             };
-            let Ok(confirm) = view.update_in(cx, |this, w, cx| {
-                let answers = [
-                    PromptButton::ok(this.t("common.confirm")),
-                    PromptButton::cancel(this.t("common.cancel")),
-                ];
-                w.prompt(
-                    PromptLevel::Warning,
-                    &this.t("settings.import"),
-                    Some(&this.t("settings.importReplaceConfirm")),
-                    &answers,
+            let Ok(confirm) = view.update_in(cx, |this, _, cx| {
+                this.confirm_notification(
+                    "settings.import",
+                    this.t("settings.importReplaceConfirm"),
+                    "common.confirm",
+                    notifications::NotificationKind::Info,
                     cx,
                 )
             }) else {
                 return;
             };
-            if confirm.await != Ok(0) {
+            if confirm.await != Ok(true) {
                 let _ = view.update_in(cx, |this, _, cx| {
                     this.settings_state.backup_busy = false;
                     cx.notify();
@@ -120,10 +131,25 @@ impl Client {
                         this.home_state = Default::default();
                         this.settings_state.vault_locked = false;
                         this.apply_backup_config(config, w, cx);
-                        this.settings_state.notice = Some("settings.importSuccess".into());
+                        let answer = this.confirm_notification(
+                            "settings.import",
+                            this.t("settings.importSuccess"),
+                            "settings.exitApp",
+                            notifications::NotificationKind::Success,
+                            cx,
+                        );
+                        cx.spawn(async move |_view, cx| {
+                            if answer.await == Ok(true) {
+                                let _ = _view.update(cx, |this, cx| {
+                                    this.preferences.flush();
+                                    cx.quit();
+                                });
+                            }
+                        })
+                        .detach();
                     }
-                    Ok(Err(err)) => this.settings_state.notice = Some(err.localized()),
-                    Err(_) => this.settings_state.notice = Some("common.error".into()),
+                    Ok(Err(err)) => this.notify_error("settings.import", &err.localized(), cx),
+                    Err(_) => this.notify_error("settings.import", "common.error", cx),
                 }
                 let backend = this.services.backend.clone();
                 this.runtime.spawn(async move {
@@ -140,22 +166,17 @@ impl Client {
         if self.backup_busy() {
             return;
         }
-        let answers = [
-            PromptButton::ok(self.t("common.confirm")),
-            PromptButton::cancel(self.t("common.cancel")),
-        ];
-        let prompt = w.prompt(
-            PromptLevel::Warning,
-            &self.t("vault.regenerate"),
-            Some(&self.t("settings.regenerateKeyWarning")),
-            &answers,
+        let prompt = self.confirm_notification(
+            "vault.regenerate",
+            self.t("settings.regenerateKeyWarning"),
+            "common.yes",
+            notifications::NotificationKind::Info,
             cx,
         );
         self.settings_state.backup_busy = true;
-        self.settings_state.notice = None;
         let runtime = self.runtime.clone();
         cx.spawn_in(w, async move |view, cx| {
-            if prompt.await != Ok(0) {
+            if prompt.await != Ok(true) {
                 let _ = view.update_in(cx, |this, _, cx| {
                     this.settings_state.backup_busy = false;
                     cx.notify();
@@ -173,10 +194,10 @@ impl Client {
                     }
                     Ok(Ok(None)) => {
                         this.settings_state.vault_locked = true;
-                        this.settings_state.notice = Some("vault.regenerateLocked".into());
+                        this.notify_error("vault.regenerate", "vault.regenerateLocked", cx);
                     }
-                    Ok(Err(err)) => this.settings_state.notice = Some(err.localized()),
-                    Err(_) => this.settings_state.notice = Some("vault.regenerateFailed".into()),
+                    Ok(Err(err)) => this.notify_error("vault.regenerate", &err.localized(), cx),
+                    Err(_) => this.notify_error("vault.regenerate", "vault.regenerateFailed", cx),
                 }
                 cx.notify();
             });
@@ -198,6 +219,7 @@ impl Client {
 
     pub(super) fn backup_unlock(&self, cx: &Context<Self>) -> Option<Div> {
         if self.settings_state.vault_checking
+            || self.settings_state.vault_unlock_prompt
             || vault::is_unlocked()
             || !(self.settings_state.vault_locked || self.backup_needs_recovery())
         {
@@ -236,7 +258,7 @@ impl Client {
         )
     }
 
-    fn unlock_backup(&mut self, w: &Window, cx: &mut Context<Self>) {
+    pub(super) fn unlock_backup(&mut self, w: &Window, cx: &mut Context<Self>) {
         if self.backup_busy() {
             return;
         }
@@ -261,20 +283,112 @@ impl Client {
                 this.settings_state
                     .recovery_input
                     .update(cx, |s, cx| s.set_value("", w, cx));
-                this.settings_state.notice = match result {
+                match result {
                     Ok(Ok(Some(config))) => {
                         this.settings_state.vault_locked = false;
+                        this.settings_state.vault_unlock_prompt = false;
                         this.apply_backup_config(config, w, cx);
-                        None
                     }
-                    Ok(Err(err)) => Some(err.localized()),
-                    _ => Some("vault.invalidKey".into()),
+                    Ok(Err(err)) => this.notify_error("vault.unlockTitle", &err.localized(), cx),
+                    _ => this.notify_error("vault.unlockTitle", "vault.invalidKey", cx),
                 };
                 cx.notify();
             });
         })
         .detach();
         cx.notify();
+    }
+
+    pub(crate) fn vault_unlock_overlay(&self, cx: &Context<Self>) -> Option<Div> {
+        if !self.settings_state.vault_unlock_prompt || vault::is_unlocked() {
+            return None;
+        }
+        let p = self.ui.palette();
+        let busy = self.backup_busy();
+        let has_key = !self
+            .settings_state
+            .recovery_input
+            .read(cx)
+            .value()
+            .trim()
+            .is_empty();
+        Some(
+            center()
+                .absolute()
+                .inset_0()
+                .occlude()
+                .bg(rgba(0x00000080))
+                .child(
+                    self.surface()
+                        .w(px(450.))
+                        .max_w(relative(0.9))
+                        .rounded(px(20.))
+                        .p(px(32.))
+                        .shadow_lg()
+                        .child(
+                            column()
+                                .items_center()
+                                .gap(px(20.))
+                                .child(
+                                    center()
+                                        .size(px(64.))
+                                        .rounded(px(20.))
+                                        .bg(rgb(p.accent))
+                                        .child(icon("lock", 32.).text_color(rgb(0xffffff))),
+                                )
+                                .child(
+                                    column()
+                                        .items_center()
+                                        .gap(px(8.))
+                                        .child(
+                                            div()
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_size(px(self.font() * 1.4))
+                                                .text_center()
+                                                .child(self.t("vault.unlockTitle")),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_center()
+                                                .text_color(rgb(p.muted))
+                                                .child(self.t("vault.unlockDesc")),
+                                        ),
+                                )
+                                .child(
+                                    self.text_input(&self.settings_state.recovery_input, 14.)
+                                        .disabled(busy),
+                                )
+                                .child(
+                                    self.button("vault-unlock-popup", icon("lock-open", 18.), true)
+                                        .w_full()
+                                        .h(px(46.))
+                                        .child(self.t("vault.unlockAction"))
+                                        .when(busy || !has_key, |d| d.opacity(0.5).cursor_default())
+                                        .when(!busy && has_key, |d| {
+                                            d.on_click(cx.listener(|this, _, w, cx| {
+                                                this.unlock_backup(w, cx)
+                                            }))
+                                        }),
+                                )
+                                .child(
+                                    self.button(
+                                        "vault-unlock-dismiss",
+                                        self.t("common.close"),
+                                        false,
+                                    )
+                                    .w_full()
+                                    .h(px(42.))
+                                    .when(busy, |d| d.opacity(0.5).cursor_default())
+                                    .when(!busy, |d| {
+                                        d.on_click(cx.listener(|this, _, _, cx| {
+                                            this.settings_state.vault_unlock_prompt = false;
+                                            cx.notify();
+                                        }))
+                                    }),
+                                ),
+                        ),
+                ),
+        )
     }
 
     pub(crate) fn backup_key_overlay(&self, cx: &Context<Self>) -> Option<Div> {

@@ -181,11 +181,27 @@ impl Terminal {
         window: &mut Window,
     ) {
         let content = self.term.renderable_content();
+        let default_background = content.colors[NamedColor::Background].is_none();
         let focused = self.focus.is_focused(window) && window.is_window_active();
         let draw_cursor = content.display_offset == 0
             && content.cursor.shape != CursorShape::Hidden
             && (!focused || !self.term.cursor_style().blinking || self.cursor_on);
-        let mut cells = content.display_iter.peekable();
+        // Include the row entering above Alacritty's whole-row viewport.
+        let grid = self.term.grid();
+        let shift = self.history_motion.shift;
+        let extra = if shift > px(0.) && content.display_offset < grid.history_size() {
+            grid.columns()
+        } else {
+            0
+        };
+        let leading = (0..extra).map(|column| {
+            let point = CellPoint::new(Line(-(content.display_offset as i32) - 1), Column(column));
+            Indexed {
+                point,
+                cell: &grid[point],
+            }
+        });
+        let mut cells = leading.chain(content.display_iter).peekable();
         let mut line = Vec::with_capacity(geometry.grid.columns());
         while let Some(first) = cells.next() {
             let row = first.point.line;
@@ -194,6 +210,7 @@ impl Terminal {
                 line.extend(cells.next());
             }
             let y = geometry.bounds.origin.y
+                + shift
                 + geometry.cell.height * (row.0 + content.display_offset as i32) as f32;
             let ranges = highlight.map_or_else(Vec::new, |keywords| {
                 let text: String = line.iter().map(|cell| cell.c).collect();
@@ -210,6 +227,17 @@ impl Terminal {
                 let col = position.column.0;
                 let start = byte_offset;
                 byte_offset += cell.c.len_utf8();
+                // Skip unused columns without cloning the font or converting colors.
+                if default_background
+                    && cell.c == ' '
+                    && cell.bg == Color::Named(NamedColor::Background)
+                    && cell.flags.is_empty()
+                    && content.selection.is_none()
+                    && self.hovered_link.is_none()
+                    && !(draw_cursor && content.cursor.point == position)
+                {
+                    continue;
+                }
                 if cell
                     .flags
                     .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)

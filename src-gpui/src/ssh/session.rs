@@ -100,6 +100,9 @@ pub fn build_keyboard_responses(secret: &str, prompt_count: usize) -> Vec<String
 
 /// Открывает TCP-соединение и выполняет авторизацию.
 pub async fn connect(config: &SshConfig, session_auth: &SessionAuth) -> Result<ConnectOutcome, SshError> {
+    if config.s3.is_some() {
+        return Err(SshError::Localized(crate::i18n::t("s3.sshOnly", &[])));
+    }
     let client_config = Arc::new(client::Config {
         inactivity_timeout: Some(Duration::from_secs(60)),
         keepalive_interval: Some(KEEPALIVE_INTERVAL),

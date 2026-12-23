@@ -44,7 +44,8 @@ impl Terminal {
                 None
             }
             "pageup" | "pagedown" if modifiers.shift => {
-                self.apply_scrollbar_offset();
+                self.apply_scrollbar_offset(window);
+                self.history_motion = Default::default();
                 let step = if key == "pageup" {
                     Scroll::PageUp
                 } else {
@@ -134,7 +135,12 @@ impl Terminal {
             return;
         };
         self.focus.focus(window, cx);
-        let (position, side) = geometry.cell_at(event.position, self.term.grid().display_offset());
+        self.history_motion.wheel = ScrollMotion::default();
+        let (position, side) = geometry.cell_at(
+            event.position,
+            self.term.grid().display_offset(),
+            self.history_motion.shift,
+        );
         self.pressed_link = event
             .modifiers
             .control
@@ -166,7 +172,11 @@ impl Terminal {
         let Some(geometry) = self.geometry.filter(|_| self.ready) else {
             return;
         };
-        let (position, side) = geometry.cell_at(event.position, self.term.grid().display_offset());
+        let (position, side) = geometry.cell_at(
+            event.position,
+            self.term.grid().display_offset(),
+            self.history_motion.shift,
+        );
         let mode = *self.term.mode();
         self.update_link_hover((!event.dragging()).then_some(event.position), cx);
         if self.pressed_link.is_some() {
@@ -208,39 +218,63 @@ impl Terminal {
         if std::mem::take(&mut self.reported_mouse_press)
             && let Some(geometry) = self.geometry
         {
-            let (position, _) = geometry.cell_at(event.position, self.term.grid().display_offset());
+            let (position, _) = geometry.cell_at(
+                event.position,
+                self.term.grid().display_offset(),
+                self.history_motion.shift,
+            );
             self.mouse_report(0, true, position, event.modifiers);
         }
     }
 
-    pub(super) fn scroll(&mut self, event: &ScrollEvent, sensitivity: f32, cx: &mut Context<Self>) {
+    pub(super) fn scroll(
+        &mut self,
+        event: &ScrollEvent,
+        sensitivity: f32,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(geometry) = self.geometry.filter(|_| self.ready) else {
             return;
         };
-        let delta = event.delta.pixel_delta(geometry.cell.height).y / geometry.cell.height;
-        self.scroll_remainder += delta * sensitivity;
+        let height = geometry.cell.height;
+        let delta = event.delta.pixel_delta(height).y * sensitivity;
+        if delta == px(0.) {
+            return;
+        }
+        self.apply_scrollbar_offset(window);
+        let mode = *self.term.mode();
+        let mouse = mode.intersects(TermMode::MOUSE_MODE) && !event.modifiers.shift;
+        if !mouse && !mode.contains(TermMode::ALT_SCREEN | TermMode::ALTERNATE_SCROLL) {
+            let direct = event.delta.precise() || cx.reduce_motion();
+            self.scroll_history(height, delta, direct, window);
+            self.update_link_hover(direct.then_some(event.position), cx);
+            cx.notify();
+            cx.stop_propagation();
+            return;
+        }
+        // Programs using mouse reporting or alternate scrolling expect whole steps.
+        self.scroll_remainder += delta / height;
         let lines = self.scroll_remainder.trunc().clamp(-1000., 1000.) as i32;
         self.scroll_remainder -= lines as f32;
         if lines == 0 {
             return;
         }
-        self.apply_scrollbar_offset();
-        let (position, _) = geometry.cell_at(event.position, self.term.grid().display_offset());
-        let mode = *self.term.mode();
-        if mode.intersects(TermMode::MOUSE_MODE) && !event.modifiers.shift {
+        if mouse {
+            let (position, _) = geometry.cell_at(
+                event.position,
+                self.term.grid().display_offset(),
+                self.history_motion.shift,
+            );
             let button = if lines > 0 { 64 } else { 65 };
             for _ in 0..lines.unsigned_abs() {
                 self.mouse_report(button, false, position, event.modifiers);
             }
-        } else if mode.contains(TermMode::ALT_SCREEN | TermMode::ALTERNATE_SCROLL) {
+        } else {
             self.send(
                 if lines > 0 { "\x1bOA" } else { "\x1bOB" }.repeat(lines.unsigned_abs() as usize),
                 cx,
             );
-        } else {
-            self.term.scroll_display(Scroll::Delta(lines));
-            self.update_link_hover(Some(event.position), cx);
-            cx.notify();
         }
         cx.stop_propagation();
     }

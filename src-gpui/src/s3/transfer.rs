@@ -1,0 +1,304 @@
+use std::{
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+};
+
+use tokio::{
+    fs::{self, File},
+    io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt},
+};
+
+use super::{Entry, Kind, Location, Method, Sha256, Storage, local_error, transport_error};
+use sha2::Digest;
+
+const CHUNK_SIZE: usize = 128 * 1024;
+const MAX_UPLOAD_SIZE: u64 = 5 * 1024 * 1024 * 1024;
+
+enum UploadItem {
+    File {
+        path: PathBuf,
+        key: String,
+        size: u64,
+    },
+    EmptyFolder(String),
+}
+
+fn upload_name(path: &Path) -> Result<&str, String> {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| super::valid_component(name))
+        .ok_or_else(|| "errors.invalidRemoteFilename".into())
+}
+
+pub fn validate_download_name(name: &str) -> Result<&str, String> {
+    crate::sftp::utils::validate_local_filename(name)?;
+    #[cfg(windows)]
+    {
+        let stem = name
+            .split('.')
+            .next()
+            .unwrap_or_default()
+            .trim_end()
+            .to_ascii_uppercase();
+        let device = matches!(
+            stem.as_str(),
+            "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+        ) || stem
+            .strip_prefix("COM")
+            .or_else(|| stem.strip_prefix("LPT"))
+            .is_some_and(|suffix| {
+                matches!(
+                    suffix,
+                    "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+                )
+            });
+        if device
+            || name.ends_with(['.', ' '])
+            || name.contains(['<', '>', '"', '|', '?', '*'])
+            || name.bytes().any(|byte| byte < b' ')
+        {
+            return Err("errors.invalidRemoteFilename".into());
+        }
+    }
+    Ok(name)
+}
+
+async fn upload_items(path: &Path, prefix: &str) -> Result<Vec<UploadItem>, String> {
+    let mut pending = vec![(path.to_owned(), format!("{prefix}{}", upload_name(path)?))];
+    let mut items = Vec::new();
+    while let Some((path, key)) = pending.pop() {
+        let metadata = fs::symlink_metadata(&path).await.map_err(local_error)?;
+        if metadata.is_file() {
+            if metadata.len() > MAX_UPLOAD_SIZE {
+                return Err("s3.uploadLimit".into());
+            }
+            items.push(UploadItem::File {
+                path,
+                key,
+                size: metadata.len(),
+            });
+        } else if metadata.is_dir() {
+            let mut children = fs::read_dir(&path).await.map_err(local_error)?;
+            let previous = pending.len();
+            while let Some(child) = children.next_entry().await.map_err(local_error)? {
+                let path = child.path();
+                let child_key = format!("{key}/{}", upload_name(&path)?);
+                pending.push((path, child_key));
+            }
+            if pending.len() == previous {
+                items.push(UploadItem::EmptyFolder(format!("{key}/")));
+            }
+        } else {
+            return Err("s3.localError".into());
+        }
+    }
+    Ok(items)
+}
+
+impl Storage {
+    pub async fn upload_path(
+        &self,
+        location: &Location,
+        path: &Path,
+        progress: impl Fn(u64, Option<u64>) + Clone + Send + Sync + 'static,
+    ) -> Result<(), String> {
+        let items = upload_items(path, &location.prefix).await?;
+        let total = items
+            .iter()
+            .map(|item| match item {
+                UploadItem::File { size, .. } => *size,
+                UploadItem::EmptyFolder(_) => 0,
+            })
+            .fold(0u64, u64::saturating_add);
+        progress(0, Some(total));
+        let sent = Arc::new(AtomicU64::new(0));
+        let mut conflict = None;
+        for item in items {
+            match item {
+                UploadItem::File { path, key, .. } => {
+                    let report = progress.clone();
+                    let sent = sent.clone();
+                    match self
+                        .upload_file(&location.bucket, &key, &path, move |bytes| {
+                            let previous = sent.fetch_add(bytes, Ordering::Relaxed);
+                            report(previous.saturating_add(bytes), Some(total));
+                        })
+                        .await
+                    {
+                        Ok(()) => {}
+                        Err(error) if error == "s3.objectExists" => conflict = Some(error),
+                        Err(error) => return Err(error),
+                    }
+                }
+                UploadItem::EmptyFolder(key) => {
+                    match self.create_folder(&location.bucket, &key).await {
+                        Ok(()) => {}
+                        Err(error) if error == "s3.objectExists" => {}
+                        Err(error) => return Err(error),
+                    }
+                }
+            }
+        }
+        conflict.map_or(Ok(()), Err)
+    }
+
+    async fn upload_file(
+        &self,
+        bucket: &str,
+        key: &str,
+        path: &Path,
+        progress: impl Fn(u64) + Clone + Send + Sync + 'static,
+    ) -> Result<(), String> {
+        let mut file = File::open(path).await.map_err(local_error)?;
+        let metadata = file.metadata().await.map_err(local_error)?;
+        let size = metadata.len();
+        if !metadata.is_file() || size > MAX_UPLOAD_SIZE {
+            return Err("s3.uploadLimit".into());
+        }
+        let mut hasher = Sha256::new();
+        let mut buffer = vec![0; CHUNK_SIZE];
+        let mut source = (&mut file).take(size);
+        loop {
+            let count = source.read(&mut buffer).await.map_err(local_error)?;
+            if count == 0 {
+                break;
+            }
+            hasher.update(&buffer[..count]);
+        }
+        file.seek(std::io::SeekFrom::Start(0))
+            .await
+            .map_err(local_error)?;
+        let hash = hex::encode(hasher.finalize());
+        let body = futures::stream::try_unfold(file.take(size), move |mut file| {
+            let progress = progress.clone();
+            async move {
+                let mut chunk = vec![0; CHUNK_SIZE];
+                let read = file.read(&mut chunk).await?;
+                if read == 0 {
+                    return Ok::<_, std::io::Error>(None);
+                }
+                chunk.truncate(read);
+                progress(read as u64);
+                Ok(Some((chunk, file)))
+            }
+        });
+        let response = self
+            .request(Method::PUT, bucket, key, &[], &hash)?
+            .header("Content-Length", size)
+            .body(reqwest::Body::wrap_stream(body))
+            .send()
+            .await
+            .map_err(transport_error)?;
+        Self::checked(response).await?;
+        Ok(())
+    }
+
+    pub async fn download_entry(
+        &self,
+        location: &Location,
+        entry: &Entry,
+        path: &Path,
+        mut progress: impl FnMut(u64, Option<u64>) + Send,
+    ) -> Result<(), String> {
+        validate_download_name(&entry.name)?;
+        let parent = path.parent().ok_or("s3.localError")?;
+        if entry.kind == Kind::Object {
+            let temporary = tempfile::NamedTempFile::new_in(parent).map_err(local_error)?;
+            let mut file = File::from_std(temporary.reopen().map_err(local_error)?);
+            self.download_file(&location.bucket, &entry.key, &mut file, &mut progress)
+                .await?;
+            drop(file);
+            temporary.persist(path).map_err(|_| "s3.localError")?;
+            return Ok(());
+        }
+        if entry.kind != Kind::Folder || !entry.key.ends_with('/') {
+            return Err("s3.unsupportedKey".into());
+        }
+
+        require_absent(path).await?;
+        let entries = self
+            .list_entries(
+                &Location {
+                    bucket: location.bucket.clone(),
+                    prefix: entry.key.clone(),
+                },
+                true,
+            )
+            .await?;
+        let total = entries
+            .iter()
+            .map(|entry| entry.size)
+            .fold(0u64, u64::saturating_add);
+        progress(0, Some(total));
+
+        // A failed or cancelled transfer drops the entire incomplete tree.
+        let temporary = tempfile::tempdir_in(parent).map_err(local_error)?;
+        let contents = temporary.path().join("download");
+        fs::create_dir(&contents).await.map_err(local_error)?;
+        let mut transferred = 0u64;
+        for object in entries {
+            let relative = object
+                .key
+                .strip_prefix(&entry.key)
+                .ok_or("s3.unsupportedKey")?;
+            let directory = object.key.ends_with('/');
+            if object.kind != Kind::Object || (directory && object.size != 0) {
+                return Err("s3.unsupportedKey".into());
+            }
+            if relative.is_empty() {
+                continue;
+            }
+            let mut target = contents.clone();
+            for component in relative.strip_suffix('/').unwrap_or(relative).split('/') {
+                target.push(validate_download_name(component)?);
+            }
+            if directory {
+                fs::create_dir_all(&target).await.map_err(local_error)?;
+            } else {
+                let parent = target.parent().ok_or("s3.localError")?;
+                fs::create_dir_all(parent).await.map_err(local_error)?;
+                let mut file = File::create_new(&target).await.map_err(local_error)?;
+                let bytes = self
+                    .download_file(&location.bucket, &object.key, &mut file, |bytes, _| {
+                        progress(transferred.saturating_add(bytes), Some(total));
+                    })
+                    .await?;
+                transferred = transferred.saturating_add(bytes);
+            }
+        }
+        require_absent(path).await?;
+        std::fs::rename(contents, path).map_err(local_error)?;
+        Ok(())
+    }
+
+    async fn download_file(
+        &self,
+        bucket: &str,
+        key: &str,
+        file: &mut File,
+        mut progress: impl FnMut(u64, Option<u64>),
+    ) -> Result<u64, String> {
+        let mut response = self.empty_request(Method::GET, bucket, key, &[]).await?;
+        let total = response.content_length();
+        let mut received = 0u64;
+        progress(received, total);
+        while let Some(chunk) = response.chunk().await.map_err(transport_error)? {
+            file.write_all(&chunk).await.map_err(local_error)?;
+            received += chunk.len() as u64;
+            progress(received, total);
+        }
+        file.flush().await.map_err(local_error)?;
+        Ok(received)
+    }
+}
+
+async fn require_absent(path: &Path) -> Result<(), String> {
+    match fs::symlink_metadata(path).await {
+        Ok(_) => Err("s3.downloadExists".into()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(local_error(error)),
+    }
+}

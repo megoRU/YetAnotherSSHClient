@@ -1150,7 +1150,7 @@ fn list_connections() -> (String, bool) {
         .favorites
         .iter()
         .filter(|favorite| {
-            favorite
+            favorite.s3.is_none() && favorite
                 .id
                 .as_ref()
                 .map(|id| allowed.contains(&id))

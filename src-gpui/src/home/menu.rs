@@ -152,6 +152,11 @@ impl Client {
             ("copy", "common.duplicate"),
             ("trash-2", "common.delete"),
         ] {
+            if self.config.favorites[index].s3.is_some()
+                && matches!(label, "sftp.openSftp" | "mcp.openForMcp" | "forward.title")
+            {
+                continue;
+            }
             let item = row()
                 .id(label)
                 .px(px(16.))
@@ -202,7 +207,9 @@ impl Client {
         } else {
             server.name.clone()
         };
-        let logo = if let Some(os) = server.os_pretty_name.as_deref().filter(|s| !s.is_empty()) {
+        let logo = if server.s3.is_some() {
+            icon("box", 28.).text_color(rgb(p.accent)).into_any_element()
+        } else if let Some(os) = server.os_pretty_name.as_deref().filter(|s| !s.is_empty()) {
             os_icon(os, 28.).into_any_element()
         } else {
             icon("server", 28.)

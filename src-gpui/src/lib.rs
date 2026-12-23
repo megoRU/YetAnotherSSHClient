@@ -16,6 +16,7 @@ pub mod openai_tunnel;
 pub mod paths;
 pub mod sanitize;
 pub mod secrets;
+pub mod s3;
 pub mod sftp;
 pub mod ssh;
 pub mod vault;

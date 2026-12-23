@@ -18,6 +18,7 @@ fn main() {
         ("assets/icons", "", ".svg"),
         ("../public/icons/os", "os/", ".svg"),
         ("../public/icons", "", "48x48.png"),
+        ("../public/icons", "", "128x128.png"),
     ] {
         for file in files(dir, extension) {
             assets.push_str(&format!(r#""app/{prefix}{file}" => include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/{dir}/{file}")),

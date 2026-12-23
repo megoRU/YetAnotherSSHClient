@@ -86,8 +86,15 @@ impl Client {
         let runtime = self.runtime.clone();
         let snapshot = self.config.clone();
         cx.spawn(async move |view, cx| {
-            let Ok(Ok(Some(path))) = prompt.await else {
-                return;
+            let path = match prompt.await {
+                Ok(Ok(Some(path))) => path,
+                Ok(Ok(None)) => return,
+                _ => {
+                    let _ = view.update(cx, |this, cx| {
+                        this.notify_error("settings.export", "common.error", cx)
+                    });
+                    return;
+                }
             };
             let result = runtime
                 .spawn(async move {
@@ -100,11 +107,11 @@ impl Client {
                 })
                 .await;
             let _ = view.update(cx, |this, cx| {
-                this.settings_state.notice = Some(match result {
-                    Ok(Ok(())) => "settings.exportSuccess".into(),
-                    Ok(Err(key)) => key,
-                    Err(_) => "common.error".into(),
-                });
+                match result {
+                    Ok(Ok(())) => this.notify_success("settings.exportSuccess", cx),
+                    Ok(Err(key)) => this.notify_error("settings.export", &key, cx),
+                    Err(_) => this.notify_error("settings.export", "common.error", cx),
+                }
                 cx.notify();
             });
         })
@@ -130,14 +137,11 @@ impl Client {
                 _ => false,
             };
             let _ = view.update(cx, |this, cx| {
-                this.settings_state.notice = Some(
-                    if result {
-                        "settings.exportLogsSuccess"
-                    } else {
-                        "common.error"
-                    }
-                    .into(),
-                );
+                if result {
+                    this.notify_success("settings.exportLogsSuccess", cx);
+                } else {
+                    this.notify_error("settings.exportLogs", "common.error", cx);
+                }
                 cx.notify();
             });
         })
@@ -393,7 +397,11 @@ impl Client {
                 .to_lowercase()
         });
         if extension.trim_matches('.').is_empty() || extension.contains(['/', '\\']) {
-            self.settings_state.notice = Some("settings.fileAssociationInvalidExtension".into());
+            self.notify_error(
+                "settings.fileAssociations",
+                "settings.fileAssociationInvalidExtension",
+                cx,
+            );
             cx.notify();
             return;
         }
@@ -409,9 +417,17 @@ impl Client {
             prompt: None,
         });
         cx.spawn_in(w, async move |this, cx| {
-            if let Ok(Ok(Some(mut files))) = picker.await
-                && let Some(path) = files.pop()
-            {
+            let path = match picker.await {
+                Ok(Ok(Some(mut files))) => files.pop(),
+                Ok(Ok(None)) => None,
+                _ => {
+                    let _ = this.update_in(cx, |this, _, cx| {
+                        this.notify_error("settings.fileAssociations", "common.error", cx)
+                    });
+                    return;
+                }
+            };
+            if let Some(path) = path {
                 let _ = this.update_in(cx, |this, w, cx| {
                     this.config
                         .file_associations
@@ -421,7 +437,27 @@ impl Client {
                             .extension
                             .update(cx, |s, cx| s.set_value("", w, cx));
                     }
-                    this.settings_state.notice = None;
+                    this.save_preferences(cx);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn confirm_association_delete(&mut self, extension: String, cx: &mut Context<Self>) {
+        let prompt = self.confirm_notification(
+            "settings.fileAssociations",
+            self.t("settings.fileAssociationDeleteConfirm")
+                .replace("{extension}", &extension),
+            "common.delete",
+            notifications::NotificationKind::Info,
+            cx,
+        );
+        cx.spawn(async move |view, cx| {
+            if prompt.await == Ok(true) {
+                let _ = view.update(cx, |this, cx| {
+                    this.config.file_associations.remove(&extension);
                     this.save_preferences(cx);
                     cx.notify();
                 });
@@ -587,8 +623,7 @@ impl Client {
                             .child(icon("trash-2", 14.))
                             .child(delete_label.clone())
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.settings_state.deleting = Some(remove.clone());
-                                cx.notify();
+                                this.confirm_association_delete(remove.clone(), cx);
                             })),
                     );
                 let tooltip = path.clone();
@@ -618,34 +653,6 @@ impl Client {
                         )
                         .child(actions),
                 );
-                if self.settings_state.deleting.as_ref() == Some(ext) {
-                    rows = rows.child(
-                        line()
-                            .flex_wrap()
-                            .child(
-                                self.t("settings.fileAssociationDeleteConfirm")
-                                    .replace("{extension}", ext),
-                            )
-                            .child(
-                                self.button("cancel-ext", self.t("common.cancel"), false)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.settings_state.deleting = None;
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                danger("confirm-ext".into())
-                                    .child(delete_label.clone())
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        if let Some(ext) = this.settings_state.deleting.take() {
-                                            this.config.file_associations.remove(&ext);
-                                            this.save_preferences(cx);
-                                            cx.notify();
-                                        }
-                                    })),
-                            ),
-                    );
-                }
             }
             table = table.child(
                 rows.w_full()

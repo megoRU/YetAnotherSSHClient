@@ -19,6 +19,15 @@ mod pty;
 mod scrollbar;
 
 const RIGHT_PADDING: Pixels = px(14.);
+const KEY_CONTEXT: &str = "YasshTerminal";
+
+pub(crate) fn init_terminal_keys(cx: &mut App) {
+    // Root переключает фокус до on_key_down. В терминале обе клавиши нужны PTY.
+    cx.bind_keys([
+        KeyBinding::new("tab", NoAction, Some(KEY_CONTEXT)),
+        KeyBinding::new("shift-tab", NoAction, Some(KEY_CONTEXT)),
+    ]);
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct GridSize {
@@ -62,10 +71,11 @@ impl Geometry {
         }
     }
 
-    fn cell_at(&self, position: Point<Pixels>, offset: usize) -> (CellPoint, Side) {
+    fn cell_at(&self, position: Point<Pixels>, offset: usize, shift: Pixels) -> (CellPoint, Side) {
         let x = (position.x - self.bounds.origin.x) / self.cell.width;
-        let y = (position.y - self.bounds.origin.y) / self.cell.height;
-        let row = (y.floor() as i32).clamp(0, i32::from(self.grid.rows) - 1);
+        let y = (position.y - self.bounds.origin.y - shift) / self.cell.height;
+        let first = if shift > px(0.) { -1 } else { 0 };
+        let row = (y.floor() as i32).clamp(first, i32::from(self.grid.rows) - 1);
         let col = (x.floor() as usize).min(usize::from(self.grid.cols) - 1);
         let side = if x - col as f32 >= 0.5 {
             Side::Right
@@ -124,7 +134,8 @@ pub(super) struct Terminal {
     hovered_link: Option<links::HoveredLink>,
     pressed_link: Option<links::Link>,
     scroll_remainder: f32,
-    pending_scrollbar_offset: Rc<Cell<Option<i32>>>,
+    history_motion: scrollbar::HistoryMotion,
+    pending_scrollbar_offset: Rc<Cell<Option<Pixels>>>,
     marked: String,
 }
 
@@ -172,6 +183,7 @@ impl Terminal {
             hovered_link: None,
             pressed_link: None,
             scroll_remainder: 0.,
+            history_motion: Default::default(),
             pending_scrollbar_offset: Rc::default(),
             marked: String::new(),
         }
@@ -205,6 +217,7 @@ impl Terminal {
             self.selecting = false;
             self.reported_mouse_press = false;
             self.scroll_remainder = 0.;
+            self.history_motion = Default::default();
             self.pending_scrollbar_offset.set(None);
             self.cursor_on = true;
             self.marked.clear();
@@ -217,6 +230,9 @@ impl Terminal {
     fn layout(&mut self, geometry: Geometry, cx: &mut Context<Self>) {
         let previous = self.geometry.replace(geometry);
         let resized = previous.is_none_or(|old| old.grid != geometry.grid);
+        if resized || previous.is_some_and(|old| old.cell.height != geometry.cell.height) {
+            self.history_motion = Default::default();
+        }
         if resized {
             self.term.resize(geometry.grid);
             if let Some(pty) = &self.pty {
@@ -333,8 +349,13 @@ impl Terminal {
                 return false;
             }
             pty::Output::Data(data) => {
-                self.apply_scrollbar_offset();
+                self.apply_scrollbar_offset(window);
                 self.parser.advance(&mut self.term, &data);
+                if self.is_alternate()
+                    || self.term.grid().display_offset() == self.term.grid().history_size()
+                {
+                    self.history_motion = Default::default();
+                }
                 self.cursor_on = true;
                 if self.hovered_link.is_some() {
                     self.update_link_hover(Some(window.mouse_position()), cx);
@@ -391,6 +412,7 @@ impl Terminal {
             let _ = pty.input.send(text);
             self.term.selection = None;
             self.pending_scrollbar_offset.set(None);
+            self.history_motion = Default::default();
             self.term.scroll_display(Scroll::Bottom);
             self.cursor_on = true;
             cx.notify();
@@ -400,6 +422,8 @@ impl Terminal {
 
 impl Render for Terminal {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.apply_scrollbar_offset(window);
+        self.advance_history(window, cx);
         let Some(client) = self.client.upgrade() else {
             return div().id("ssh-terminal");
         };
@@ -423,8 +447,8 @@ impl Render for Terminal {
         if self.settings.scrolling_history != history {
             self.settings.scrolling_history = history;
             self.term.set_options(self.settings.clone());
+            self.history_motion = Default::default();
         }
-        self.apply_scrollbar_offset();
         let link_tooltip = self.link_tooltip(client, window);
         let scrollbar = self.history_scrollbar(theme.foreground);
         let entity = cx.entity();
@@ -458,6 +482,7 @@ impl Render for Terminal {
             .overflow_hidden()
             .when(link_tooltip.is_some(), |div| div.cursor_pointer())
             .track_focus(&self.focus)
+            .key_context(KEY_CONTEXT)
             .on_key_down(cx.listener(Self::key_down))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::select_start))
             .on_mouse_move(cx.listener(Self::select_move))
@@ -474,7 +499,9 @@ impl Render for Terminal {
                     this.right_click(event, context_menu, window, cx);
                 }),
             )
-            .on_scroll(cx.listener(move |this, event, _, cx| this.scroll(event, sensitivity, cx)))
+            .on_scroll(cx.listener(move |this, event, window, cx| {
+                this.scroll(event, sensitivity, window, cx)
+            }))
             .child(
                 canvas(
                     {
@@ -500,8 +527,15 @@ impl Render for Terminal {
                             cx,
                         );
                         entity.update(cx, |terminal, _| {
-                            terminal
-                                .paint_grid(geometry, theme, &font, font_size, highlight, window);
+                            let mut bounds = geometry.bounds;
+                            bounds.size.height = cell.height * f32::from(geometry.grid.rows);
+                            let mask = (terminal.history_motion.shift > px(0.))
+                                .then_some(ContentMask { bounds });
+                            window.with_content_mask(mask, |window| {
+                                terminal.paint_grid(
+                                    geometry, theme, &font, font_size, highlight, window,
+                                );
+                            });
                         });
                     },
                 )

@@ -4,16 +4,20 @@
 mod hmr;
 
 mod catalog;
+mod file_drag;
 mod forwarding;
 mod home;
 mod instance;
 mod mcp_tab;
+mod notifications;
 mod onboarding;
 mod preferences;
 mod remote;
+mod s3_tab;
 mod services;
 mod settings;
 mod shell;
+mod transfer_sound;
 mod ui;
 mod updater;
 
@@ -56,6 +60,7 @@ fn main() {
         .run(move |cx| {
             cx.set_app_identity("com.yash.client", "YASSH Client");
             gpui_component::init(cx);
+            remote::init_terminal_keys(cx);
             #[cfg(windows)]
             handle.spawn_blocking(updater::cleanup_packages);
             cx.text_system()
@@ -94,6 +99,7 @@ fn main() {
                     ));
                     let view =
                         cx.new(|cx| Client::new(handle, config, state, app_backend, window, cx));
+                    file_drag::install(window, view.downgrade());
                     if !view.read(cx).config_error {
                         window.on_next_frame(|_, _| updater::ready());
                     }
@@ -129,11 +135,13 @@ struct Client {
     preferences: preferences::State,
     save_task: Option<Task<()>>,
     config_error: bool,
+    notifications: notifications::Notifications,
     ui: Resources,
     page: Page,
     search: Entity<InputState>,
     sidebar_search: Entity<InputState>,
     remotes: std::collections::BTreeMap<usize, Remote>,
+    s3_tabs: std::collections::BTreeMap<usize, s3_tab::S3Tab>,
     ssh_monitor: Option<remote::ActiveMonitor>,
     forwards: std::collections::BTreeMap<usize, forwarding::ForwardTab>,
     mcp_tabs: std::collections::BTreeMap<usize, mcp_tab::McpTab>,
@@ -252,7 +260,7 @@ impl Client {
         })
         .detach();
         cx.observe_keystrokes(|this, event, _, cx| {
-            if event.keystroke.key == "escape" {
+            if event.keystroke.key == "escape" && !this.notifications.modal_open() {
                 this.dismiss_overlay(cx);
             }
         })
@@ -270,6 +278,7 @@ impl Client {
             save_task: None,
             runtime,
             config_error: config.is_none(),
+            notifications: notifications::Notifications::new(cx),
             config: config.unwrap_or_default(),
             ui,
             page: if welcome {
@@ -280,6 +289,7 @@ impl Client {
             search,
             sidebar_search,
             remotes: Default::default(),
+            s3_tabs: Default::default(),
             ssh_monitor: None,
             forwards: Default::default(),
             mcp_tabs: Default::default(),
@@ -293,7 +303,14 @@ impl Client {
         instance::watch(window, cx);
         client.sync_theme(window, cx);
         client.start_services(window, cx);
-        client.check_backup_vault(cx);
+        client.check_backup_vault(window, cx);
+        if client.config_error {
+            client.notify_error("common.error", "gpui.issue", cx);
+        }
+        if std::env::var_os("YASSH_UPDATE_FAILED").is_some() {
+            client.notify_error("settings.updates", "gpui.installFailed", cx);
+        }
+        client.start_update_checks(cx);
         client
     }
 
@@ -451,6 +468,7 @@ impl Client {
                 .filter_map(Remote::connected_server_id)
                 .collect(),
         );
+        let notification = self.notification_overlay(window, cx);
         let p = self.ui.palette();
         let body = match self.page {
             Page::Welcome(step) => self.onboarding(step, cx),
@@ -467,11 +485,18 @@ impl Client {
             .font_family(self.config.ui_font_name.clone())
             .text_size(px(self.font()))
             .line_height(relative(1.5))
+            .when(self.accepts_external_file_drop(), |d| {
+                d.on_drop(cx.listener(Self::drop_external_files_in_current_directory))
+            })
             .child(self.title_bar(window, cx))
             .child(body)
             .children(self.home_overlay(cx))
+            .children(self.s3_overlay(cx))
             .children(self.sftp_dialog_overlay(cx))
             .children(self.mcp_confirmation(cx))
+            .children(self.vault_unlock_overlay(cx))
             .children(self.backup_key_overlay(cx))
+            .children(notification)
+            .children(self.toast_overlay(cx))
     }
 }

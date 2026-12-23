@@ -181,7 +181,12 @@ fn server_details(c: &Client, server: &SshConfig, compact: bool) -> Div {
         )
 }
 
-pub(super) fn connection_spinner(id: &'static str, size: f32, color: u32, period_ms: u64) -> impl IntoElement {
+pub(crate) fn connection_spinner(
+    id: &'static str,
+    size: f32,
+    color: u32,
+    period_ms: u64,
+) -> impl IntoElement {
     icon("loader-circle", size)
         .text_color(rgb(color))
         .with_animation(
@@ -237,9 +242,13 @@ impl Remote {
         match self.phase {
             Phase::Fingerprint(_) => self.fingerprint_focus.focus(window, cx),
             Phase::Challenge(_, _) => self.secret.update(cx, |input, cx| input.focus(window, cx)),
-            Phase::Ready(_) if !self.dir.path.is_empty() && self.browser.dialog.is_none() => {
-                self.browser.focus_list(window, cx);
-            }
+            Phase::Ready(_) if !self.dir.path.is_empty() => match &self.browser.dialog {
+                Some(super::file_actions::FileDialog::Overwrite { focus, .. }) => {
+                    focus.focus(window, cx);
+                }
+                None => self.browser.focus_list(window, cx),
+                _ => {}
+            },
             _ => {}
         }
     }
@@ -272,64 +281,79 @@ impl Remote {
                     .child(content),
             )
     }
+}
 
+pub(crate) fn connection_diagram(
+    c: &Client,
+    destination: &str,
+    spinning: bool,
+    opening: bool,
+) -> Div {
+    let p = c.ui.palette();
+    let node = |glyph, spinning, ready| {
+        center()
+            .relative()
+            .size(px(44.))
+            .when(spinning, |d| {
+                d.child(
+                    ConnectionRing {
+                        color: p.accent,
+                        turn: 0.,
+                    }
+                    .with_animation(
+                        "sftp-connection-ring",
+                        Animation::new(Duration::from_millis(1500)).repeat(),
+                        |mut ring, turn| {
+                            ring.turn = turn;
+                            ring
+                        },
+                    ),
+                )
+            })
+            .child(
+                center()
+                    .size_full()
+                    .rounded_full()
+                    .bg(rgb(if ready { p.accent } else { p.hover }))
+                    .text_color(rgb(if ready { 0xffffff } else { p.muted }))
+                    .when(!ready, |d| d.border_1().border_color(rgba(p.border)))
+                    .child(icon(glyph, 22.)),
+            )
+    };
+    row()
+        .relative()
+        .h(px(60.))
+        .px(px(20.))
+        .justify_between()
+        .child(
+            div()
+                .absolute()
+                .left(px(42.))
+                .right(px(42.))
+                .top(px(29.))
+                .h(px(2.))
+                .bg(if opening {
+                    rgb(p.accent)
+                } else {
+                    rgba(p.border)
+                }),
+        )
+        .child(node("plug", spinning, true))
+        .child(node(destination, false, opening))
+}
+
+impl Remote {
     pub(super) fn connection_progress(&self, c: &Client, opening: bool, cx: &Context<Client>) -> Div {
         let p = c.ui.palette();
         let tab = self.tab;
-        let node = |glyph, spinning, ready| {
-            center()
-                .relative()
-                .size(px(44.))
-                .when(spinning, |d| {
-                    d.child(
-                        ConnectionRing {
-                            color: p.accent,
-                            turn: 0.,
-                        }
-                        .with_animation(
-                            "sftp-connection-ring",
-                            Animation::new(Duration::from_millis(1500)).repeat(),
-                            |mut ring, turn| {
-                                ring.turn = turn;
-                                ring
-                            },
-                        ),
-                    )
-                })
-                .child(
-                    center()
-                        .size_full()
-                        .rounded_full()
-                        .bg(rgb(if ready { p.accent } else { p.hover }))
-                        .text_color(rgb(if ready { 0xffffff } else { p.muted }))
-                        .when(!ready, |d| d.border_1().border_color(rgba(p.border)))
-                        .child(icon(glyph, 22.)),
-                )
-        };
         column()
             .gap(px(if self.files { 44. } else { 50. }))
-            .child(
-                row()
-                    .relative()
-                    .h(px(60.))
-                    .px(px(20.))
-                    .justify_between()
-                    .child(
-                        div()
-                            .absolute()
-                            .left(px(42.))
-                            .right(px(42.))
-                            .top(px(29.))
-                            .h(px(2.))
-                            .bg(if opening {
-                                rgb(p.accent)
-                            } else {
-                                rgba(p.border)
-                            }),
-                    )
-                    .child(node("plug", self.files || !opening, true))
-                    .child(node(if self.files { "folder" } else { "terminal" }, false, opening)),
-            )
+            .child(connection_diagram(
+                c,
+                if self.files { "folder" } else { "terminal" },
+                self.files || !opening,
+                opening,
+            ))
             .child(
                 center()
                     .gap(px(12.))

@@ -1,6 +1,10 @@
 use super::*;
+
+pub(super) fn s3_size_label(bytes: u64) -> String {
+    browser::size_label(bytes)
+}
 use std::sync::Arc;
-mod browser;
+pub(super) mod browser;
 mod connection;
 mod file_actions;
 mod local_tab;
@@ -8,6 +12,8 @@ mod monitor;
 mod sftp_connection;
 mod ssh_tab;
 mod terminal;
+pub(super) use sftp_connection::{connection_diagram, connection_spinner};
+pub(crate) use terminal::init_terminal_keys;
 pub(crate) use monitor::ActiveMonitor;
 pub(crate) use local_tab::LocalTab;
 use std::time::{Duration, Instant};
@@ -31,7 +37,7 @@ enum Phase {
 #[derive(Default)]
 struct Directory {
     path: String,
-    entries: Vec<files::FileEntry>,
+    entries: Arc<[files::FileEntry]>,
 }
 
 pub struct Remote {
@@ -60,6 +66,14 @@ pub struct Remote {
 }
 
 impl Remote {
+    fn accepts_external_file_drop(&self) -> bool {
+        self.files
+            && matches!(self.phase, Phase::Ready(_))
+            && !self.dir.path.is_empty()
+            && self.pending.is_none()
+            && self.browser.dialog.is_none()
+    }
+
     pub fn forwarding_profile(&self, cx: &App) -> Option<(SshConfig, Arc<SessionAuth>)> {
         let server = self.saved
             .clone()
@@ -77,9 +91,36 @@ impl Remote {
 }
 
 impl Client {
+    pub(crate) fn accepts_external_file_drop(&self) -> bool {
+        matches!(self.page, Page::Remote(tab) if self.remotes.get(&tab).is_some_and(Remote::accepts_external_file_drop)
+            || self.s3_tabs.get(&tab).is_some_and(crate::s3_tab::S3Tab::accepts_file_drop))
+    }
+
+    pub(crate) fn drop_external_files_in_current_directory(
+        &mut self,
+        paths: &ExternalPaths,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Page::Remote(tab) = self.page
+            && self.s3_tabs.get(&tab).is_some_and(crate::s3_tab::S3Tab::accepts_file_drop)
+        {
+            self.upload_s3(tab, paths.paths().to_vec(), None, w, cx);
+            return;
+        }
+        if let Page::Remote(tab) = self.page
+            && let Some(remote) = self.remotes.get(&tab)
+            && remote.accepts_external_file_drop()
+        {
+            let path = remote.dir.path.clone();
+            self.drop_external_files(tab, &path, paths, w, cx);
+        }
+    }
+
     pub fn close_remote(&mut self, tab: usize, cx: &mut Context<Self>) {
         if self.local_tabs.remove(&tab).is_some()
             || self.mcp_tabs.remove(&tab).is_some()
+            || self.close_s3(tab)
             || self.close_forwarding(tab)
         {
             if self.page == Page::Remote(tab) {
@@ -113,6 +154,10 @@ impl Client {
         cx: &mut Context<Self>,
     ) {
         let saved = index.map(|i| self.config.favorites[i].clone());
+        if let Some(server) = saved.as_ref().filter(|server| server.s3.is_some()) {
+            self.open_s3(Some(server.clone()), false, window, cx);
+            return;
+        }
         self.open_remote_profile(saved, files, window, cx);
     }
 
@@ -250,7 +295,14 @@ impl Client {
                                 input.focus(window, cx);
                             });
                         }
-                        remote.error = Some(key);
+                        if remote.files && matches!(remote.phase, Phase::Ready(_)) {
+                            if remote.dir.path.is_empty() {
+                                remote.error = Some(key.clone());
+                            }
+                            this.notify_error("common.error", &key, cx);
+                        } else {
+                            remote.error = Some(key);
+                        }
                     }
                 }
                 if let Some(remote) = this.remotes.get_mut(&tab)
@@ -474,6 +526,7 @@ impl Client {
             !self.config.favorites.iter().any(|server| catalog::same_server(server, previous))
         }) {
             self.home_state.notice = Some("gpui.catalogConflict");
+            self.notify_error("common.error", "gpui.catalogConflict", cx);
             return Err("gpui.catalogConflict");
         }
         let saved = if is_new {
@@ -525,7 +578,7 @@ impl Client {
                         .await
                         .map_err(|message| yassh_gpui::i18n::t("errors.readdirError", &[("message", &message)]))?;
                     let entries = files::readdir(&sftp, &path).await?;
-                    Ok(Directory { path, entries })
+                    Ok(Directory { path, entries: entries.into() })
                 })
                 .await
                 .map_err(|_| "common.tcpTimeout".to_owned())?

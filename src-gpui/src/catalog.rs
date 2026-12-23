@@ -6,6 +6,9 @@ use yassh_gpui::paths;
 use yassh_gpui::vault;
 
 pub fn same_server(left: &config::SshConfig, right: &config::SshConfig) -> bool {
+    if left.s3.is_some() != right.s3.is_some() {
+        return false;
+    }
     if left.id.is_none() && right.id.is_none() {
         return left.name == right.name
             && left.host == right.host
@@ -104,7 +107,7 @@ impl Client {
             }
             Err(key) => {
                 self.home_state.notice = Some(key);
-                cx.notify();
+                self.notify_error("common.error", key, cx);
                 return false;
             }
         }
@@ -159,6 +162,22 @@ fn save(
         })
         .collect();
     let mut system_secrets = Vec::new();
+    // S3 uses the same protected credential slot as an SSH password.
+    // Consume a newly entered secret before serializing the favorite.
+    for favorite in next.favorites.iter_mut().filter(|favorite| favorite.s3.is_some()) {
+        let Some(secret) = favorite.password.take() else { continue };
+        let id = favorite.id.as_ref().ok_or(ERROR)?;
+        let store = disk.encrypted_passwords.get_or_insert_default();
+        let sealed = vault::is_unlocked();
+        if sealed {
+            store.insert(id.clone(), vault::encrypt(&secret).map_err(|_| ERROR)?);
+        } else {
+            store.remove(id);
+        }
+        let fresh = !previous.favorites.iter().any(|server| server.id.as_ref() == Some(id));
+        system_secrets.push((Slot::Password(id.clone()), secret, sealed, fresh));
+        object.insert("encryptedPasswords".into(), serde_json::to_value(store).map_err(|_| ERROR)?);
+    }
     for (key, store, slot, legacy_value) in [
         (
             "encryptedPasswords",
@@ -186,7 +205,7 @@ fn save(
                 source.id.as_deref(),
                 id,
                 legacy_value,
-            )?);
+            )?.map(|(slot, value)| (slot, value, false, true)));
         }
         if let Some(store) = store.as_ref() {
             object.insert(key.into(), serde_json::to_value(store).map_err(|_| ERROR)?);
@@ -217,11 +236,21 @@ fn save(
     let updated = serde_json::to_vec_pretty(&value).map_err(|_| ERROR)?;
     let mut written = Vec::new();
     let result = (|| {
-        for (slot, value) in &system_secrets {
+        for (slot, value, sealed, fresh) in &system_secrets {
+            let previous = match keychain::read_slot_checked(slot) {
+                Ok(previous) => previous,
+                Err(_) if *sealed && *fresh => None,
+                Err(_) => return Err(ERROR),
+            };
             if !keychain::write_slot(slot, value) {
+                // An encrypted vault entry is sufficient when there is no
+                // previous cache value that could become stale.
+                if *sealed && previous.is_none() {
+                    continue;
+                }
                 return Err(ERROR);
             }
-            written.push(slot);
+            written.push((slot, previous));
         }
         match (std::fs::read(&path), original) {
             (Ok(current), Some(original)) if current == original => {}
@@ -231,8 +260,12 @@ fn save(
         config::write_atomic_sync(&path, &updated).map_err(|_| ERROR)
     })();
     if let Err(error) = result {
-        for slot in written {
-            keychain::delete_slot(slot);
+        for (slot, previous) in written {
+            if let Some(previous) = previous {
+                keychain::write_slot(slot, &previous);
+            } else {
+                keychain::delete_slot(slot);
+            }
         }
         return Err(error);
     }

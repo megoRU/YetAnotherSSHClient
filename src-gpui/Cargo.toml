@@ -1,6 +1,6 @@
 [package]
 name = "yassh-gpui"
-version = "5.0.1"
+version = "5.0.0"
 edition = "2024"
 publish = false
 
@@ -47,12 +47,16 @@ gpui-base = "=1.0.0"
 gpui_platform = { version = "=0.3.0", features = ["wayland", "x11", "font-kit"] }
 gpui-component = "=1.0.0"
 gpui-kit-assets = "=1.0.0"
+image = { version = "0.25", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-std", "io-util", "sync", "time", "fs", "process"] }
 futures = "0.3"
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
-reqwest = { version = "0.13", default-features = false, features = ["rustls", "json"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "stream"] }
+hmac = "0.13"
+sha2 = "0.11"
+roxmltree = "0.21"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 russh = "0.63.3"
 russh-sftp = "3.0.0"
@@ -84,13 +88,39 @@ gpui_platform = { version = "=0.3.0", features = ["runtime_shaders"] }
 raw-window-handle = "0.6"
 windows-sys = { version = "0.61.2", features = [
     "Win32_Foundation", "Win32_System_SystemInformation", "Win32_System_Threading",
+    "Win32_Media_Audio",
     "Win32_Security", "Win32_System_LibraryLoader", "Win32_System_JobObjects",
     "Win32_UI_HiDpi", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_System_Registry",
+    "Win32_Graphics_Gdi", "Win32_System_Com",
     "Wdk_System_SystemServices",
 ] }
 
+[patch.crates-io]
+gpui = { path = "vendor/gpui" }
+gpui-base = { path = "vendor/gpui-base" }
+gpui_platform_windows = { path = "vendor/gpui_platform_windows" }
+
 [profile.dev]
 debug = 0
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 0
+
+[profile.dev.package.gpui]
+opt-level = 2
+debug-assertions = false
+
+[profile.dev.package.gpui-base]
+opt-level = 2
+debug-assertions = false
+
+[profile.dev.package.gpui-component]
+opt-level = 2
+debug-assertions = false
+
+[profile.dev.package.taffy]
+opt-level = 2
 
 [profile.dev.package.gpui_renderer_d3d11]
 debug-assertions = false

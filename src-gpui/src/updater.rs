@@ -31,6 +31,7 @@ struct Package {
 #[derive(Clone)]
 pub(crate) struct Release {
     pub version: String,
+    pub notes: Option<String>,
     inner: engine::Release,
 }
 
@@ -175,11 +176,86 @@ fn config() -> engine::Result<EngineConfig> {
 pub(crate) fn check() -> Result<Option<Release>, String> {
     let engine = UpdateEngine::new(Source, config().map_err(|e| e.to_string())?);
     engine.check().map_err(|e| e.to_string()).map(|r| {
-        r.map(|inner| Release {
-            version: inner.version.to_string(),
-            inner,
+        r.map(|inner| {
+            let version = inner.version.to_string();
+            let notes = inner.notes.as_deref().and_then(normalize_release_notes);
+            Release {
+                version,
+                notes,
+                inner,
+            }
         })
     })
+}
+
+pub(crate) fn fetch_release_notes(version: &str) -> Option<String> {
+    #[derive(Deserialize)]
+    struct GithubRelease {
+        body: Option<String>,
+    }
+    let agent = ureq::Agent::config_builder()
+        .https_only(true)
+        .timeout_global(Some(Duration::from_secs(8)))
+        .build()
+        .new_agent();
+    for tag in [version.to_owned(), format!("v{version}")] {
+        let response = agent
+            .get(format!(
+                "https://api.github.com/repos/megoRU/YetAnotherSSHClient/releases/tags/{tag}"
+            ))
+            .header("Accept", "application/vnd.github+json")
+            .header("User-Agent", "YetAnotherSSHClient")
+            .call();
+        if let Ok(mut response) = response
+            && let Ok(body) = response
+                .body_mut()
+                .with_config()
+                .limit(2_000_000)
+                .read_to_string()
+            && let Ok(release) = serde_json::from_str::<GithubRelease>(&body)
+            && let Some(notes) = release.body.filter(|notes| !notes.trim().is_empty())
+        {
+            return normalize_release_notes(&notes);
+        }
+    }
+    None
+}
+
+fn normalize_release_notes(notes: &str) -> Option<String> {
+    let mut notes = notes
+        .replace("\\r\\n", "\n")
+        .replace("\\n", "\n")
+        .replace("\r\n", "\n");
+    let html = regex::Regex::new(r"(?is)<[a-z][^>]*>").unwrap();
+    let rules: &[(&str, &str)] = if html.is_match(&notes) {
+        &[
+            (r"(?i)</(?:li|p|div|h[1-6])>|<br\s*/?>", "\n"),
+            (r"(?i)<li>", "• "),
+            (r"<[^>]+>", ""),
+        ]
+    } else {
+        &[
+            (r"(?m)^#{1,6}\s+", ""),
+            (r"(?m)^\s*[*+-]\s+", "• "),
+            (r"\*\*(.*?)\*\*|__(.*?)__", "$1$2"),
+            (r"\*(.*?)\*|_(.*?)_", "$1$2"),
+            (r"\x60([^\x60]+)\x60", "$1"),
+            (r"\[([^\]]+)\]\(([^)]+)\)", "$1 ($2)"),
+        ]
+    };
+    for (pattern, replacement) in rules {
+        notes = regex::Regex::new(pattern)
+            .unwrap()
+            .replace_all(&notes, *replacement)
+            .into_owned();
+    }
+    let notes = notes
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+    (!notes.is_empty()).then_some(notes)
 }
 
 fn verify(path: &Path, release: &engine::Release) -> engine::Result<()> {

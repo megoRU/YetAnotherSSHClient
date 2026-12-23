@@ -113,7 +113,7 @@ pub(super) fn resolve_target(
         .favorites
         .iter()
         .filter(|favorite| {
-            favorite
+            favorite.s3.is_none() && favorite
                 .id
                 .as_ref()
                 .is_some_and(|id| config.mcp_allowed_server_ids.contains(id))
@@ -145,6 +145,9 @@ pub(super) async fn list_servers(app: &AppHandle, state: &Arc<McpState>) -> (Str
     }
     let mut servers = Vec::new();
     for favorite in &config.favorites {
+        if favorite.s3.is_some() {
+            continue;
+        }
         let Some(id) = favorite.id.as_deref().filter(|id| {
             config
                 .mcp_allowed_server_ids

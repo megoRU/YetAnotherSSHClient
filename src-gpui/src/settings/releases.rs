@@ -1,15 +1,13 @@
 use super::*;
 use crate::updater::{self, Progress};
 
-const RELEASES: &str = "https://github.com/megoRU/YetAnotherSSHClient/releases";
-
 #[derive(Default)]
 pub(super) enum ReleaseCheck {
     #[default]
     Idle,
     Pending,
     NoUpdate,
-    Available(Box<updater::Release>),
+    Available,
     Downloading(Progress),
     Ready(Box<updater::Downloaded>),
     Installing,
@@ -17,20 +15,114 @@ pub(super) enum ReleaseCheck {
 }
 
 impl Client {
+    pub(crate) fn start_update_checks(&self, cx: &mut Context<Self>) {
+        cx.spawn(async move |view, cx| {
+            let mut delay = std::time::Duration::from_secs(5);
+            loop {
+                cx.background_executor().timer(delay).await;
+                delay = std::time::Duration::from_secs(6 * 60 * 60);
+                if view
+                    .update(cx, |this, cx| {
+                        if matches!(
+                            this.settings_state.release_check,
+                            ReleaseCheck::Idle | ReleaseCheck::NoUpdate
+                        ) && this
+                            .settings_state
+                            .last_release_check
+                            .is_none_or(|last| last.elapsed() >= delay)
+                        {
+                            this.check_release(false, cx);
+                        }
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn check_release(&mut self, manual: bool, cx: &mut Context<Self>) {
+        self.settings_state.last_release_check = Some(std::time::Instant::now());
+        self.settings_state.release_check = ReleaseCheck::Pending;
+        self.settings_state.release_info = None;
+        self.settings_state.show_release_notes = false;
+        let task = self.runtime.spawn_blocking(updater::check);
+        cx.spawn(async move |view, cx| {
+            let result = task.await.map_err(|e| e.to_string()).and_then(|r| r);
+            let _ = view.update(cx, |this, cx| {
+                this.settings_state.release_check = match result {
+                    Ok(Some(release)) => {
+                        if release.notes.is_none() {
+                            this.load_release_notes(release.version.clone(), cx);
+                        }
+                        this.settings_state.release_info = Some(release);
+                        ReleaseCheck::Available
+                    }
+                    Ok(None) => ReleaseCheck::NoUpdate,
+                    Err(message) => {
+                        yassh_gpui::logger::warn("Updater", &message);
+                        if manual {
+                            let details =
+                                format!("{}\n\n{message}", this.t("gpui.releaseCheckFailed"));
+                            this.notify_error("settings.updates", &details, cx);
+                            ReleaseCheck::Failed("gpui.releaseCheckFailed")
+                        } else {
+                            ReleaseCheck::Idle
+                        }
+                    }
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn load_release_notes(&self, version: String, cx: &mut Context<Self>) {
+        let requested = version.clone();
+        let task = self
+            .runtime
+            .spawn_blocking(move || updater::fetch_release_notes(&requested));
+        cx.spawn(async move |view, cx| {
+            if let Ok(Some(notes)) = task.await {
+                let _ = view.update(cx, |this, cx| {
+                    if let Some(release) = this.settings_state.release_info.as_mut()
+                        && release.version == version
+                        && release.notes.is_none()
+                    {
+                        release.notes = Some(notes);
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
     fn update_action(&mut self, cx: &mut Context<Self>) {
         use ReleaseCheck::*;
-        let error = match &self.settings_state.release_check {
-            Available(_) => "gpui.downloadFailed",
+        let state = &self.settings_state.release_check;
+        if matches!(state, Idle | NoUpdate | Failed(_)) {
+            self.check_release(true, cx);
+            return;
+        }
+        let error = match state {
+            Available => "gpui.downloadFailed",
             Ready(_) if self.settings_state.can_close() && !self.config_error => {
                 "gpui.installFailed"
             }
-            Idle | NoUpdate | Failed(_) => "gpui.releaseCheckFailed",
             _ => return,
         };
         let state = std::mem::take(&mut self.settings_state.release_check);
         let runtime = self.runtime.clone();
         let task = match state {
-            Available(release) => {
+            Available => {
+                let Some(release) = self.settings_state.release_info.clone() else {
+                    self.check_release(true, cx);
+                    return;
+                };
                 self.settings_state.release_check = Downloading(Progress::Downloading(0, None));
                 let (tx, mut rx) = tokio::sync::watch::channel(Progress::Downloading(0, None));
                 cx.spawn(async move |view, cx| {
@@ -76,30 +168,23 @@ impl Client {
                     result.map(|_| Installing)
                 })
             }
-            _ => {
-                self.settings_state.release_check = Pending;
-                runtime.spawn_blocking(|| {
-                    updater::check().map(|release| match release {
-                        Some(r) => Available(Box::new(r)),
-                        None => NoUpdate,
-                    })
-                })
-            }
+            _ => unreachable!(),
         };
         cx.spawn(async move |view, cx| {
-            let state = task
-                .await
-                .map_err(|e| e.to_string())
-                .and_then(|r| r)
-                .unwrap_or_else(|message| {
-                    yassh_gpui::logger::warn("Updater", &message);
-                    Failed(error)
-                });
+            let result = task.await.map_err(|e| e.to_string()).and_then(|r| r);
             let _ = view.update(cx, |this, cx| {
-                let quit = matches!(state, Installing);
-                this.settings_state.release_check = state;
+                this.settings_state.release_check = match result {
+                    Ok(state) => state,
+                    Err(message) => {
+                        yassh_gpui::logger::warn("Updater", &message);
+                        let details = format!("{}\n\n{message}", this.t(error));
+                        this.notify_error("settings.updates", &details, cx);
+                        // The release remains available for another download attempt.
+                        Available
+                    }
+                };
                 cx.notify();
-                if quit {
+                if matches!(this.settings_state.release_check, Installing) {
                     cx.quit();
                 }
             });
@@ -108,75 +193,112 @@ impl Client {
         cx.notify();
     }
 
+    pub(super) fn release_status(&self) -> String {
+        use ReleaseCheck::*;
+        match &self.settings_state.release_check {
+            Idle | NoUpdate => self.t("settings.latestVersionInstalled"),
+            Pending => self.t("settings.checkingUpdates"),
+            Available => self.t("settings.newVersionAvailableNotice").replace(
+                "{version}",
+                self.settings_state
+                    .release_info
+                    .as_ref()
+                    .map_or("", |r| r.version.as_str()),
+            ),
+            Downloading(Progress::Downloading(..)) => self.t("settings.downloadingUpdate"),
+            Downloading(Progress::Verifying) => self.t("gpui.verifying"),
+            Ready(_) => self.t("settings.readyToInstall"),
+            Installing => self.t("settings.installingUpdate"),
+            Failed(key) => format!("{}: {}", self.t("common.error"), self.t(key)),
+        }
+    }
+
     pub(super) fn release_check_view(&self, cx: &Context<Self>) -> Div {
         use ReleaseCheck::*;
         let state = &self.settings_state.release_check;
-        let (label, status, enabled) = match state {
-            Idle => ("settings.checkUpdates", None, true),
-            Pending => ("settings.checkingUpdates", None, false),
-            NoUpdate => (
-                "settings.checkUpdates",
-                Some(self.t("settings.noUpdates")),
-                true,
-            ),
-            Available(r) => (
-                "settings.downloadUpdate",
-                Some(
-                    self.t("gpui.releaseAvailable")
-                        .replace("{version}", &r.version),
-                ),
-                true,
-            ),
-            Downloading(Progress::Downloading(done, total)) => (
-                "settings.downloadingUpdate",
-                total
-                    .filter(|n| *n > 0)
-                    .map(|total| format!("{}%", done.saturating_mul(100) / total)),
+        let (label, glyph, enabled) = match state {
+            Idle | NoUpdate | Failed(_) => {
+                (self.t("settings.checkUpdates"), Some("refresh-cw"), true)
+            }
+            Pending => (
+                self.t("settings.checkingUpdates"),
+                Some("refresh-cw"),
                 false,
             ),
-            Downloading(Progress::Verifying) => ("gpui.verifying", None, false),
+            Available => (self.t("settings.downloadUpdate"), None, true),
+            Downloading(Progress::Downloading(done, Some(total))) if *total > 0 => (
+                self.t("settings.downloadingButton")
+                    .replace("{downloaded}", &(done / (1024 * 1024)).to_string())
+                    .replace("{total}", &total.div_ceil(1024 * 1024).to_string()),
+                Some("download"),
+                false,
+            ),
+            Downloading(Progress::Downloading(..)) => (
+                self.t("settings.downloadingUpdate"),
+                Some("download"),
+                false,
+            ),
+            Downloading(Progress::Verifying) => (self.t("gpui.verifying"), None, false),
             Ready(_) => (
-                "settings.restartAndInstall",
-                Some(self.t("settings.readyToInstall")),
+                self.t("settings.restartAndInstall"),
+                None,
                 self.settings_state.can_close() && !self.config_error,
             ),
-            Installing => ("settings.installingUpdate", None, false),
-            Failed(key) => ("settings.checkUpdates", Some(self.t(key)), true),
+            Installing => (self.t("settings.installingUpdate"), None, false),
         };
-        column()
-            .gap(px(8.))
-            .items_end()
+        let available = self.settings_state.release_info.is_some();
+        row()
+            .flex_none()
+            .gap(px(10.))
+            .when(available, |d| {
+                d.child(
+                    self.button("release-notes", icon("file-text", 14.), false)
+                        .child(self.t("settings.whatsNew"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.settings_state.show_release_notes =
+                                !this.settings_state.show_release_notes;
+                            cx.notify();
+                        })),
+                )
+            })
             .child(
                 self.button(
                     "updates",
-                    icon(
-                        if matches!(state, Available(_)) {
-                            "download"
-                        } else {
-                            "refresh-cw"
-                        },
-                        14.,
-                    ),
-                    false,
+                    row()
+                        .gap(px(8.))
+                        .children(glyph.map(|name| icon(name, 14.)))
+                        .child(label),
+                    available,
                 )
-                .child(self.t(label))
                 .when(!enabled, |d| d.opacity(0.5).cursor_default())
                 .when(enabled, |d| {
                     d.on_click(cx.listener(|this, _, _, cx| this.update_action(cx)))
                 }),
             )
-            .children(status.map(|status| {
-                div()
-                    .text_color(rgb(self.ui.palette().muted))
-                    .text_size(px(self.font() - 1.))
-                    .child(status)
-            }))
-            .when(matches!(state, Available(_) | Failed(_)), |d| {
-                d.child(
-                    self.button("release-page", self.t("gpui.openReleasePage"), false)
-                        .child(icon("external-link", 14.))
-                        .on_click(|_, _, cx| cx.open_url(RELEASES)),
-                )
-            })
+    }
+
+    pub(super) fn release_notes_view(&self) -> Option<Div> {
+        if !self.settings_state.show_release_notes {
+            return None;
+        }
+        let release = self.settings_state.release_info.as_ref()?;
+        let notes = release.notes.as_deref();
+        Some(
+            self.surface()
+                .mt(px(16.))
+                .p(px(20.))
+                .w_full()
+                .text_size(px(self.font() * 0.92))
+                .line_height(relative(1.6))
+                .when(notes.is_none(), |d| {
+                    d.text_color(rgb(self.ui.palette().muted))
+                })
+                .child(gpui_base::SelectableText::new(
+                    "release-notes-text",
+                    notes
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| self.t("settings.noReleaseNotes")),
+                )),
+        )
     }
 }
