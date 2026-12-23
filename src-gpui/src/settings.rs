@@ -77,6 +77,7 @@ pub(super) struct SettingsState {
     copied_format: Option<integrations::McpClientFormat>,
     copy_reset: Option<Task<()>>,
     danger_expanded: HashSet<String>,
+    danger_search_collapsed: HashSet<String>,
     pub(super) filter: Entity<InputState>,
     sidebar: ScrollHandle,
     backup_busy: bool,
@@ -89,14 +90,20 @@ pub(super) struct SettingsState {
 impl SettingsState {
     pub fn new(w: &mut Window, cx: &mut Context<Client>) -> Self {
         let filter = input(String::new(), false, w, cx);
-        cx.subscribe(&filter, |_, _, _: &InputEvent, cx| cx.notify())
-            .detach();
+        cx.subscribe(&filter, |this, _, event, cx| {
+            if matches!(event, InputEvent::Change) {
+                this.settings_state.danger_search_collapsed.clear();
+            }
+            cx.notify();
+        })
+        .detach();
         Self {
             filter,
             format: integrations::McpClientFormat::Claude,
             copied_format: None,
             copy_reset: None,
             danger_expanded: HashSet::new(),
+            danger_search_collapsed: HashSet::new(),
             extension: cx.new(|cx| InputState::new(w, cx).placeholder(".css")),
             expanded: true,
             deleting: None,
@@ -406,9 +413,6 @@ impl Client {
                 .gap(px(10.))
                 .px(px(8.))
                 .pb(px(16.))
-                .mb(px(12.))
-                .border_b_1()
-                .border_color(rgba(p.border))
                 .child(
                     center()
                         .size(px(32.))
@@ -425,14 +429,29 @@ impl Client {
                 ),
         );
         for (i, s) in self.ui.sections.iter().enumerate() {
+            if let Some(category) = &s.category {
+                sidebar = sidebar.child(
+                    row()
+                        .when(i > 0, |d| d.mt(px(10.)))
+                        .mb(px(4.))
+                        .px(px(12.))
+                        .gap(px(10.))
+                        .text_size(px((self.font() * 0.9).max(11.)))
+                        .line_height(relative(1.4))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(p.muted))
+                        .child(self.t(category).to_uppercase())
+                        .child(div().flex_1().h(px(1.)).bg(rgba(p.border))),
+                );
+            }
             let active = i == index;
             let foreground = rgb(if active { 0xffffff } else { p.muted });
             sidebar = sidebar.child(
                 row()
                     .id((if active { "section-active" } else { "section" }, i))
                     .px(px(12.))
-                    .py(px(10.))
-                    .mb(px(4.))
+                    .py(px(7.))
+                    .mb(px(2.))
                     .gap(px(10.))
                     .rounded(px(8.))
                     .cursor_pointer()

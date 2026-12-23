@@ -304,8 +304,8 @@ pub fn read_slot(slot: &Slot) -> Option<String> {
     }
 }
 
-/// Для экспорта отсутствие записи и ошибка чтения имеют разные последствия.
-pub(crate) fn read_slot_checked(slot: &Slot) -> Result<Option<String>, String> {
+/// Читает слот, отличая отсутствие записи от ошибки хранилища.
+pub fn read_slot_checked(slot: &Slot) -> Result<Option<String>, String> {
     let Some(backend) = active_backend() else { return Ok(None) };
     let value = backend.read(service(), &slot.account())?;
     Ok(value.filter(|value| {

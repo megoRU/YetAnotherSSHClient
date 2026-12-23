@@ -45,8 +45,6 @@ fn main() {
         .with_assets(ui::Assets)
         .run(move |cx| {
             gpui_component::init(cx);
-            #[cfg(all(debug_assertions, feature = "hot-reload"))]
-            hmr::init(cx, &handle);
             cx.text_system()
                 .add_fonts(include!(concat!(env!("OUT_DIR"), "/fonts.rs")))
                 .expect("TTF");
@@ -58,7 +56,7 @@ fn main() {
             .detach();
             let mut config = config::load_snapshot();
             let state = preferences::State::load();
-            let bounds = state.bounds(config.as_ref(), cx);
+            let (bounds, display_id) = state.bounds(config.as_ref(), cx);
             if let Some(c) = config.as_mut() {
                 state.apply(c);
                 preferences::State::apply_mcp_token(c);
@@ -66,10 +64,13 @@ fn main() {
             cx.open_window(
                 WindowOptions {
                     window_bounds: Some(bounds),
+                    display_id,
                     window_min_size: Some(size(px(780.), px(520.))),
                     ..gpui_component::TitleBar::window_options()
                 },
                 move |window, cx| {
+                    #[cfg(all(debug_assertions, feature = "hot-reload"))]
+                    hmr::init(cx, &handle, window.window_handle());
                     #[cfg(all(windows, debug_assertions, feature = "hot-reload"))]
                     hmr::set_window_icon(window);
                     window.set_window_title(concat!(
@@ -117,6 +118,7 @@ struct Client {
     ssh_monitor: Option<remote::ActiveMonitor>,
     forwards: std::collections::BTreeMap<usize, forwarding::ForwardTab>,
     mcp_tabs: std::collections::BTreeMap<usize, mcp_tab::McpTab>,
+    local_tabs: std::collections::BTreeMap<usize, remote::LocalTab>,
     next_tab: usize,
     home_state: home::HomeState,
     settings_page: usize,
@@ -136,6 +138,65 @@ fn input(
             .default_value(value)
             .masked(masked)
     })
+}
+
+#[derive(IntoElement)]
+struct TextInput {
+    state: Entity<InputState>,
+    input: Input,
+    disabled: bool,
+}
+
+impl TextInput {
+    fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
+        self
+    }
+
+    fn readonly(mut self, readonly: bool) -> Self {
+        self.input = self.input.readonly(readonly);
+        self
+    }
+}
+
+impl Styled for TextInput {
+    fn style(&mut self) -> &mut StyleRefinement {
+        self.input.style()
+    }
+}
+
+impl RenderOnce for TextInput {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let focused = !self.disabled && self.state.read(cx).has_selection_focus(window, cx);
+        let mut input = self.input.disabled(self.disabled).focus_bordered(false);
+        let mut frame = div().relative().w_full().min_w_0();
+        if focused {
+            let accent = Theme::global(cx).ring;
+            let width = px(3.);
+            // GPUI expands a shadow without increasing its corner radius.
+            // Keep the focus ring concentric with the input, as in App.css.
+            let style = input.style();
+            let radius = style
+                .corner_radii
+                .top_left
+                .unwrap_or_default()
+                .to_pixels(window.rem_size());
+            frame = frame.child(
+                div()
+                    .absolute()
+                    .top(-width)
+                    .bottom(-width)
+                    .left(-width)
+                    .right(-width)
+                    .rounded(radius + width)
+                    .border(width)
+                    .border_color(accent.alpha(0.1))
+                    .opacity(style.opacity.unwrap_or(1.)),
+            );
+            input = input.border_color(accent);
+        }
+        frame.child(input)
+    }
 }
 
 impl Client {
@@ -203,6 +264,7 @@ impl Client {
             ssh_monitor: None,
             forwards: Default::default(),
             mcp_tabs: Default::default(),
+            local_tabs: Default::default(),
             next_tab: 0,
             home_state: Default::default(),
             settings_page,
@@ -326,14 +388,19 @@ impl Client {
             .border_color(rgba(p.border))
             .bg(rgb(p.surface))
     }
-    fn text_input(&self, state: &Entity<InputState>, padding: f32) -> Input {
+    fn text_input(&self, state: &Entity<InputState>, padding: f32) -> TextInput {
         let p = self.ui.palette();
-        Input::new(state)
+        let input = Input::new(state)
             .text_size(px(self.font()))
             .bg(rgb(p.surface))
             .rounded(px(6.))
             .px(px(padding))
-            .min_h(px(self.font() * 1.5 + 2. * padding + 2.))
+            .min_h(px(self.font() * 1.5 + 2. * padding + 2.));
+        TextInput {
+            state: state.clone(),
+            input,
+            disabled: false,
+        }
     }
     fn icon_button(&self, id: impl Into<ElementId>, name: &str, size: f32) -> Stateful<Div> {
         center()

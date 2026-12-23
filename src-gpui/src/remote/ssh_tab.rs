@@ -37,7 +37,8 @@ impl Client {
         }
         let client = cx.entity().downgrade();
         let history = self.config.terminal_scrollback;
-        let terminal = cx.new(|cx| terminal::Terminal::new(client, tab, history, cx));
+        let terminal =
+            cx.new(|cx| terminal::Terminal::new(client, tab, terminal::Source::Ssh, history, cx));
         cx.subscribe_in(
             &terminal,
             window,
@@ -63,6 +64,7 @@ impl Client {
                     terminal::Status::Ended { failed } => {
                         this.ssh_shell_ended(tab, *failed, window, cx);
                     }
+                    terminal::Status::LocalExited(_) | terminal::Status::LocalError(_) => {}
                 }
             },
         )
@@ -151,6 +153,10 @@ impl Client {
     }
 
     pub(crate) fn focus_remote_tab(&self, tab: usize, window: &mut Window, cx: &mut App) {
+        if let Some(local) = self.local_tabs.get(&tab) {
+            local.focus(window, cx);
+            return;
+        }
         if let Some(forward) = self.forwards.get(&tab) {
             forward.focus_confirmation(window, cx);
         }
@@ -183,6 +189,7 @@ impl Client {
             .keys()
             .chain(self.forwards.keys())
             .chain(self.mcp_tabs.keys())
+            .chain(self.local_tabs.keys())
             .copied()
     }
 
@@ -266,7 +273,12 @@ impl Remote {
         }
         let server = self.profile(cx);
         if let Phase::Fingerprint(value) = &self.phase {
-            return layout.child(self.host_fingerprint(c, value, cx).absolute().inset_0());
+            return layout.child(
+                self.host_fingerprint(c, value, cx)
+                    .absolute()
+                    .inset_0()
+                    .size_full(),
+            );
         }
         let waiting = self.pending.is_some()
             || self.ssh_connect_requested

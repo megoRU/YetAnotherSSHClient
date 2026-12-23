@@ -531,48 +531,176 @@ impl Client {
         cx.notify();
     }
 
-    fn danger_rules(&self, cx: &Context<Self>) -> Div {
-        let p = self.ui.palette();
-        let query = self
-            .settings_state
-            .filter
-            .read(cx)
-            .value()
-            .trim()
-            .to_lowercase();
-        let categories = mcp_danger::categories();
-        let mut rules = self.surface().overflow_hidden().child(
-            row()
-                .p(px(10.))
-                .gap(px(8.))
-                .flex_wrap()
-                .child(icon("search", 14.).text_color(rgb(p.muted)))
-                .child(
-                    div()
-                        .min_w(px(130.))
-                        .flex_1()
-                        .child(Input::new(&self.settings_state.filter).appearance(false)),
+    fn danger_toolbar(&self, cx: &Context<Self>) -> Div {
+        let height = px(self.font() * 1.5 + 12.);
+        let mut search = self.text_input(&self.settings_state.filter, 5.);
+        search.input = search
+            .input
+            .prefix(icon("search", 14.).text_color(rgba(0x94a3b8bf)))
+            .px(px(9.))
+            .gap(px(5.))
+            .h(height);
+        let actions = [
+            ("mcp.dangerEnableAll", true),
+            ("mcp.dangerDisableAll", false),
+        ];
+        row()
+            .flex_wrap()
+            .justify_end()
+            .gap(px(8.))
+            .child(div().flex_1().min_w_0().flex_basis(px(220.)).child(search))
+            .child(
+                row()
+                    .gap(px(6.))
+                    .flex_wrap()
+                    .justify_end()
+                    .children(actions.map(|(key, enabled)| {
+                        let (text, border, hover) = if enabled {
+                            (0xcbd5e1, 0x94a3b84d, 0xffffff1f)
+                        } else {
+                            (0xfca5a5, 0xef444473, 0xef444429)
+                        };
+                        Self::button_with_colors(
+                            key,
+                            self.t(key),
+                            rgba(0xffffff0f),
+                            rgb(text),
+                            rgba(hover).into(),
+                        )
+                        .font_weight(FontWeight::NORMAL)
+                        .h(height)
+                        .px(px(10.))
+                        .rounded(px(6.))
+                        .border_1()
+                        .border_color(rgba(border))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let commands: Vec<_> = mcp_danger::categories()
+                                .into_iter()
+                                .flat_map(|category| category.commands)
+                                .collect();
+                            this.change_danger_rules(&commands, enabled, cx);
+                        }))
+                    })),
+            )
+    }
+
+    fn danger_switch(&self, enabled: bool) -> Div {
+        row()
+            .flex_none()
+            .w(px(36.))
+            .h(px(20.))
+            .px(px(3.))
+            .rounded_full()
+            .cursor_pointer()
+            .bg(rgba(0x94a3b866))
+            .when(enabled, |d| {
+                d.bg(rgb(self.ui.palette().accent)).justify_end()
+            })
+            .child(
+                div()
+                    .size(px(14.))
+                    .rounded_full()
+                    .bg(rgb(0xffffff))
+                    .shadow_sm(),
+            )
+    }
+
+    fn danger_preview(&self, commands: &[&String]) -> ContainerQuery {
+        let disabled = &self.config.mcp_disabled_danger_commands;
+        let chips = row()
+            .size_full()
+            .gap(px(5.))
+            .overflow_hidden()
+            .children(commands.iter().take(5).map(|command| {
+                div()
+                    .min_w_0()
+                    .max_w(px(110.))
+                    .truncate()
+                    .font_family("JetBrains Mono")
+                    .line_height(relative(1.6))
+                    .px(px(7.))
+                    .py(px(1.))
+                    .rounded_full()
+                    .border_1()
+                    .border_color(rgba(0x94a3b833))
+                    .bg(rgba(0xffffff12))
+                    .text_color(rgb(0xcbd5e1))
+                    .when(disabled.contains(command), |d| {
+                        d.bg(rgba(0xffffff08)).text_color(rgba(0x94a3b8a6))
+                    })
+                    .child((*command).clone())
+            }))
+            .when(commands.len() > 5, |d| {
+                d.child(
+                    div().flex_none().text_color(rgba(0x94a3b8d9)).child(
+                        self.t("mcp.dangerMoreCommands")
+                            .replace("{n}", &(commands.len() - 5).to_string()),
+                    ),
                 )
-                .children(
-                    [
-                        ("mcp.dangerEnableAll", true),
-                        ("mcp.dangerDisableAll", false),
-                    ]
-                    .map(|(key, enabled)| {
-                        self.button(key, self.t(key), false).on_click(cx.listener(
-                            move |this, _, _, cx| {
-                                let commands: Vec<_> = mcp_danger::categories()
-                                    .into_iter()
-                                    .flat_map(|category| category.commands)
-                                    .collect();
-                                this.change_danger_rules(&commands, enabled, cx);
-                            },
-                        ))
-                    }),
-                ),
-        );
+            });
+
+        // На узкой панели оставляем место названию и переключателю.
+        container_query(move |size, _, _| {
+            div()
+                .size_full()
+                .when(size.width >= px(180.), |d| d.child(chips))
+        })
+        .flex_1()
+        .min_w_0()
+        .h(px(self.font() * 1.6 + 4.))
+    }
+
+    fn danger_command(&self, command: &str, first: bool, cx: &Context<Self>) -> Stateful<Div> {
+        const LABEL_WIDTH: f32 = 110.;
+        // Ширина символа JetBrains Mono — 0,6 em.
+        let truncated = command.chars().count() as f32 * self.font() * 0.6 > LABEL_WIDTH;
+        let command = command.to_owned();
+        let enabled = !self.config.mcp_disabled_danger_commands.contains(&command);
+        row()
+            .id(SharedString::from(format!("mcp-rule-{command}")))
+            .flex_none()
+            .gap(px(12.))
+            .pl(px(5.))
+            .pr(px(6.))
+            .py(px(6.))
+            .when(!first, |d| d.border_t_1().border_color(rgba(0x94a3b814)))
+            .hover(|d| d.bg(rgba(0xffffff0a)))
+            .child(
+                self.danger_switch(enabled)
+                    .id("toggle-command")
+                    .on_click(cx.listener({
+                        let command = command.clone();
+                        move |this, _, _, cx| {
+                            this.change_danger_rules(std::slice::from_ref(&command), !enabled, cx)
+                        }
+                    })),
+            )
+            .child(
+                div()
+                    .id("command-name")
+                    .min_w_0()
+                    .max_w(px(LABEL_WIDTH))
+                    .truncate()
+                    .font_family("JetBrains Mono")
+                    .text_color(rgb(0xdbe4f0))
+                    .when(!enabled, |d| d.text_color(rgba(0x94a3b899)))
+                    .when(truncated, |d| {
+                        let command = command.clone();
+                        d.tooltip(move |window, cx| {
+                            gpui_component::tooltip::Tooltip::new(command.clone()).build(window, cx)
+                        })
+                    })
+                    .child(command),
+            )
+    }
+
+    fn danger_rules(&self, cx: &Context<Self>) -> Div {
+        let state = &self.settings_state;
+        let query = state.filter.read(cx).value().trim().to_lowercase();
+        let searching = !query.is_empty();
+        let mut rules = column();
         let mut found = false;
-        for category in categories {
+        for category in mcp_danger::categories() {
             let label = self.t(&format!("mcp.dangerCategory.{}", category.id));
             let full = label.to_lowercase().contains(&query);
             let visible: Vec<_> = category
@@ -583,9 +711,11 @@ impl Client {
             if visible.is_empty() {
                 continue;
             }
-            found = true;
-            let expanded =
-                self.settings_state.danger_expanded.contains(&category.id) || !query.is_empty();
+            let expanded = if searching {
+                !state.danger_search_collapsed.contains(&category.id)
+            } else {
+                state.danger_expanded.contains(&category.id)
+            };
             let disabled = &self.config.mcp_disabled_danger_commands;
             let enabled = category
                 .commands
@@ -605,134 +735,130 @@ impl Client {
                 "scheduledTasks" => ("clock", 0x14b8a6),
                 "processes" => ("activity", 0xf59e0b),
                 "containersIac" => ("box", 0x0ea5e9),
-                _ => ("shield-alert", p.muted),
+                _ => ("shield-alert", 0x94a3b8),
             };
-            let category_id = SharedString::from(category.id.clone());
-            let chip = |label: String| {
-                div()
-                    .bg(rgb(p.hover))
-                    .rounded(px(4.))
-                    .px(px(6.))
-                    .py(px(2.))
-                    .text_size(px(self.font() - 2.))
-                    .child(label)
-            };
-            let line = row()
-                .px(px(12.))
-                .py(px(10.))
-                .gap(px(8.))
-                .border_t_1()
-                .border_color(rgba(p.border))
-                .child(
-                    row()
-                        .id(SharedString::from(format!(
-                            "mcp-danger-category-{category_id}"
-                        )))
-                        .min_w_0()
-                        .flex_1()
-                        .flex_wrap()
-                        .gap(px(8.))
-                        .cursor_pointer()
-                        .child(
-                            center()
-                                .size(px(26.))
-                                .rounded(px(6.))
-                                .bg(rgba((color << 8) | 0x26))
-                                .child(icon(glyph, 14.).text_color(rgb(color))),
-                        )
-                        .child(div().font_weight(FontWeight::SEMIBOLD).child(label))
-                        .child(chip(category.commands.len().to_string()))
-                        .when(!expanded, |d| {
-                            d.children(visible.iter().take(5).map(|command| {
-                                chip((*command).clone())
-                                    .when(disabled.contains(command), |d| d.opacity(0.45))
-                            }))
-                            .when(visible.len() > 5, |d| {
-                                d.child(chip(
-                                    self.t("mcp.dangerMoreCommands")
-                                        .replace("{n}", &(visible.len() - 5).to_string()),
-                                ))
-                            })
-                        })
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if !this
-                                .settings_state
-                                .danger_expanded
-                                .remove(category_id.as_str())
-                            {
-                                this.settings_state
-                                    .danger_expanded
-                                    .insert(category_id.to_string());
+            let id = category.id;
+            let header =
+                row()
+                    .id(SharedString::from(format!("mcp-danger-category-{id}")))
+                    .px(px(4.))
+                    .py(px(5.))
+                    .gap(px(8.))
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .hover(|d| d.bg(rgba(0xffffff0d)))
+                    .on_click(cx.listener({
+                        let id = id.clone();
+                        move |this, _, _, cx| {
+                            let state = &mut this.settings_state;
+                            let toggles = if searching {
+                                &mut state.danger_search_collapsed
+                            } else {
+                                &mut state.danger_expanded
+                            };
+                            if !toggles.remove(&id) {
+                                toggles.insert(id.clone());
                             }
                             cx.notify();
-                        })),
-                )
-                .child(
-                    self.switch(enabled)
-                        .id(SharedString::from(format!(
-                            "mcp-danger-switch-{}",
-                            category.id
-                        )))
-                        .cursor_pointer()
-                        .on_click(cx.listener({
-                            let commands = category.commands.clone();
-                            move |this, _, _, cx| this.change_danger_rules(&commands, !enabled, cx)
-                        })),
-                )
-                .child(
-                    icon(
-                        if expanded {
-                            "chevron-up"
-                        } else {
-                            "chevron-down"
-                        },
-                        14.,
+                        }
+                    }))
+                    .child(
+                        center()
+                            .size(px(24.))
+                            .rounded(px(6.))
+                            .bg(rgba((color << 8) | 0x26))
+                            .child(icon(glyph, 14.).text_color(rgb(color))),
                     )
-                    .text_color(rgb(p.muted)),
-                );
-            rules = rules.child(line);
-            if expanded {
-                rules = rules.children(visible.into_iter().map(|command| {
-                    let enabled = !disabled.contains(command);
-                    row()
-                        .justify_between()
-                        .gap(px(8.))
-                        .px(px(12.))
-                        .py(px(6.))
-                        .border_t_1()
-                        .border_color(rgba(p.border))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .font_family(self.config.terminal_font_name.clone())
-                                .when(!enabled, |d| d.text_color(rgb(p.muted)))
-                                .child(command.clone()),
-                        )
-                        .child(
-                            self.switch(enabled)
-                                .id(SharedString::from(format!(
-                                    "mcp-rule-{}-{command}",
-                                    category.id
-                                )))
-                                .cursor_pointer()
-                                .on_click(cx.listener({
-                                    let command = command.clone();
-                                    move |this, _, _, cx| {
-                                        this.change_danger_rules(
-                                            std::slice::from_ref(&command),
-                                            !enabled,
-                                            cx,
-                                        )
-                                    }
-                                })),
-                        )
-                }));
-            }
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(label),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .line_height(relative(1.6))
+                            .px(px(6.))
+                            .rounded_full()
+                            .bg(rgba(0x94a3b829))
+                            .text_color(rgb(0x94a3b8))
+                            .child(category.commands.len().to_string()),
+                    )
+                    .when(!expanded, |d| d.child(self.danger_preview(&visible)))
+                    .when(expanded, |d| d.child(div().flex_1()))
+                    .child(self.danger_switch(enabled).id("toggle-category").on_click(
+                        cx.listener({
+                            let commands = category.commands.clone();
+                            move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.change_danger_rules(&commands, !enabled, cx);
+                            }
+                        }),
+                    ));
+
+            let row_height = (self.font() * 1.5).max(20.) + 12.;
+            let height = (row_height + 1.) * visible.len() as f32 - 1.;
+            let body = column().overflow_hidden().children(
+                visible
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, command)| self.danger_command(command, i == 0, cx)),
+            );
+            // Затухание без отскока за ~180 мс. При повторном клике движение
+            // стрелки и списка продолжается с текущей позиции.
+            let animation = SpringAnimation::new(SpringConfig::new(2704., 104., 1.)).to(expanded);
+            rules = rules.child(
+                column()
+                    .flex_none()
+                    .when(found, |d| d.border_t_1().border_color(rgba(0x94a3b81f)))
+                    .with_spring(
+                        SharedString::from(format!("mcp-danger-{id}")),
+                        animation,
+                        move |d, phase| {
+                            let progress = phase.0.clamp(0., 1.);
+                            let arrow =
+                                center()
+                                    .id("chevron")
+                                    .size(px(24.))
+                                    .rounded(px(5.))
+                                    .text_color(rgba(0x94a3b8d9))
+                                    .hover(|d| d.bg(rgba(0xffffff14)).text_color(rgb(0xe2e8f0)))
+                                    .child(icon("chevron-down", 16.).transform(
+                                        Transformation::rotate(percentage(progress * 0.5)),
+                                    ));
+                            d.child(header.child(arrow)).when(progress > 0., |d| {
+                                d.child(
+                                    body.when(progress < 1., |d| d.max_h(px(height * progress))),
+                                )
+                            })
+                        },
+                    ),
+            );
+            found = true;
         }
-        rules.when(!found, |d| {
-            d.child(self.mcp_hint("mcp.dangerNoResults").p(px(12.)))
-        })
+
+        column()
+            .flex_none()
+            .min_w_0()
+            .overflow_hidden()
+            .gap(px(8.))
+            .p(px(8.))
+            .rounded(px(10.))
+            .border_1()
+            .border_color(rgba(0x94a3b82e))
+            .bg(rgb(0x0e1628))
+            .text_color(rgb(0xe2e8f0))
+            .child(self.danger_toolbar(cx))
+            .child(rules.when(!found, |d| {
+                d.child(
+                    center()
+                        .py(px(14.))
+                        .px(px(8.))
+                        .text_color(rgba(0x94a3b8cc))
+                        .child(self.t("mcp.dangerNoResults")),
+                )
+            }))
     }
 }

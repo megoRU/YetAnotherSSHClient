@@ -177,7 +177,7 @@ impl Terminal {
         theme: TerminalPalette,
         font: &Font,
         font_size: Pixels,
-        highlight: bool,
+        highlight: Option<bool>,
         window: &mut Window,
     ) {
         let content = self.term.renderable_content();
@@ -195,8 +195,10 @@ impl Terminal {
             }
             let y = geometry.bounds.origin.y
                 + geometry.cell.height * (row.0 + content.display_offset as i32) as f32;
-            let text: String = line.iter().map(|cell| cell.c).collect();
-            let ranges = highlights(&text, highlight);
+            let ranges = highlight.map_or_else(Vec::new, |keywords| {
+                let text: String = line.iter().map(|cell| cell.c).collect();
+                highlights(&text, keywords)
+            });
             let mut ranges = ranges.iter().peekable();
             let mut byte_offset = 0;
             let mut run: Option<GlyphRun> = None;

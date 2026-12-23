@@ -1,10 +1,13 @@
 use super::*;
+use gpui_component::ElementExt;
+use std::{cell::Cell, rc::Rc};
 
 pub(super) const TITLE_BAR_HEIGHT: Pixels = px(40.);
 
 impl Client {
     pub fn title_bar(&self, window: &Window, cx: &Context<Self>) -> Div {
-        let p = if matches!(self.page, Page::Remote(tab) if self.remotes.get(&tab).is_some_and(Remote::is_ssh_tab)) {
+        let p = if matches!(self.page, Page::Remote(tab) if self.local_tabs.contains_key(&tab)
+            || self.remotes.get(&tab).is_some_and(Remote::is_ssh_tab)) {
             self.ssh_ui_palette(window)
         } else {
             self.ui.palette()
@@ -24,23 +27,28 @@ impl Client {
             });
         if !matches!(self.page, Page::Welcome(_)) {
             for (id, page) in [
-                ("house", Page::Home),
-                ("terminal", Page::Home),
-                ("settings", Page::Settings(self.settings_page)),
+                ("house", Some(Page::Home)),
+                ("terminal", None),
+                ("settings", Some(Page::Settings(self.settings_page))),
             ] {
                 let button = self.icon_button(id, id, 18.).rounded(px(4.));
-                if id == "terminal" {
-                    // У нативного клиента пока нет локальной PTY.
-                    bar = bar.child(button.opacity(0.5).cursor_default());
-                    continue;
-                }
                 bar = bar.child(
                     button
                         .hover(move |d| d.bg(rgb(hover)))
-                        .when(self.page == page, |d| d.bg(rgb(hover)))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.page = page;
-                            cx.notify();
+                        .when(page == Some(self.page), |d| d.bg(rgb(hover)))
+                        .when(page.is_none(), |button| {
+                            let title = self.t("localTerminal.title");
+                            button.tooltip(move |window, cx| {
+                                gpui_component::tooltip::Tooltip::new(title.clone()).build(window, cx)
+                            })
+                        })
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if let Some(page) = page {
+                                this.page = page;
+                                cx.notify();
+                            } else {
+                                this.open_local_terminal(window, cx);
+                            }
                         })),
                 );
             }
@@ -51,6 +59,7 @@ impl Client {
                 .map(|(&tab, remote)| (tab, remote.title(self, cx)))
                 .chain(self.forwards.iter().map(|(&tab, forward)| (tab, forward.title(self))))
                 .chain(self.mcp_tabs.iter().map(|(&tab, mcp)| (tab, mcp.title())))
+                .chain(self.local_tabs.keys().map(|&tab| (tab, self.t("localTerminal.tabTitle"))))
                 .collect();
             titles.sort_unstable_by_key(|(tab, _)| *tab);
             for (tab, title) in titles {
@@ -81,12 +90,19 @@ impl Client {
                             this.focus_remote_tab(tab, w, cx);
                             cx.notify();
                         }))
-                        .on_mouse_down(
-                            MouseButton::Right,
-                            cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                                this.show_forward_tab_menu(tab, event.position, cx);
-                            }),
-                        )
+                        .when(!self.local_tabs.contains_key(&tab), |row| {
+                            let anchor = Rc::new(Cell::new(Point::default()));
+                            let painted_anchor = anchor.clone();
+                            row.on_prepaint(move |bounds, _, _| {
+                                painted_anchor.set(bounds.bottom_left());
+                            })
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.show_forward_tab_menu(tab, anchor.get(), cx);
+                                }),
+                            )
+                        })
                         .child(div().min_w_0().truncate().child(title))
                         .child(
                             center()
@@ -190,7 +206,9 @@ impl Client {
 
 impl Client {
     pub fn session(&self, tab: usize, w: &Window, cx: &Context<Self>) -> Div {
-        let view = if let Some(mcp) = self.mcp_tabs.get(&tab) {
+        let view = if let Some(local) = self.local_tabs.get(&tab) {
+            local.view(tab, self, w, cx)
+        } else if let Some(mcp) = self.mcp_tabs.get(&tab) {
             mcp.view(tab, self, cx)
         } else if let Some(forward) = self.forwards.get(&tab) {
             forward.view(tab, self, cx)
@@ -208,7 +226,8 @@ impl Client {
             .id("favorites")
             .flex_1()
             .min_h_0()
-            .p(px(8.));
+            .p(px(8.))
+            .pr(gpui_base::Scrollbar::width());
         for (i, s) in self.config.favorites.iter().enumerate() {
             if ![&s.name, &s.host, &s.user]
                 .iter()

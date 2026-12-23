@@ -1,7 +1,10 @@
 use super::*;
 mod menu;
 use config::ServerCategory;
+use gpui_base::ElementExt as _;
+use std::cell::Cell;
 use std::collections::HashSet;
+use std::rc::{Rc, Weak};
 
 #[derive(Default)]
 pub struct HomeState {
@@ -11,6 +14,7 @@ pub struct HomeState {
     menu: Option<(usize, Point<Pixels>)>,
     forward_tab_menu: Option<(usize, Point<Pixels>)>,
     deleting_server: Option<usize>,
+    server_drag: Weak<ServerDragPreview>,
 }
 struct CategoryDialog {
     index: Option<usize>,
@@ -48,17 +52,107 @@ impl Layout {
     }
 }
 struct DragServer(usize);
-struct DragLabel(String, u32, u32);
-impl Render for DragLabel {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .p(px(14.))
-            .rounded(px(8.))
-            .bg(rgb(self.1))
-            .text_color(rgb(self.2))
-            .opacity(0.75)
-            .child(self.0.clone())
+struct ServerDragPreview {
+    source: usize,
+    target: Cell<Option<ServerDrop>>,
+}
+
+struct DragCard {
+    client: WeakEntity<Client>,
+    preview: Rc<ServerDragPreview>,
+    layout: Layout,
+    size: Size<Pixels>,
+}
+
+impl Render for DragCard {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(client) = self.client.upgrade() else {
+            return div();
+        };
+        let client = client.read(cx);
+        let Some(server) = client.config.favorites.get(self.preview.source) else {
+            return div();
+        };
+        let p = client.ui.palette();
+        client
+            .server_card_body(server, self.layout, None)
+            .w(self.size.width)
+            .h(self.size.height)
+            .border_color(rgb(p.accent))
+            .bg(rgb(p.surface))
+            .text_color(rgb(p.text))
+            .text_size(px(client.font()))
+            .font_family(client.config.ui_font_name.clone())
+            .line_height(relative(1.5))
+            .opacity(0.9)
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ServerDrop {
+    group: usize,
+    slot: usize,
+    header: bool,
+}
+
+struct DropGroup {
+    index: usize,
+    categorized: bool,
+    servers: Vec<usize>,
+    bounds: Cell<Option<Bounds<Pixels>>>,
+    first_cell: Cell<Option<Bounds<Pixels>>>,
+}
+
+struct ServerDropZones {
+    viewport: Cell<Option<Bounds<Pixels>>>,
+    groups: Vec<Rc<DropGroup>>,
+    columns: usize,
+    gap: Pixels,
+    has_headers: bool,
+}
+
+impl ServerDropZones {
+    fn locate(&self, position: Point<Pixels>) -> Option<(&DropGroup, ServerDrop)> {
+        if !self.viewport.get()?.contains(&position) {
+            return None;
+        }
+        let group = self.groups.iter().find(|group| {
+            group
+                .bounds
+                .get()
+                .is_some_and(|bounds| bounds.contains(&position))
+        })?;
+        let count = group.servers.len();
+        let mut target = ServerDrop {
+            group: group.index,
+            slot: count,
+            header: true,
+        };
+        if let Some(cell) = group.first_cell.get() {
+            // Как в Svelte, граница соседних ячеек проходит по центру зазора.
+            let offset = position - cell.origin;
+            let row = f32::from(offset.y + self.gap / 2.) / f32::from(cell.size.height + self.gap);
+            if row >= 0. || !self.has_headers {
+                let column =
+                    f32::from(offset.x + self.gap / 2.) / f32::from(cell.size.width + self.gap);
+                let slot = row as usize * self.columns + (column as usize).min(self.columns - 1);
+                target.slot = slot.min(count);
+                target.header = group.categorized
+                    && count > 0
+                    && count % self.columns == 0
+                    && slot >= count;
+            }
+        }
+        Some((group, target))
+    }
+}
+
+fn drop_outline(element: Div, accent: u32) -> Div {
+    element
+        .border_2()
+        .border_dashed()
+        .border_color(rgb(accent))
+        .bg(rgba((accent << 8) | 26))
 }
 impl Client {
     pub fn show_server_menu(
@@ -220,10 +314,14 @@ impl Client {
             )
             .on_click(cx.listener(|this, _, w, cx| this.open_remote(None, false, w, cx)))
     }
-    fn server_card(&self, index: usize, layout: Layout, cx: &Context<Self>) -> Stateful<Div> {
+    fn server_card_body(
+        &self,
+        server: &config::SshConfig,
+        layout: Layout,
+        menu: Option<Stateful<Div>>,
+    ) -> Div {
         let p = self.ui.palette();
-        let (accent, muted, text, surface, hover) = (p.accent, p.muted, p.text, p.surface, p.hover);
-        let server = &self.config.favorites[index];
+        let muted = p.muted;
         let name = if server.name.is_empty() {
             server.host.clone()
         } else {
@@ -253,7 +351,7 @@ impl Client {
                     .truncate()
                     .font_weight(FontWeight::SEMIBOLD)
                     .line_height(relative(1.2))
-                    .child(name.clone()),
+                    .child(name),
             );
         let mut host = row()
             .gap(px(7.))
@@ -289,6 +387,32 @@ impl Client {
             host = host.child(icon("globe", 16.));
         }
         host = host.child(div().truncate().child(server.host.clone()));
+        let card = layout.base().child(logo);
+        if standard {
+            card.child(info).child(
+                row()
+                    .w_full()
+                    .gap(px(6.))
+                    .justify_between()
+                    .child(host)
+                    .children(menu),
+            )
+        } else {
+            card.child(info.child(host)).children(menu)
+        }
+    }
+
+    fn server_card(
+        &self,
+        index: usize,
+        layout: Layout,
+        group: Rc<DropGroup>,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let p = self.ui.palette();
+        let (accent, muted, text, hover) = (p.accent, p.muted, p.text, p.hover);
+        let standard = layout == Layout::Standard;
+        let client = cx.entity().downgrade();
         let menu = self
             .icon_button(("options", index), "ellipsis", 20.)
             .size(px(if standard { 28. } else { 36. }))
@@ -301,14 +425,12 @@ impl Client {
                 cx.stop_propagation();
                 this.show_server_menu(index, e.position(), cx);
             }));
-        let card = layout
-            .base()
+        self.server_card_body(&self.config.favorites[index], layout, Some(menu))
             .id(("server", index))
             .group("server")
             .border_color(rgba(p.border))
-            .bg(rgb(surface))
+            .bg(rgb(p.surface))
             .hover(move |d| d.border_color(rgb(accent)))
-            .child(logo)
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |this, e: &MouseDownEvent, _, cx| {
@@ -319,20 +441,26 @@ impl Client {
                 cx.listener(move |this, _, w, cx| this.open_remote(Some(index), false, w, cx)),
             )
             .on_drag(DragServer(index), move |_, _, _, cx| {
-                cx.new(|_| DragLabel(name.clone(), surface, text))
-            });
-        if standard {
-            card.child(info).child(
-                row()
-                    .w_full()
-                    .gap(px(6.))
-                    .justify_between()
-                    .child(host)
-                    .child(menu),
-            )
-        } else {
-            card.child(info.child(host)).child(menu)
-        }
+                let preview = Rc::new(ServerDragPreview {
+                    source: index,
+                    target: Cell::new(None),
+                });
+                let _ = client.update(cx, |this, cx| {
+                    this.home_state.server_drag = Rc::downgrade(&preview);
+                    cx.notify();
+                });
+                let (min, _, _, height) = layout.metrics();
+                let size = group
+                    .first_cell
+                    .get()
+                    .map_or_else(|| size(px(min), px(height)), |cell| cell.size);
+                cx.new(|_| DragCard {
+                    client: client.clone(),
+                    preview,
+                    layout,
+                    size,
+                })
+            })
     }
 
     fn move_server(config: &mut AppConfig, source: usize, group: usize, visible: &[usize], slot: usize) {
@@ -485,6 +613,31 @@ impl Client {
         let cols = ((width.min(1280.) - 2. * pad + gap) / (min + gap))
             .floor()
             .max(1.) as u16;
+        let drag = cx
+            .has_active_drag()
+            .then(|| self.home_state.server_drag.upgrade())
+            .flatten();
+        let target = drag.as_ref().and_then(|drag| drag.target.get());
+        let height = px(match layout {
+            Layout::Standard => {
+                208.0_f32.max(190. + 1.2 * self.font() + 1.5 * (self.font() - 3.))
+            }
+            Layout::Medium => {
+                116.0_f32.max(62. + 2.7 * self.font() + 1.5 * (self.font() - 3.))
+            }
+            Layout::Compact => 58.0_f32.max(26. + 2.2 * self.font()),
+        });
+        let placeholder = || {
+            let (_, _, radius, _) = layout.metrics();
+            drop_outline(div().min_h(height).rounded(px(radius)), accent)
+        };
+        let mut drop_zones = ServerDropZones {
+            viewport: Cell::new(None),
+            groups: Vec::new(),
+            columns: usize::from(cols),
+            gap: px(gap),
+            has_headers: !categories.is_empty(),
+        };
         let empty = || {
             center()
                 .gap(px(10.))
@@ -521,76 +674,129 @@ impl Client {
                 !categories.is_empty()
                     && category.map_or(self.config.uncategorized_collapsed, |c| c.collapsed)
             };
-            let servers = std::rc::Rc::new(servers);
-            let drop_at = |slot: usize| {
-                let visible = servers.clone();
-                cx.listener(move |this, drag: &DragServer, _, cx| {
-                    this.edit_catalog(|config| Self::move_server(config, drag.0, i, &visible, slot), cx);
-                    cx.stop_propagation();
-                    cx.notify();
-                })
-            };
-            let mut section = column()
-                .id(("group", i))
-                .py(px(12.))
-                .flex_none()
-                .drag_over::<DragServer>(move |d, _, _, _| d.bg(rgba((accent << 8) | 16)))
-                .on_drop(drop_at(servers.len()));
+            let group = Rc::new(DropGroup {
+                index: i,
+                categorized: category.is_some(),
+                servers,
+                bounds: Cell::new(None),
+                first_cell: Cell::new(None),
+            });
+            let target = target.filter(|target| target.group == i);
+            let mut section = column().id(("group", i)).py(px(12.)).flex_none();
             if !categories.is_empty() {
-                section = section.child(self.group_header(
-                    i,
-                    servers.len(),
-                    folded,
-                    !query.is_empty(),
-                    cx,
+                let header =
+                    self.group_header(i, group.servers.len(), folded, !query.is_empty(), cx);
+                section = section.child(header.when(
+                    target.is_some_and(|target| {
+                        folded || (target.header && !group.servers.is_empty())
+                    }),
+                    |header| {
+                        header.relative().child(drop_outline(
+                            div().absolute().top_0().left_0().size_full().rounded(px(8.)),
+                            accent,
+                        ))
+                    },
                 ));
             }
             if !folded {
-                let body = if servers.is_empty() && category.is_some() {
+                let body = if group.servers.is_empty() && category.is_some() {
                     empty()
+                        .when(target.is_some(), |zone| drop_outline(zone, accent))
                         .child(icon("folder-plus", 18.))
                         .child(self.t("home.dropHere"))
                 } else {
-                    let mut grid = div().grid().grid_cols(cols).gap(px(gap));
-                    // grid-auto-rows: 1fr — выравниваем и последнюю строку с кнопкой добавления.
-                    let height = match layout {
-                        Layout::Standard => {
-                            208.0_f32.max(190. + 1.2 * self.font() + 1.5 * (self.font() - 3.))
-                        }
-                        Layout::Medium => {
-                            116.0_f32.max(62. + 2.7 * self.font() + 1.5 * (self.font() - 3.))
-                        }
-                        Layout::Compact => 58.0_f32.max(26. + 2.2 * self.font()),
-                    };
-                    for (slot, &index) in servers.iter().enumerate() {
-                        grid = grid.child(
-                            self.server_card(index, layout, cx)
-                                .min_h(px(height))
-                                .drag_over::<DragServer>(move |d, _, _, _| {
-                                    d.border_color(rgb(accent)).border_dashed()
-                                })
-                                .on_drop(drop_at(slot)),
-                        );
+                    let mut items = group.servers.clone();
+                    let mut insert_at = target
+                        .filter(|target| !target.header)
+                        .map(|target| target.slot);
+                    if let (Some(drag), Some(slot)) = (&drag, insert_at)
+                        && let Some(from) = items.iter().position(|&index| index == drag.source)
+                    {
+                        let source = items.remove(from);
+                        let slot = slot.min(items.len());
+                        items.insert(slot, source);
+                        insert_at = Some(slot);
                     }
-                    if category.is_none() {
+                    let mut grid = div()
+                        .grid()
+                        .grid_cols(cols)
+                        .gap(px(gap))
+                        .on_children_prepainted({
+                            let group = group.clone();
+                            move |bounds, _, _| group.first_cell.set(bounds.first().copied())
+                        });
+                    for (slot, &index) in items.iter().enumerate() {
+                        if insert_at == Some(slot) {
+                            grid = grid.child(placeholder());
+                        } else {
+                            grid = grid.child(
+                                self.server_card(index, layout, group.clone(), cx)
+                                    .min_h(height)
+                                    .when(
+                                        drag.as_ref().is_some_and(|drag| drag.source == index),
+                                        |card| card.opacity(0.3),
+                                    ),
+                            );
+                        }
+                    }
+                    if insert_at == Some(items.len()) {
+                        grid = grid.child(placeholder());
+                    } else if category.is_none() {
                         grid = grid.child(
                             self.add_card(layout, cx)
-                                .when(!servers.is_empty(), |d| d.min_h(px(height))),
+                                .when(!items.is_empty(), |d| d.min_h(height)),
                         );
                     }
                     grid
                 };
                 section = section.child(body.when(!categories.is_empty(), |d| d.mt(px(14.))));
             }
-            content = content.child(section);
+            content = content.child(section.on_prepaint({
+                let group = group.clone();
+                move |bounds, _, _| group.bounds.set(Some(bounds))
+            }));
+            drop_zones.groups.push(group);
         }
-        div().flex_1().min_h_0().child(
-            div()
-                .size_full()
-                .overflow_y_scrollbar()
-                .id("home")
-                .child(content),
-        )
+        let drop_zones = Rc::new(drop_zones);
+        div()
+            .flex_1()
+            .min_h_0()
+            .child(
+                div()
+                    .size_full()
+                    .overflow_y_scrollbar()
+                    .id("home")
+                    .child(content),
+            )
+            .on_children_prepainted({
+                let drag = self.home_state.server_drag.clone();
+                let drop_zones = drop_zones.clone();
+                move |bounds, window, cx| {
+                    drop_zones.viewport.set(bounds.first().copied());
+                    if cx.has_active_drag() && let Some(drag) = drag.upgrade() {
+                        let target = drop_zones
+                            .locate(window.mouse_position())
+                            .map(|(_, target)| target);
+                        if drag.target.replace(target) != target {
+                            window.on_next_frame(|window, _| window.refresh());
+                        }
+                    }
+                }
+            })
+            .on_drop(cx.listener(move |this, drag: &DragServer, window, cx| {
+                let Some((group, target)) = drop_zones.locate(window.mouse_position()) else {
+                    return;
+                };
+                let visible = &group.servers;
+                let slot = target.slot.min(visible.len().saturating_sub(1));
+                if drag.0 >= this.config.favorites.len() || visible.get(slot) == Some(&drag.0) {
+                    return;
+                }
+                this.edit_catalog(
+                    |config| Self::move_server(config, drag.0, target.group, visible, target.slot),
+                    cx,
+                );
+            }))
     }
 
     fn edit_category(

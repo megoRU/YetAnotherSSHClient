@@ -5,6 +5,9 @@ use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, path::PathBuf, time::Duration};
 use yassh_gpui::paths;
 
+#[cfg(all(debug_assertions, feature = "hot-reload"))]
+const HMR_WINDOW: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/target/hmr-window.json");
+
 #[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
 struct Geometry {
     x: f32,
@@ -12,6 +15,42 @@ struct Geometry {
     width: f32,
     height: f32,
     maximized: bool,
+}
+
+impl Geometry {
+    fn capture(w: &Window) -> Option<Self> {
+        if w.is_fullscreen() {
+            return None;
+        }
+        // При сворачивании Windows перемещает окно в (-32000, -32000)
+        // в физических пикселях ещё до уведомления о смене видимости.
+        #[cfg(windows)]
+        if w.bounds().origin.y * w.scale_factor() < px(-30000.) {
+            return None;
+        }
+        let state = w.window_bounds();
+        let b = state.get_bounds();
+        if b.size.width < px(780.) || b.size.height < px(520.) {
+            return None;
+        }
+        Some(Self {
+            x: b.origin.x.into(),
+            y: b.origin.y.into(),
+            width: b.size.width.into(),
+            height: b.size.height.into(),
+            maximized: matches!(state, WindowBounds::Maximized(_)),
+        })
+    }
+}
+
+#[cfg(all(debug_assertions, feature = "hot-reload"))]
+pub(super) fn save_hmr_window(window: &Window) {
+    if let Some(geometry) = Geometry::capture(window)
+        && let Ok(bytes) = serde_json::to_vec(&geometry)
+        && let Err(error) = config::write_atomic_sync(&PathBuf::from(HMR_WINDOW), &bytes)
+    {
+        eprintln!("[hmr] {error}");
+    }
 }
 
 // Только эти поля могут попасть в файл. В частности, серверов и токенов в нём нет.
@@ -84,8 +123,19 @@ impl State {
             .unwrap_or_default()
     }
 
-    pub fn bounds(&self, config: Option<&AppConfig>, cx: &App) -> WindowBounds {
-        let saved = self.geometry.or_else(|| {
+    pub fn bounds(
+        &self,
+        config: Option<&AppConfig>,
+        cx: &App,
+    ) -> (WindowBounds, Option<DisplayId>) {
+        let saved = self.geometry;
+        #[cfg(all(debug_assertions, feature = "hot-reload"))]
+        let saved = std::fs::read(HMR_WINDOW)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Geometry>(&bytes).ok())
+            .filter(|g| g.width >= 780. && g.height >= 520.)
+            .or(saved);
+        let saved = saved.or_else(|| {
             let c = config?;
             if !paths::config_path()?.is_file() {
                 return None;
@@ -105,16 +155,27 @@ impl State {
             })
         });
         let Some(g) = saved else {
-            return WindowBounds::centered(None, size(px(1120.), px(760.)), cx);
+            return (
+                WindowBounds::centered(None, size(px(1120.), px(760.)), cx),
+                None,
+            );
         };
         let mut origin = point(px(g.x), px(g.y));
         let mut dimensions = size(px(g.width.max(780.)), px(g.height.max(520.)));
-        let display = cx
-            .displays()
-            .into_iter()
-            .find(|d| d.bounds().contains(&point(px(g.x + 64.), px(g.y + 20.))));
+        let displays = cx.displays();
+        let center = Bounds::new(origin, dimensions).center();
+        let display = displays
+            .iter()
+            .find(|d| d.bounds().contains(&center))
+            .or_else(|| {
+                displays
+                    .iter()
+                    .find(|d| d.bounds().contains(&point(px(g.x + 64.), px(g.y + 20.))))
+            })
+            .cloned();
         let missing = display.is_none();
-        if let Some(display) = display.or_else(|| cx.primary_display()) {
+        let display = display.or_else(|| cx.primary_display());
+        if let Some(display) = &display {
             let work = display.visible_bounds();
             dimensions = dimensions.min(&work.size);
             if missing {
@@ -127,28 +188,17 @@ impl State {
             }
         }
         let bounds = Bounds::new(origin, dimensions);
-        if g.maximized {
+        let bounds = if g.maximized {
             WindowBounds::Maximized(bounds)
         } else {
             WindowBounds::Windowed(bounds)
-        }
+        };
+        (bounds, display.map(|d| d.id()))
     }
 
+    #[cfg(not(all(debug_assertions, feature = "hot-reload")))]
     fn observe(&mut self, w: &Window) -> bool {
-        let state = w.window_bounds();
-        let b = state.get_bounds();
-        if b.size.width < px(780.) || b.size.height < px(520.) || w.bounds().origin.y < px(-30000.)
-        {
-            return false;
-        }
-        let g = Geometry {
-            x: b.origin.x.into(),
-            y: b.origin.y.into(),
-            width: b.size.width.into(),
-            height: b.size.height.into(),
-            maximized: matches!(state, WindowBounds::Maximized(_)),
-        };
-        self.geometry.replace(g) != Some(g)
+        Geometry::capture(w).is_some_and(|g| self.geometry.replace(g) != Some(g))
     }
 
     fn flush(&self) {
@@ -163,6 +213,28 @@ impl State {
 
 impl Client {
     pub fn observe_preferences(window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(all(debug_assertions, feature = "hot-reload"))]
+        {
+            // Считываем итоговые границы после обработки событий перемещения и DPI.
+            let mut pending = None;
+            cx.observe_window_bounds(window, move |_, window, cx| {
+                let task = cx.spawn_in(window, async move |_, cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(100))
+                        .await;
+                    let _ = cx.update(|window, _| save_hmr_window(window));
+                });
+                drop(pending.replace(task));
+            })
+            .detach();
+            cx.observe_window_activation(window, |_, w, _| {
+                if !w.is_window_active() {
+                    save_hmr_window(w);
+                }
+            })
+            .detach();
+        }
+        #[cfg(not(all(debug_assertions, feature = "hot-reload")))]
         cx.observe_window_bounds(window, |this, w, cx| {
             if this.preferences.observe(w) {
                 this.schedule_save(cx);
@@ -175,9 +247,13 @@ impl Client {
                 if !this.settings_state.can_close() {
                     return false;
                 }
-                if this.preferences.observe(w) || this.save_task.is_some() {
+                let pending = this.save_task.take().is_some();
+                #[cfg(not(all(debug_assertions, feature = "hot-reload")))]
+                let pending = this.preferences.observe(w) || pending;
+                #[cfg(all(debug_assertions, feature = "hot-reload"))]
+                save_hmr_window(w);
+                if pending {
                     this.preferences.flush();
-                    this.save_task = None;
                 }
                 true
             })

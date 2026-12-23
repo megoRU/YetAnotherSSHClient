@@ -7,12 +7,18 @@ use alacritty_terminal::{
     term::{Config, Term, TermMode},
     vte::ansi::{CursorShape, CursorStyle, Processor},
 };
-use std::{cell::RefCell, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
 
 mod input;
 mod links;
 mod painting;
 mod pty;
+mod scrollbar;
+
+const RIGHT_PADDING: Pixels = px(14.);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct GridSize {
@@ -88,11 +94,20 @@ pub(super) enum Status {
     Fitted,
     Ready,
     Ended { failed: bool },
+    LocalExited(i32),
+    LocalError(String),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Source {
+    Ssh,
+    Local,
 }
 
 pub(super) struct Terminal {
     client: WeakEntity<Client>,
     tab: usize,
+    source: Source,
     focus: FocusHandle,
     geometry: Option<Geometry>,
     settings: Config,
@@ -105,9 +120,11 @@ pub(super) struct Terminal {
     ready: bool,
     cursor_on: bool,
     selecting: bool,
+    reported_mouse_press: bool,
     hovered_link: Option<links::HoveredLink>,
     pressed_link: Option<links::Link>,
     scroll_remainder: f32,
+    pending_scrollbar_offset: Rc<Cell<Option<i32>>>,
     marked: String,
 }
 
@@ -117,6 +134,7 @@ impl Terminal {
     pub fn new(
         client: WeakEntity<Client>,
         tab: usize,
+        source: Source,
         history: u32,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -137,6 +155,7 @@ impl Terminal {
         Self {
             client,
             tab,
+            source,
             focus: cx.focus_handle(),
             geometry: None,
             settings,
@@ -149,9 +168,11 @@ impl Terminal {
             ready: false,
             cursor_on: true,
             selecting: false,
+            reported_mouse_press: false,
             hovered_link: None,
             pressed_link: None,
             scroll_remainder: 0.,
+            pending_scrollbar_offset: Rc::default(),
             marked: String::new(),
         }
     }
@@ -180,6 +201,12 @@ impl Terminal {
             self.ready = false;
             self.term = Term::new(self.settings.clone(), &geometry.grid, self.events.clone());
             self.parser = Processor::new();
+            self.events.0.borrow_mut().clear();
+            self.selecting = false;
+            self.reported_mouse_press = false;
+            self.scroll_remainder = 0.;
+            self.pending_scrollbar_offset.set(None);
+            self.cursor_on = true;
             self.marked.clear();
             self.hovered_link = None;
             self.pressed_link = None;
@@ -189,13 +216,16 @@ impl Terminal {
 
     fn layout(&mut self, geometry: Geometry, cx: &mut Context<Self>) {
         let previous = self.geometry.replace(geometry);
-        if previous.is_none_or(|old| old.grid != geometry.grid) {
+        let resized = previous.is_none_or(|old| old.grid != geometry.grid);
+        if resized {
             self.term.resize(geometry.grid);
             if let Some(pty) = &self.pty {
                 pty.size.send_replace(geometry.grid);
             }
             self.hovered_link = None;
             self.pressed_link = None;
+        }
+        if resized || (self.source == Source::Ssh && previous != Some(geometry)) {
             cx.notify();
         }
         if previous.is_none() {
@@ -211,40 +241,68 @@ impl Terminal {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
+        self.start_pty(
+            |size| pty::Pty::spawn(runtime, connection, size, initial_commands),
+            window,
+            cx,
+        );
+    }
+
+    pub fn start_local(
+        &mut self,
+        runtime: &tokio::runtime::Handle,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.start_pty(|size| pty::Pty::spawn_local(runtime, size), window, cx);
+    }
+
+    fn start_pty(
+        &mut self,
+        spawn: impl FnOnce(GridSize) -> (pty::Pty, tokio::sync::mpsc::Receiver<pty::Output>),
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(geometry) = self.geometry else {
             return;
         };
         if self.pty.is_some() {
             return;
         }
-        let (pty, mut output) =
-            pty::Pty::spawn(runtime, connection, geometry.grid, initial_commands);
+        let (pty, mut output) = spawn(geometry.grid);
         self.pty = Some(pty);
         self.receiving = Some(cx.spawn_in(window, async move |this, cx| {
             let mut messages = Vec::with_capacity(32);
             while output.recv_many(&mut messages, 32).await != 0 {
-                if this
-                    .update_in(cx, |this, window, cx| {
-                        for message in messages.drain(..) {
-                            this.receive(message, window, cx);
-                        }
-                        cx.notify();
-                    })
-                    .is_err()
-                {
+                let keep_receiving = this.update_in(cx, |this, window, cx| {
+                    let ended = messages
+                        .drain(..)
+                        .any(|message| this.receive(message, window, cx));
+                    cx.notify();
+                    !ended
+                });
+                if !matches!(keep_receiving, Ok(true)) {
                     break;
                 }
             }
         }));
     }
 
-    fn receive(&mut self, message: pty::Output, window: &mut Window, cx: &mut Context<Self>) {
-        match message {
+    fn receive(
+        &mut self,
+        message: pty::Output,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let status = match message {
             pty::Output::Opened => {
+                let source = self.source;
                 self.blinking = Some(cx.spawn_in(window, async move |this, cx| {
-                    cx.background_executor()
-                        .timer(Duration::from_millis(300))
-                        .await;
+                    if source == Source::Ssh {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(300))
+                            .await;
+                    }
                     if this
                         .update_in(cx, |this, _, cx| {
                             this.ready = true;
@@ -272,25 +330,28 @@ impl Terminal {
                         }
                     }
                 }));
+                return false;
             }
-            pty::Output::Data(
-                russh::ChannelMsg::Data { data } | russh::ChannelMsg::ExtendedData { data, .. },
-            ) => {
+            pty::Output::Data(data) => {
+                self.apply_scrollbar_offset();
                 self.parser.advance(&mut self.term, &data);
                 self.cursor_on = true;
                 if self.hovered_link.is_some() {
                     self.update_link_hover(Some(window.mouse_position()), cx);
                 }
                 self.reply_to_queries(window, cx);
+                return false;
             }
-            pty::Output::Ended { failed } => {
-                self.ready = false;
-                self.pty = None;
-                self.blinking = None;
-                cx.emit(Status::Ended { failed });
-            }
-            pty::Output::Data(_) => {}
-        }
+            pty::Output::Ended { failed } => Status::Ended { failed },
+            pty::Output::LocalExited(code) => Status::LocalExited(code),
+            pty::Output::LocalError(error) => Status::LocalError(error),
+        };
+        self.ready = false;
+        self.pty = None;
+        self.blinking = None;
+        self.hovered_link = None;
+        cx.emit(status);
+        true
     }
 
     fn reply_to_queries(&self, window: &Window, cx: &App) {
@@ -329,6 +390,7 @@ impl Terminal {
         if let Some(pty) = &self.pty {
             let _ = pty.input.send(text);
             self.term.selection = None;
+            self.pending_scrollbar_offset.set(None);
             self.term.scroll_display(Scroll::Bottom);
             self.cursor_on = true;
             cx.notify();
@@ -354,14 +416,17 @@ impl Render for Terminal {
         font.features = FontFeatures::disable_ligatures();
         font.fallbacks = Some(FontFallbacks::from_fonts(vec!["JetBrains Mono".into()]));
         let history = client.config.terminal_scrollback as usize;
-        let highlight = client.config.keyword_highlighting;
+        let local = self.source == Source::Local;
+        let highlight = (!local).then_some(client.config.keyword_highlighting);
         let sensitivity = f32::from(client.config.terminal_scroll_sensitivity);
         let context_menu = client.config.enable_terminal_context_menu;
-        let link_tooltip = self.link_tooltip(client, window);
         if self.settings.scrolling_history != history {
             self.settings.scrolling_history = history;
             self.term.set_options(self.settings.clone());
         }
+        self.apply_scrollbar_offset();
+        let link_tooltip = self.link_tooltip(client, window);
+        let scrollbar = self.history_scrollbar(theme.foreground);
         let entity = cx.entity();
         let fitted = self.geometry;
         let focus = self.focus.clone();
@@ -387,9 +452,9 @@ impl Render for Terminal {
             .size_full()
             .bg(rgb(theme.background))
             .pl(px(15.))
-            .pr(px(14.))
+            .pr(RIGHT_PADDING)
             .pt(px(10.))
-            .pb(px(15.))
+            .pb(px(if local { 20. } else { 15. }))
             .overflow_hidden()
             .when(link_tooltip.is_some(), |div| div.cursor_pointer())
             .track_focus(&self.focus)
@@ -442,6 +507,7 @@ impl Render for Terminal {
                 )
                 .size_full(),
             )
+            .children(scrollbar)
             .children(link_tooltip)
     }
 }

@@ -6,7 +6,7 @@ use dioxus_devtools::{
     subsecond::{self, HotFn, JumpTable},
 };
 use futures::StreamExt;
-use gpui::{App, Context, Window};
+use gpui::{AnyWindowHandle, App, Context, Window};
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::{runtime::Handle, sync::mpsc};
 use tokio_tungstenite::tungstenite::Message;
@@ -75,7 +75,20 @@ pub(super) fn render<T: 'static, R>(
     HotFn::current(content).call((view, window, cx))
 }
 
-pub(super) fn init(cx: &App, runtime: &Handle) {
+enum Event {
+    SaveWindow,
+    Patch(JumpTable),
+}
+
+pub(super) fn init(cx: &App, runtime: &Handle, window: AnyWindowHandle) {
+    let save_window = move |cx: &mut App| {
+        let _ = window.update(cx, |_, w, _| crate::preferences::save_hmr_window(w));
+    };
+    cx.on_app_quit(move |cx| {
+        save_window(cx);
+        std::future::ready(())
+    })
+    .detach();
     let Some(address) = dioxus_cli_config::devserver_raw_addr() else {
         eprintln!("[hmr] no dx server, hot reload disabled");
         return;
@@ -92,8 +105,11 @@ pub(super) fn init(cx: &App, runtime: &Handle) {
     let (tx, mut rx) = mpsc::channel(16);
     let worker = runtime.spawn(receive(url, build, pid, tx));
     cx.spawn(async move |cx| {
-        while let Some(table) = rx.recv().await {
-            cx.update(|cx| apply(table, cx));
+        while let Some(event) = rx.recv().await {
+            cx.update(|cx| match event {
+                Event::SaveWindow => save_window(cx),
+                Event::Patch(table) => apply(table, cx),
+            });
             if restart_requested() {
                 worker.abort();
                 return;
@@ -152,12 +168,7 @@ fn targeted(msg: DevserverMsg, build: u64, pid: u32) -> Option<JumpTable> {
     }
 }
 
-async fn receive(
-    url: String,
-    build: u64,
-    pid: u32,
-    tx: mpsc::Sender<JumpTable>,
-) -> gpui::Result<()> {
+async fn receive(url: String, build: u64, pid: u32, tx: mpsc::Sender<Event>) -> gpui::Result<()> {
     let (mut socket, _) = tokio_tungstenite::connect_async(url).await?;
     println!("[hmr] connected pid={pid} build={build}");
     let sources = compatibility::snapshot()?;
@@ -172,8 +183,12 @@ async fn receive(
                 pending = None;
                 eprintln!("[hmr] compilation failed, keeping current UI")
             }
-            // dx replaces the desktop process itself on a successful full build.
-            DevserverMsg::FullReloadCommand => println!("[hmr] dx full reload"),
+            // dx может заменить процесс без вызова on_app_quit.
+            DevserverMsg::FullReloadStart | DevserverMsg::FullReloadCommand => {
+                if tx.send(Event::SaveWindow).await.is_err() {
+                    return Ok(());
+                }
+            }
             DevserverMsg::Shutdown => break,
             msg => {
                 if let Some(table) = targeted(msg, build, pid) {
@@ -182,7 +197,7 @@ async fn receive(
                         None => compatibility::snapshot()?,
                     };
                     compatibility::check(&sources, &candidate)?;
-                    if tx.send(table).await.is_err() {
+                    if tx.send(Event::Patch(table)).await.is_err() {
                         return Ok(());
                     }
                 }

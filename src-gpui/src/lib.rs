@@ -14,6 +14,8 @@ pub mod i18n;
 pub mod keychain;
 #[path = "../../src-tauri/src/keys.rs"]
 pub mod keys;
+#[path = "../../src-tauri/src/local_pty.rs"]
+pub mod local_pty;
 #[path = "../../src-tauri/src/logger.rs"]
 pub mod logger;
 #[path = "../../src-tauri/src/mcp_danger.rs"]

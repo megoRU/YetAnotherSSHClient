@@ -1,10 +1,13 @@
 use std::time::Duration;
 
+use bytes::Bytes;
 use russh::{Channel, ChannelMsg, client::Msg};
 use tokio::sync::{mpsc, watch};
 use yassh_gpui::ssh::session::{self, Connection};
 
 use super::GridSize;
+
+mod local;
 
 pub(super) struct Pty {
     pub input: mpsc::UnboundedSender<String>,
@@ -13,8 +16,10 @@ pub(super) struct Pty {
 
 pub(super) enum Output {
     Opened,
-    Data(ChannelMsg),
+    Data(Bytes),
     Ended { failed: bool },
+    LocalExited(i32),
+    LocalError(String),
 }
 
 impl Pty {
@@ -34,6 +39,17 @@ impl Pty {
             };
             let _ = output.send(Output::Ended { failed }).await;
         });
+        (Self { input, size }, output_rx)
+    }
+
+    pub(super) fn spawn_local(
+        runtime: &tokio::runtime::Handle,
+        size: GridSize,
+    ) -> (Self, mpsc::Receiver<Output>) {
+        let (input, input_rx) = mpsc::unbounded_channel();
+        let (size, size_rx) = watch::channel(size);
+        let (output, output_rx) = mpsc::channel(64);
+        runtime.spawn(local::run(input_rx, size_rx, output));
         (Self { input, size }, output_rx)
     }
 }
@@ -74,8 +90,8 @@ async fn run(
     let read = async {
         while let Some(message) = reader.wait().await {
             match message {
-                ChannelMsg::Data { .. } | ChannelMsg::ExtendedData { .. } => {
-                    output.send(Output::Data(message)).await.map_err(|_| ())?;
+                ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. } => {
+                    output.send(Output::Data(data)).await.map_err(|_| ())?;
                 }
                 ChannelMsg::Eof | ChannelMsg::Close => break,
                 _ => {}

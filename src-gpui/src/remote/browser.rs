@@ -747,6 +747,7 @@ impl Remote {
         let connection_height =
             (window.viewport_size().height - crate::shell::TITLE_BAR_HEIGHT - TOOLBAR_HEIGHT)
                 .max(px(0.));
+        let monitor = c.ssh_monitor.as_ref().filter(|monitor| monitor.tab == tab);
         div()
             .relative()
             .flex()
@@ -761,6 +762,7 @@ impl Remote {
                     .flex_1()
                     .child(toolbar)
                     .children(content)
+                    .children(monitor.map(|monitor| monitor.view.clone()))
                     .when(!show_files, |d| {
                         d.child(
                             self.sftp_connection_panel(c, cx)

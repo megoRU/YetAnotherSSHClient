@@ -325,6 +325,8 @@ impl Remote {
                 .child(
                     div()
                         .flex_1()
+                        .min_w_0()
+                        .whitespace_normal()
                         .child(label("connection.saveToFavorites"))
                         .child(
                             div()
@@ -350,6 +352,8 @@ impl Remote {
         let text = |title: &str, hint: &str| {
             div()
                 .flex_1()
+                .min_w_0()
+                .whitespace_normal()
                 .child(div().font_weight(FontWeight::SEMIBOLD).child(c.t(title)))
                 .child(
                     div()
@@ -431,8 +435,7 @@ impl Remote {
                 .parse::<u16>()
                 .is_ok_and(|v| v > 0)
             && (!self.draft.key || self.draft.key_path.is_some() || self.existing_key(cx));
-        let mut actions = row().mt(px(25.)).gap(px(15.));
-        actions = actions.child(
+        let actions = row().mt(px(25.)).gap(px(15.)).child(
             c.button("save-profile", icon("save", 20.), false)
                 .flex_1()
                 .h(px(28. + c.font() * 1.5))
@@ -459,30 +462,18 @@ impl Remote {
                     }))
                 }),
         );
-        for files in [false, true] {
-            if files && !self.draft.advanced {
-                continue;
-            }
-            let action = if files {
-                c.button("sftp", icon("folder-open", 18.), false)
-                    .child("SFTP")
-            } else {
-                c.button("ssh", icon("play", 20.), true)
-                    .flex_1()
-                    .child(c.t("connection.connect"))
-            };
-            actions = actions.child(
-                action
-                    .h(px(28. + c.font() * 1.5))
-                    .when(!valid, |d| d.opacity(0.5).cursor_default())
-                    .when(valid, |d| {
-                        d.on_click(cx.listener(move |this, _, w, cx| {
-                            this.remotes.get_mut(&tab).unwrap().files = files;
-                            this.connect(tab, w, cx);
-                        }))
-                    }),
-            );
-        }
+        let actions = actions.child(
+            c.button("ssh", icon("play", 20.), true)
+                .flex_1()
+                .child(c.t("connection.connect"))
+                .h(px(28. + c.font() * 1.5))
+                .when(!valid, |d| d.opacity(0.5).cursor_default())
+                .when(valid, |d| {
+                    d.on_click(cx.listener(move |this, _, w, cx| {
+                        this.connect(tab, w, cx);
+                    }))
+                }),
+        );
         let form = div()
             .w_full()
             .max_w(px(620.))

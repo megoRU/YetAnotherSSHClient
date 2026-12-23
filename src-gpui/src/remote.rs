@@ -3,11 +3,13 @@ use std::sync::Arc;
 mod browser;
 mod connection;
 mod file_actions;
+mod local_tab;
 mod monitor;
 mod sftp_connection;
 mod ssh_tab;
 mod terminal;
 pub(crate) use monitor::ActiveMonitor;
+pub(crate) use local_tab::LocalTab;
 use std::time::{Duration, Instant};
 use yassh_gpui::{
     config::SshConfig,
@@ -76,20 +78,12 @@ impl Remote {
 
 impl Client {
     pub fn close_remote(&mut self, tab: usize, cx: &mut Context<Self>) {
-        if self.mcp_tabs.remove(&tab).is_some() || self.close_forwarding(tab) {
+        if self.local_tabs.remove(&tab).is_some()
+            || self.mcp_tabs.remove(&tab).is_some()
+            || self.close_forwarding(tab)
+        {
             if self.page == Page::Remote(tab) {
-                let tabs = self
-                    .remotes
-                    .keys()
-                    .chain(self.forwards.keys())
-                    .chain(self.mcp_tabs.keys());
-                let adjacent = tabs
-                    .clone()
-                    .copied()
-                    .filter(|&id| id < tab)
-                    .max()
-                    .or_else(|| tabs.copied().min());
-                self.page = adjacent.map_or(Page::Home, Page::Remote);
+                self.page = self.adjacent_remote_tab(tab);
             }
             cx.notify();
             return;

@@ -1,5 +1,9 @@
 use super::*;
+use std::collections::BTreeMap;
+use yassh_gpui::config::EncryptedSecret;
+use yassh_gpui::keychain::{self, Slot};
 use yassh_gpui::paths;
+use yassh_gpui::vault;
 
 pub fn same_server(left: &config::SshConfig, right: &config::SshConfig) -> bool {
     if left.id.is_none() && right.id.is_none() {
@@ -15,6 +19,30 @@ pub fn same_server(left: &config::SshConfig, right: &config::SshConfig) -> bool 
 }
 
 impl Client {
+    pub fn duplicate_favorite(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(source) = self.config.favorites.get(index).cloned() else {
+            return;
+        };
+        let name = if source.name.is_empty() {
+            &source.host
+        } else {
+            &source.name
+        };
+        let id = paths::new_uuid();
+        let mut copy = source.clone();
+        copy.id = Some(id.clone());
+        copy.name = format!("{name} - {}", self.t("common.copySuffix"));
+        copy.fingerprint = None;
+        copy.password = None;
+        copy.key_passphrase = None;
+        if !copy.has_private_key_blob() {
+            copy.private_key = None;
+        }
+        let mut next = self.config.clone();
+        next.favorites.push(copy);
+        self.commit_catalog(next, Some((&source, &id)), cx);
+    }
+
     pub fn edit_catalog(
         &mut self,
         edit: impl FnOnce(&mut AppConfig),
@@ -22,10 +50,19 @@ impl Client {
     ) -> bool {
         let mut next = self.config.clone();
         edit(&mut next);
+        self.commit_catalog(next, None, cx)
+    }
+
+    fn commit_catalog(
+        &mut self,
+        mut next: AppConfig,
+        duplicate: Option<(&config::SshConfig, &str)>,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let result = if self.config_error {
-            Err("gpui.catalogSaveError")
+            Err(SAVE_ERROR)
         } else {
-            save(&self.config, &mut next)
+            save(&self.config, &mut next, duplicate)
         };
         match result {
             Ok(()) => {
@@ -77,8 +114,14 @@ impl Client {
     }
 }
 
-fn save(previous: &AppConfig, next: &mut AppConfig) -> Result<(), &'static str> {
-    const ERROR: &str = "gpui.catalogSaveError";
+const SAVE_ERROR: &str = "gpui.catalogSaveError";
+
+fn save(
+    previous: &AppConfig,
+    next: &mut AppConfig,
+    duplicate: Option<(&config::SshConfig, &str)>,
+) -> Result<(), &'static str> {
+    const ERROR: &str = SAVE_ERROR;
     const CONFLICT: &str = "gpui.catalogConflict";
     let path = paths::config_path().ok_or(ERROR)?;
     let original = match std::fs::read(&path) {
@@ -115,19 +158,41 @@ fn save(previous: &AppConfig, next: &mut AppConfig) -> Result<(), &'static str> 
                 .any(|server| server.id.as_deref() == Some(*id))
         })
         .collect();
-    if !removed_ids.is_empty() {
-        for (key, store) in [
-            ("encryptedPasswords", &mut disk.encrypted_passwords),
-            (
-                "encryptedKeyPassphrases",
-                &mut disk.encrypted_key_passphrases,
-            ),
-        ] {
-            if let Some(store) = store {
-                store.retain(|id, _| !removed_ids.contains(id.as_str()));
-                object.insert(key.into(), serde_json::to_value(store).map_err(|_| ERROR)?);
-            }
+    let mut system_secrets = Vec::new();
+    for (key, store, slot, legacy_value) in [
+        (
+            "encryptedPasswords",
+            &mut disk.encrypted_passwords,
+            Slot::Password as fn(String) -> Slot,
+            duplicate.and_then(|(source, _)| source.password.as_deref()),
+        ),
+        (
+            "encryptedKeyPassphrases",
+            &mut disk.encrypted_key_passphrases,
+            Slot::KeyPassphrase,
+            duplicate.and_then(|(source, _)| source.key_passphrase.as_deref()),
+        ),
+    ] {
+        if removed_ids.is_empty() && duplicate.is_none() {
+            continue;
         }
+        if let Some(store) = store.as_mut() {
+            store.retain(|id, _| !removed_ids.contains(id.as_str()));
+        }
+        if let Some((source, id)) = duplicate {
+            system_secrets.extend(copy_secret(
+                store,
+                slot,
+                source.id.as_deref(),
+                id,
+                legacy_value,
+            )?);
+        }
+        if let Some(store) = store.as_ref() {
+            object.insert(key.into(), serde_json::to_value(store).map_err(|_| ERROR)?);
+        }
+    }
+    if !removed_ids.is_empty() {
         disk.mcp_allowed_server_ids
             .retain(|id| !removed_ids.contains(id.as_str()));
         next.mcp_allowed_server_ids
@@ -150,13 +215,65 @@ fn save(previous: &AppConfig, next: &mut AppConfig) -> Result<(), &'static str> 
         next.uncategorized_collapsed.into(),
     );
     let updated = serde_json::to_vec_pretty(&value).map_err(|_| ERROR)?;
-    match (std::fs::read(&path), original) {
-        (Ok(current), Some(original)) if current == original => {}
-        (Err(error), None) if error.kind() == std::io::ErrorKind::NotFound => {}
-        _ => return Err(CONFLICT),
+    let mut written = Vec::new();
+    let result = (|| {
+        for (slot, value) in &system_secrets {
+            if !keychain::write_slot(slot, value) {
+                return Err(ERROR);
+            }
+            written.push(slot);
+        }
+        match (std::fs::read(&path), original) {
+            (Ok(current), Some(original)) if current == original => {}
+            (Err(error), None) if error.kind() == std::io::ErrorKind::NotFound => {}
+            _ => return Err(CONFLICT),
+        }
+        config::write_atomic_sync(&path, &updated).map_err(|_| ERROR)
+    })();
+    if let Err(error) = result {
+        for slot in written {
+            keychain::delete_slot(slot);
+        }
+        return Err(error);
     }
-    config::write_atomic_sync(&path, &updated).map_err(|_| ERROR)?;
     next.encrypted_passwords = disk.encrypted_passwords;
     next.encrypted_key_passphrases = disk.encrypted_key_passphrases;
     Ok(())
+}
+
+fn copy_secret(
+    store: &mut Option<BTreeMap<String, EncryptedSecret>>,
+    slot: fn(String) -> Slot,
+    source_id: Option<&str>,
+    id: &str,
+    legacy_value: Option<&str>,
+) -> Result<Option<(Slot, String)>, &'static str> {
+    // Вольт шифрует секрет без привязки к ID, а системный слот включает ID.
+    let encrypted = source_id
+        .and_then(|source_id| store.as_ref()?.get(source_id))
+        .cloned();
+    let cached = match source_id {
+        Some(source_id) => match keychain::read_slot_checked(&slot(source_id.to_owned())) {
+            Ok(value) => value,
+            Err(_) if encrypted.is_some() => None,
+            Err(_) => return Err(SAVE_ERROR),
+        },
+        None => None,
+    };
+    if let Some(encrypted) = encrypted {
+        store
+            .get_or_insert_default()
+            .insert(id.to_owned(), encrypted);
+    } else if cached.is_none()
+        && let Some(value) = legacy_value.filter(|value| !value.is_empty())
+    {
+        if !vault::is_unlocked() {
+            return Ok(Some((slot(id.to_owned()), value.to_owned())));
+        }
+        let encrypted = vault::encrypt(value).map_err(|_| SAVE_ERROR)?;
+        store
+            .get_or_insert_default()
+            .insert(id.to_owned(), encrypted);
+    }
+    Ok(cached.map(|value| (slot(id.to_owned()), value)))
 }

@@ -44,6 +44,7 @@ impl Terminal {
                 None
             }
             "pageup" | "pagedown" if modifiers.shift => {
+                self.apply_scrollbar_offset();
                 let step = if key == "pageup" {
                     Scroll::PageUp
                 } else {
@@ -143,6 +144,7 @@ impl Terminal {
             return;
         }
         if !event.modifiers.shift && self.mouse_report(0, false, position, event.modifiers) {
+            self.reported_mouse_press = true;
             return;
         }
         let kind = match event.click_count {
@@ -202,7 +204,8 @@ impl Terminal {
             }
             return;
         }
-        if !std::mem::take(&mut self.selecting)
+        self.selecting = false;
+        if std::mem::take(&mut self.reported_mouse_press)
             && let Some(geometry) = self.geometry
         {
             let (position, _) = geometry.cell_at(event.position, self.term.grid().display_offset());
@@ -221,6 +224,7 @@ impl Terminal {
         if lines == 0 {
             return;
         }
+        self.apply_scrollbar_offset();
         let (position, _) = geometry.cell_at(event.position, self.term.grid().display_offset());
         let mode = *self.term.mode();
         if mode.intersects(TermMode::MOUSE_MODE) && !event.modifiers.shift {

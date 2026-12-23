@@ -78,12 +78,12 @@
         'interface',
         'terminal',
         'tabs',
+        'shortcuts',
         'sftp',
         'file-associations',
+        'backup',
         'mcp',
         'openai-tunnel',
-        'shortcuts',
-        'backup',
         'logs',
         'telemetry',
         'license',
@@ -188,6 +188,7 @@
             id: 'interface' as SettingsTabId,
             icon: { component: Monitor, size: 18 },
             label: t('settings.interface'),
+            category: t('settings.categoryGeneral'),
         },
         {
             id: 'terminal' as SettingsTabId,
@@ -195,16 +196,28 @@
             label: t('settings.terminal'),
         },
         { id: 'tabs' as SettingsTabId, icon: { component: PanelsTopLeft, size: 18 }, label: t('settings.tabs') },
-        { id: 'sftp' as SettingsTabId, icon: { component: Share2, size: 18 }, label: t('settings.sftp') },
+        {
+            id: 'shortcuts' as SettingsTabId,
+            icon: { component: Keyboard, size: 18 },
+            label: t('settings.shortcuts'),
+        },
+        {
+            id: 'sftp' as SettingsTabId,
+            icon: { component: Share2, size: 18 },
+            label: t('settings.sftp'),
+            category: t('settings.categoryFiles'),
+        },
         {
             id: 'file-associations' as SettingsTabId,
             icon: { component: FileSymlink, size: 18 },
             label: t('settings.fileAssociations'),
         },
+        { id: 'backup' as SettingsTabId, icon: { component: Download, size: 18 }, label: t('settings.backup') },
         {
             id: 'mcp' as SettingsTabId,
             icon: { component: Settings, size: 18 },
             label: t('settings.mcpAiAgents'),
+            category: t('settings.categoryIntegrations'),
             isEnabled: isMcpRunning,
         },
         {
@@ -214,12 +227,11 @@
             isEnabled: isOpenAiTunnelEnabled,
         },
         {
-            id: 'shortcuts' as SettingsTabId,
-            icon: { component: Keyboard, size: 18 },
-            label: t('settings.shortcuts'),
+            id: 'logs' as SettingsTabId,
+            icon: { component: FileText, size: 18 },
+            label: t('settings.logs'),
+            category: t('settings.categoryDiagnostics'),
         },
-        { id: 'backup' as SettingsTabId, icon: { component: Download, size: 18 }, label: t('settings.backup') },
-        { id: 'logs' as SettingsTabId, icon: { component: FileText, size: 18 }, label: t('settings.logs') },
         {
             id: 'telemetry' as SettingsTabId,
             icon: { component: Activity, size: 18 },
@@ -229,6 +241,7 @@
             id: 'license' as SettingsTabId,
             icon: { component: KeyRound, size: 18 },
             label: t('settings.licenseTab'),
+            category: t('settings.categoryAbout'),
         },
         { id: 'about' as SettingsTabId, icon: { component: RefreshCw, size: 18 }, label: t('settings.updates') },
     ]);
@@ -473,7 +486,11 @@
 
         <div class="settings-sidebar-menu">
             {#each navItems as item (item.id)}
-                {@const { component: Icon, size } = item.icon}<button
+                {@const { component: Icon, size } = item.icon}
+                {#if item.category}
+                    <h4 class="settings-sidebar-category">{item.category}</h4>
+                {/if}
+                <button
                     class={`settings-sidebar-item ${activeTab === item.id ? 'active' : ''}`}
                     onclick={() => handleTabSwitch(item.id)}
                 >

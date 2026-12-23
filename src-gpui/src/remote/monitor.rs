@@ -28,7 +28,7 @@ impl Client {
 
     pub(crate) fn toggle_ssh_monitoring(&mut self, tab: usize, cx: &mut Context<Self>) {
         let enabled = !self.ssh_monitoring_enabled(tab);
-        let Some(remote) = self.remotes.get(&tab).filter(|remote| remote.is_ssh_tab()) else {
+        let Some(remote) = self.remotes.get(&tab) else {
             return;
         };
         if let Some(id) = self
@@ -60,9 +60,15 @@ impl Client {
                     let Phase::Ready(connection) = &remote.phase else {
                         return None;
                     };
-                    let terminal = remote.terminal.as_ref()?;
-                    (!remote.files && terminal.read(cx).is_ready())
-                        .then(|| (tab, connection.clone()))
+                    let ready = if remote.files {
+                        !remote.dir.path.is_empty() && !connection.is_closed()
+                    } else {
+                        remote
+                            .terminal
+                            .as_ref()
+                            .is_some_and(|terminal| terminal.read(cx).is_ready())
+                    };
+                    ready.then(|| (tab, connection.clone()))
                 })
             }
             _ => None,
@@ -151,7 +157,12 @@ impl Render for ServerMonitor {
             return div();
         };
         let c = client.read(cx);
-        let p = c.ssh_ui_palette(window);
+        let p = match c.page {
+            Page::Remote(tab) if c.remotes.get(&tab).is_some_and(Remote::is_sftp_tab) => {
+                c.ui.palette()
+            }
+            _ => c.ssh_ui_palette(window),
+        };
         let metric = |glyph| {
             row()
                 .flex_none()

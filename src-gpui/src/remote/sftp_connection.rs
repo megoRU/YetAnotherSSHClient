@@ -181,7 +181,7 @@ fn server_details(c: &Client, server: &SshConfig, compact: bool) -> Div {
         )
 }
 
-fn connection_spinner(id: &'static str, size: f32, color: u32, period_ms: u64) -> impl IntoElement {
+pub(super) fn connection_spinner(id: &'static str, size: f32, color: u32, period_ms: u64) -> impl IntoElement {
     icon("loader-circle", size)
         .text_color(rgb(color))
         .with_animation(
@@ -541,7 +541,7 @@ impl Remote {
                     .w(px(520.))
                     .max_w(relative(0.90))
                     .max_h(relative(0.96))
-                    .overflow_y_scrollbar()
+                    .overflow_y_scroll()
                     .px(px(24.))
                     .pt(px(20.))
                     .pb(px(24.))

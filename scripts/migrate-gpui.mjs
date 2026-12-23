@@ -89,8 +89,14 @@ function section(id, title, icon) {
 
 const settings = read(source + 'SettingsView.svelte')
 const navigation = settings.match(/const navItems = \$derived\(\[([\s\S]*?)\]\);/)[1]
-const sections = [...navigation.matchAll(/id:\s*'([^']+)' as SettingsTabId,\s*icon: \{ component: (\w+),[^}]+\},\s*label: t\('([^']+)'\)/g)]
-  .map(([, id, component, title]) => section(id, title, component.replace(/([a-z])([A-Z0-9])/g, '$1-$2').toLowerCase()))
+const sections = [...navigation.matchAll(/id:\s*'([^']+)' as SettingsTabId,\s*icon: \{ component: (\w+),[^}]+\},\s*label: t\('([^']+)'\)([^}]*)/g)]
+  .map(([, id, component, title, options]) => {
+    const category = options.match(/category:\s*t\('([^']+)'\)/)?.[1]
+    return {
+      ...section(id, title, component.replace(/([a-z])([A-Z0-9])/g, '$1-$2').toLowerCase()),
+      category: category && checkKey(category),
+    }
+  })
 const expected = [...settings.match(/const SETTINGS_TAB_IDS[^=]*= \[([\s\S]*?)\];/)[1].matchAll(/'([^']+)'/g)].map(m => m[1])
 if (sections.map(s => s.id).join() !== expected.join()) throw Error('Изменилась структура навигации SettingsView')
 

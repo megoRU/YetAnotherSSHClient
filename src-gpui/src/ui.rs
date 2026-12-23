@@ -33,6 +33,7 @@ pub struct Row {
 #[derive(Deserialize)]
 pub struct Section {
     pub id: String,
+    pub category: Option<String>,
     pub heading: String,
     pub icon: String,
     pub title: String,

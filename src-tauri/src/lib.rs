@@ -15,6 +15,7 @@ pub mod error;
 pub mod i18n;
 pub mod keychain;
 pub mod keys;
+mod local_pty;
 pub mod local_terminal;
 pub mod logger;
 pub mod mcp;
