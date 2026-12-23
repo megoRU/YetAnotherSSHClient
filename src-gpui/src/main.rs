@@ -87,6 +87,19 @@ fn main() {
                     app_id: Some("com.yash.client".into()),
                     display_id,
                     window_min_size: Some(size(px(780.), px(520.))),
+                    #[cfg(target_os = "macos")]
+                    titlebar: Some(TitlebarOptions {
+                        // GPUI takes the top inset of the 14 pt AppKit buttons.
+                        traffic_light_position: Some(point(
+                            px(12.),
+                            (shell::TITLE_BAR_HEIGHT - px(14.)) / 2.,
+                        )),
+                        ..gpui_component::TitleBar::title_bar_options()
+                    }),
+                    #[cfg(target_os = "linux")]
+                    window_decorations: Some(WindowDecorations::Client),
+                    #[cfg(target_os = "linux")]
+                    window_background: WindowBackgroundAppearance::Transparent,
                     ..gpui_component::TitleBar::window_options()
                 },
                 move |window, cx| {
@@ -140,6 +153,7 @@ struct Client {
     notifications: notifications::Notifications,
     ui: Resources,
     page: Page,
+    title_bar_drag_pending: bool,
     search: Entity<InputState>,
     sidebar_search: Entity<InputState>,
     remotes: std::collections::BTreeMap<usize, Remote>,
@@ -238,6 +252,9 @@ impl Client {
         cx: &mut Context<Self>,
     ) -> Self {
         Self::observe_preferences(window, cx);
+        #[cfg(target_os = "linux")]
+        cx.observe_button_layout_changed(window, |_, _, cx| cx.notify())
+            .detach();
         let search = input(String::new(), false, window, cx);
         let sidebar_search = input(String::new(), false, window, cx);
         cx.subscribe(&sidebar_search, |_, _, _: &InputEvent, cx| cx.notify())
@@ -283,6 +300,7 @@ impl Client {
             notifications: notifications::Notifications::new(cx),
             config: config.unwrap_or_default(),
             ui,
+            title_bar_drag_pending: false,
             page: if welcome {
                 Page::Welcome(1)
             } else {

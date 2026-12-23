@@ -1,6 +1,6 @@
 use super::*;
 use crate::remote::{
-    browser::{RefreshIcon, RefreshRotation, Transfer, TransferStatus},
+    browser::{RefreshIcon, RefreshRotation, Transfer, TransferStatus, folder_drop_style},
     connection_diagram, connection_spinner,
 };
 use gpui_base::{InteractiveElementExt as _, Scrollbar};
@@ -1598,7 +1598,7 @@ impl S3Tab {
                             |d| {
                                 let prefix = entry.key.clone();
                                 d.drag_over::<ExternalPaths>(move |d, _, _, _| {
-                                    d.bg(Hsla::from(rgb(drop_highlight)).opacity(0.18))
+                                    folder_drop_style(d, drop_highlight)
                                 })
                                 .on_drop(cx.listener(
                                     move |this, paths: &ExternalPaths, w, cx| {

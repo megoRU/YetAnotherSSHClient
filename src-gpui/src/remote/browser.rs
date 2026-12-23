@@ -17,6 +17,18 @@ pub(crate) use transfers::{Transfer, TransferItem, TransferStatus};
 const REFRESH_TURN_NS: u32 = 1_000_000_000;
 const TOOLBAR_HEIGHT: Pixels = px(54.);
 
+pub(crate) fn folder_drop_style(style: StyleRefinement, accent: u32) -> StyleRefinement {
+    let accent = Hsla::from(rgb(accent));
+    style
+        .bg(accent.opacity(0.18))
+        .border_color(accent)
+        .shadow(vec![
+            BoxShadow::new(px(0.), px(0.), accent)
+                .spread_radius(px(2.))
+                .inset(),
+        ])
+}
+
 #[derive(Default, Copy, Clone, PartialEq)]
 enum Sort {
     #[default]
@@ -786,11 +798,13 @@ impl Remote {
                         .child(cell(180.).text_color(rgb(muted)).child(modified.clone()))
                         .when_some(row.destination.clone().filter(|_| editable), |d, path| {
                             d.drag_over::<ExternalPaths>(move |d, _, _, _| {
-                                d.bg(Hsla::from(rgb(drop_highlight)).opacity(0.18))
+                                folder_drop_style(d, drop_highlight)
                             })
-                            .on_drop(cx.listener(move |this, paths: &ExternalPaths, w, cx| {
-                                this.drop_external_files(tab, &path, paths, w, cx);
-                            }))
+                            .on_drop(cx.listener(
+                                move |this, paths: &ExternalPaths, w, cx| {
+                                    this.drop_external_files(tab, &path, paths, w, cx);
+                                },
+                            ))
                         })
                         .when(editable && valid_component, |d| {
                             let entry = f.clone();

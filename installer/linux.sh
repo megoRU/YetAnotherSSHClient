@@ -50,6 +50,7 @@ cp "$work/rpmbuild/RPMS/x86_64/yassh-client-$version-1.x86_64.rpm" "$out/YASSH-C
 app=$work/YASSH.AppDir
 mkdir "$app"
 cp -R "$root/usr" "$app/"
+install -Dm644 installer/yassh-client.appdata.xml "$app/usr/share/metainfo/yassh-client.appdata.xml"
 cp installer/yassh-client.desktop "$app/"
 cp src-gpui/icons/128x128@2x.png "$app/yassh-client.png"
 ln -s usr/bin/yassh-client "$app/AppRun"

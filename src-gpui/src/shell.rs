@@ -15,6 +15,12 @@ impl Client {
         };
         let (hover, text, muted, accent) = (p.hover, p.text, p.muted, p.accent);
         let mac = cfg!(target_os = "macos");
+        // A compositor can insist on its own frame even when we request client decorations.
+        #[cfg(target_os = "linux")]
+        let layout = matches!(window.window_decorations(), Decorations::Client { .. }).then(|| {
+            cx.button_layout()
+                .unwrap_or_else(WindowButtonLayout::linux_default)
+        });
         let mut bar = row()
             .h(TITLE_BAR_HEIGHT)
             .flex_none()
@@ -22,8 +28,14 @@ impl Client {
             .gap(px(4.))
             .bg(rgb(p.background))
             .border_b_1()
-            .border_color(rgba(p.border))
-            .when(!mac, |d| d.child(ui::title_logo().mr(px(6.))));
+            .border_color(rgba(p.border));
+        #[cfg(target_os = "linux")]
+        if let Some(layout) = layout {
+            bar = bar.children(self.linux_window_controls(layout.left, window, p));
+        }
+        if !mac {
+            bar = bar.child(ui::title_logo().mr(px(6.)));
+        }
         if !matches!(self.page, Page::Welcome(_)) {
             for (id, page) in [
                 ("house", Some(Page::Home)),
@@ -150,16 +162,51 @@ impl Client {
                 .h_full()
                 .window_control_area(WindowControlArea::Drag)
                 .when(!cfg!(windows), |d| {
-                    d.on_mouse_down(MouseButton::Left, |event, w, _| {
-                        if event.click_count == 2 {
-                            w.zoom_window()
-                        } else {
-                            w.start_window_move()
+                    // Starting a native move on mouse-down can swallow the second click.
+                    d.min_w(px(40.))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, event: &MouseDownEvent, w, _| {
+                                this.title_bar_drag_pending = event.click_count == 1;
+                                if event.click_count == 2 {
+                                    if cfg!(target_os = "macos") {
+                                        w.titlebar_double_click();
+                                    } else if w.window_controls().maximize {
+                                        w.zoom_window();
+                                    }
+                                }
+                            }),
+                        )
+                        .on_mouse_down_out(cx.listener(|this, _, _, _| {
+                            this.title_bar_drag_pending = false;
+                        }))
+                        .on_mouse_up(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, _| this.title_bar_drag_pending = false),
+                        )
+                        .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, w, _| {
+                            let pending = std::mem::take(&mut this.title_bar_drag_pending);
+                            if pending && event.dragging() {
+                                w.start_window_move();
+                            }
+                        }))
+                })
+                .when(cfg!(target_os = "linux"), |d| {
+                    d.on_mouse_down(MouseButton::Right, |event, w, _| {
+                        if w.window_controls().window_menu {
+                            w.show_window_menu(event.position);
                         }
                     })
                 }),
         );
-        if !mac {
+        #[cfg(target_os = "linux")]
+        if let Some(layout) = layout {
+            bar = bar.children(
+                self.linux_window_controls(layout.right, window, p)
+                    .map(|d| d.mr(px(8.))),
+            );
+        }
+        if !mac && !cfg!(target_os = "linux") {
             let mut controls = row().h_full().flex_none();
             for (name, area) in [
                 ("minimize", WindowControlArea::Min),
@@ -201,6 +248,66 @@ impl Client {
             bar = bar.child(controls);
         }
         bar
+    }
+
+    #[cfg(target_os = "linux")]
+    fn linux_window_controls(
+        &self,
+        buttons: [Option<WindowButton>; MAX_BUTTONS_PER_SIDE],
+        window: &Window,
+        p: &ui::Palette,
+    ) -> Option<Div> {
+        let supported = window.window_controls();
+        let mut controls = row().flex_none().gap(px(6.));
+        let mut visible = false;
+        for button in buttons.into_iter().flatten() {
+            let name = match button {
+                WindowButton::Minimize if !supported.minimize => continue,
+                WindowButton::Maximize if !supported.maximize => continue,
+                WindowButton::Maximize if window.is_maximized() => "restore",
+                _ => button.id(),
+            };
+            visible = true;
+            let (hover, text) = (p.hover, p.text);
+            let circle = center().size(px(18.)).rounded_full();
+            let glyph = if button == WindowButton::Close {
+                circle
+                    .bg(rgb(p.muted))
+                    .text_color(rgb(p.background))
+                    .group_hover(name, |d| d.bg(rgb(0xda4453)).text_color(rgb(0xffffff)))
+                    .child(icon("linux-close", 16.))
+            } else {
+                circle
+                    .text_color(rgb(p.muted))
+                    .group_hover(name, move |d| d.bg(rgb(hover)).text_color(rgb(text)))
+                    .child(icon(&format!("linux-{name}"), 16.))
+            };
+            controls = controls.child(
+                center()
+                    .id(name)
+                    .group(name)
+                    .role(Role::Button)
+                    .aria_label(self.t(&format!("window.{name}")))
+                    .size(px(32.))
+                    .when(button == WindowButton::Close, |d| {
+                        d.active(|d| d.opacity(0.75))
+                    })
+                    .on_mouse_down(MouseButton::Left, |_, w, cx| {
+                        w.prevent_default();
+                        cx.stop_propagation();
+                    })
+                    .on_click(move |_, w, cx| {
+                        cx.stop_propagation();
+                        match button {
+                            WindowButton::Minimize => w.minimize_window(),
+                            WindowButton::Maximize => w.zoom_window(),
+                            WindowButton::Close => w.remove_window(),
+                        }
+                    })
+                    .child(glyph),
+            );
+        }
+        visible.then_some(controls)
     }
 }
 

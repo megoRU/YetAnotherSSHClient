@@ -58,16 +58,30 @@ struct Geometry {
 }
 
 impl Geometry {
-    fn new(mut bounds: Bounds<Pixels>, cell: Size<Pixels>, baseline: Pixels, scale: f32) -> Self {
+    fn new(
+        mut bounds: Bounds<Pixels>,
+        cell: Size<Pixels>,
+        baseline: Pixels,
+        scale: f32,
+        source: Source,
+    ) -> Self {
+        let grid = GridSize {
+            cols: ((bounds.size.width / cell.width).floor() as u16).max(2),
+            rows: ((bounds.size.height / cell.height).floor() as u16).max(1),
+        };
+        if source == Source::Ssh {
+            // Остаток высоты меньше строки оставляем над сеткой, чтобы нижний
+            // отступ не увеличивался, когда смещение прокрутки возвращается к нулю.
+            let height = (cell.height * f32::from(grid.rows)).min(bounds.size.height);
+            bounds.origin.y += bounds.size.height - height;
+            bounds.size.height = height;
+        }
         bounds.origin = bounds.origin.map(|axis| (axis * scale).round() / scale);
         Self {
             bounds,
             cell,
             baseline,
-            grid: GridSize {
-                cols: ((bounds.size.width / cell.width).floor() as u16).max(2),
-                rows: ((bounds.size.height / cell.height).floor() as u16).max(1),
-            },
+            grid,
         }
     }
 
@@ -440,7 +454,8 @@ impl Render for Terminal {
         font.features = FontFeatures::disable_ligatures();
         font.fallbacks = Some(FontFallbacks::from_fonts(vec!["JetBrains Mono".into()]));
         let history = client.config.terminal_scrollback as usize;
-        let local = self.source == Source::Local;
+        let source = self.source;
+        let local = source == Source::Local;
         let highlight = (!local).then_some(client.config.keyword_highlighting);
         let sensitivity = f32::from(client.config.terminal_scroll_sensitivity);
         let context_menu = client.config.enable_terminal_context_menu;
@@ -507,7 +522,7 @@ impl Render for Terminal {
                     {
                         let entity = entity.downgrade();
                         move |bounds, window, cx| {
-                            let geometry = Geometry::new(bounds, cell, baseline, scale);
+                            let geometry = Geometry::new(bounds, cell, baseline, scale, source);
                             if fitted != Some(geometry) {
                                 window.defer(cx, move |_, cx| {
                                     let _ = entity
@@ -517,18 +532,17 @@ impl Render for Terminal {
                             geometry
                         }
                     },
-                    move |bounds, geometry, window, cx| {
+                    move |_, geometry, window, cx| {
                         if !entity.read(cx).ready {
                             return;
                         }
+                        let bounds = geometry.bounds;
                         window.handle_input(
                             &focus,
                             ElementInputHandler::new(bounds, entity.clone()),
                             cx,
                         );
                         entity.update(cx, |terminal, _| {
-                            let mut bounds = geometry.bounds;
-                            bounds.size.height = cell.height * f32::from(geometry.grid.rows);
                             let mask = (terminal.history_motion.shift > px(0.))
                                 .then_some(ContentMask { bounds });
                             window.with_content_mask(mask, |window| {
