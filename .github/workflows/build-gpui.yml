@@ -16,7 +16,8 @@ jobs:
   build:
     strategy:
       matrix:
-        os: [windows-latest, macos-latest, ubuntu-latest]
+        # На Ubuntu 26.04 бинарник требует glibc 2.43, а в MX Linux 25 доступна 2.41 (#439).
+        os: [windows-latest, macos-latest, ubuntu-24.04]
     runs-on: ${{ matrix.os }}
     env:
       AWS_LC_SYS_PREBUILT_NASM: '1'
