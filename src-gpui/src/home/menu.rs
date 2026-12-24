@@ -8,7 +8,13 @@ impl Client {
         cx: &Context<Self>,
     ) -> Option<AnyElement> {
         let remote_actions;
-        let (server, auth, actions): (_, _, &[_]) = if let Some(mcp) = self.mcp_tabs.get(&tab) {
+        let (server, auth, actions): (_, _, &[_]) = if let Some(s3) = self.s3_tabs.get(&tab) {
+            let profile = s3.saved_profile()?;
+            let saved = self.config.favorites.iter().find(|f| f.id == profile.id && f.s3.is_some())?;
+            (saved.clone(), None, &[("mcp.openForMcp", "file-text"), ("common.edit", "pen")])
+        } else if let Some(mcp) = self.mcp_tabs.get(&tab).filter(|m| m.server.s3.is_some()) {
+            (mcp.server.clone(), None, &[("common.connect", "box"), ("common.edit", "pen")])
+        } else if let Some(mcp) = self.mcp_tabs.get(&tab) {
             (
                 mcp.server.clone(),
                 None,
@@ -93,6 +99,8 @@ impl Client {
                             "terminal.enableMonitoring" | "terminal.disableMonitoring" => {
                                 this.toggle_ssh_monitoring(tab, cx);
                             }
+                            "common.connect" => this.open_s3(Some(server.clone()), false, w, cx),
+                            "common.edit" if server.s3.is_some() => this.open_s3(Some(server.clone()), true, w, cx),
                             "common.edit" => this.edit_connection(server.clone(), w, cx),
                             "common.duplicateConnection" => {
                                 if let Some(remote) = this.remotes.get(&tab) {
@@ -153,7 +161,7 @@ impl Client {
             ("trash-2", "common.delete"),
         ] {
             if self.config.favorites[index].s3.is_some()
-                && matches!(label, "sftp.openSftp" | "mcp.openForMcp" | "forward.title")
+                && matches!(label, "sftp.openSftp" | "forward.title")
             {
                 continue;
             }

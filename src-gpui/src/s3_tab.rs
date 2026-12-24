@@ -899,6 +899,10 @@ impl S3Tab {
             && !self.location.bucket.is_empty()
     }
 
+    pub(super) fn saved_profile(&self) -> Option<&SshConfig> {
+        self.original.as_ref().filter(|profile| profile.id.is_some())
+    }
+
     pub fn title(&self, c: &Client, cx: &App) -> String {
         let name = self.draft.name.read(cx).value();
         if name.trim().is_empty() {
@@ -1323,14 +1327,10 @@ impl S3Tab {
                 .h(px(32.))
                 .child(c.t(label))
         };
-        let entry_action = |id, glyph| {
-            c.icon_button(id, glyph, 18.)
-                .when(!editable || entry.is_none(), |d| {
-                    d.opacity(0.45).cursor_default()
-                })
-                .when(editable && entry.is_some(), |d| {
-                    d.hover(move |d| d.bg(rgb(hover)))
-                })
+        let entry_action = |id, glyph, label| {
+            action(id, glyph, label).when(!editable || entry.is_none(), |d| {
+                d.opacity(0.45).cursor_default()
+            })
         };
         let location = self.location.clone();
         let fixed_bucket = !self.draft.bucket.read(cx).value().trim().is_empty();
@@ -1480,16 +1480,16 @@ impl S3Tab {
                         )
                     }),
             )
-            .child(entry_action("s3-download", "download").when_some(
-                entry.cloned().filter(|_| editable),
-                |d, entry| {
-                    d.on_click(cx.listener(move |this, _, w, cx| {
-                        this.pick_s3_download(tab, entry.clone(), w, cx)
-                    }))
-                },
-            ))
             .child(
-                entry_action("s3-delete", "trash-2")
+                entry_action("s3-download", "download", "sftp.download")
+                    .when_some(entry.cloned().filter(|_| editable), |d, entry| {
+                        d.on_click(cx.listener(move |this, _, w, cx| {
+                            this.pick_s3_download(tab, entry.clone(), w, cx)
+                        }))
+                    }),
+            )
+            .child(
+                entry_action("s3-delete", "trash-2", "common.delete")
                     .text_color(rgb(0xef4444))
                     .when_some(entry.cloned().filter(|_| editable), |d, entry| {
                         d.on_click(cx.listener(move |this, _, _, cx| {

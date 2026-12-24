@@ -116,7 +116,7 @@ impl Client {
                             this.focus_remote_tab(tab, w, cx);
                             cx.notify();
                         }))
-                        .when(!self.local_tabs.contains_key(&tab) && !self.s3_tabs.contains_key(&tab), |row| {
+                        .when(!self.local_tabs.contains_key(&tab) && self.s3_tabs.get(&tab).is_none_or(|s3| s3.saved_profile().is_some()), |row| {
                             let anchor = Rc::new(Cell::new(Point::default()));
                             let painted_anchor = anchor.clone();
                             row.on_prepaint(move |bounds, _, _| {

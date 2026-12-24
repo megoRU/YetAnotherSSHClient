@@ -211,7 +211,7 @@ impl McpTab {
                     .to_string()
             })
             .unwrap_or_default();
-        let (heading, preview, is_exec) = action.presentation(c);
+        let (heading, preview, is_exec) = action.presentation(c, self.server.s3.is_some());
         let run = run_id.clone();
         let card = column()
             .flex_none()
@@ -465,7 +465,7 @@ impl McpTab {
 }
 
 impl Action {
-    fn presentation(&self, c: &Client) -> (String, String, bool) {
+    fn presentation(&self, c: &Client, is_s3: bool) -> (String, String, bool) {
         let tool = self.tool_name.as_deref().unwrap_or_default();
         let is_exec = matches!(tool, "execute_command" | "run_command");
         let heading = match tool {
@@ -476,6 +476,21 @@ impl Action {
             "write_file" => "mcp.actWriteFile",
             "list_directory" => "mcp.actSearchFiles",
             "list_connections" => "mcp.actSystemInfo",
+            "s3_create_bucket" => "s3.actBucketCreate",
+            "s3_delete_bucket" => "s3.actBucketDelete",
+            "s3_create_folder" => "s3.actFolderCreate",
+            "s3_delete_folder" => "s3.actFolderDelete",
+            "s3_delete_object" => "mcp.actDeleteFile",
+            "s3_copy" => "s3.actCopy",
+            "s3_move" => "s3.actMove",
+            "s3_rename" => "s3.actRename",
+            "s3_presign" => "s3.actPresign",
+            "s3_get_acl" | "s3_get_bucket_policy" => "s3.actGetAccess",
+            "s3_set_acl" | "s3_set_bucket_policy" | "s3_delete_bucket_policy" => "s3.actSetAccess",
+            "s3_get_metadata" => "s3.actGetMetadata",
+            "s3_set_metadata" => "s3.actSetMetadata",
+            "upload" if is_s3 => "s3.actUpload",
+            "download" if is_s3 => "s3.actDownload",
             _ => "mcp.actFallback",
         };
         let args = self.args.as_ref().and_then(Value::as_object);

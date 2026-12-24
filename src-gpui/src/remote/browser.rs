@@ -978,9 +978,6 @@ impl Remote {
                         .child(Scrollbar::vertical(&self.browser.list_scroll)),
                 )
         });
-        let connection_height =
-            (window.viewport_size().height - crate::shell::TITLE_BAR_HEIGHT - TOOLBAR_HEIGHT)
-                .max(px(0.));
         let monitor = c.ssh_monitor.as_ref().filter(|monitor| monitor.tab == tab);
         div()
             .relative()
@@ -997,14 +994,7 @@ impl Remote {
                     .child(toolbar)
                     .children(content)
                     .children(monitor.map(|monitor| monitor.view.clone()))
-                    .when(!show_files, |d| {
-                        d.child(
-                            self.sftp_connection_panel(c, cx)
-                                .h(connection_height)
-                                .w_full()
-                                .pb(TOOLBAR_HEIGHT),
-                        )
-                    }),
+                    .when(!show_files, |d| d.child(self.sftp_connection_panel(c, cx))),
             )
             .child(c.transfer_panel(tab, &self.browser.transfers, cx))
             .when_some(self.browser.menu.as_ref(), |d, menu| {

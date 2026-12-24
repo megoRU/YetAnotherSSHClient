@@ -1088,7 +1088,7 @@ fn tools_list() -> Vec<Value> {
     let mut result = vec![
         json!({
             "name": "list_connections",
-            "description": "Compatibility alias for listing saved SSH connections enabled for MCP access. Prefer list_servers for connection state and terminal_ids.",
+            "description": "Compatibility alias for listing saved SSH and S3 connections enabled for MCP access. Prefer list_servers for connection state and terminal_ids.",
             "inputSchema": { "type": "object", "properties": {} },
             "annotations": { "readOnlyHint": true, "openWorldHint": false }
         }),
@@ -1131,7 +1131,8 @@ async fn call_tool(
             execute_command(app, state, arguments, session_id.unwrap_or_default(), cancelled.unwrap_or_default()).await
         }
         "list_servers" => tools::list_servers(app, state).await,
-        "read_file" | "write_file" | "list_directory" | "terminal_read" | "upload" | "download" => {
+        tool if matches!(tool, "read_file" | "write_file" | "list_directory" | "terminal_read" | "upload" | "download")
+            || tool.starts_with("s3_") => {
             tools::call(app, state, name, arguments, session_id.as_deref().unwrap_or_default(), cancelled.unwrap_or_default()).await
         }
         other => (format!("Unknown tool: {other}"), true),
@@ -1150,13 +1151,16 @@ fn list_connections() -> (String, bool) {
         .favorites
         .iter()
         .filter(|favorite| {
-            favorite.s3.is_none() && favorite
+            favorite
                 .id
                 .as_ref()
                 .map(|id| allowed.contains(&id))
                 .unwrap_or(false)
         })
         .map(|favorite| {
+            if let Some(s3) = &favorite.s3 {
+                return tools::s3_descriptor(favorite, s3);
+            }
             json!({
                 "id": favorite.id,
                 "name": if favorite.name.is_empty() { &favorite.host } else { &favorite.name },
@@ -1194,6 +1198,7 @@ async fn execute_command(
     }
 
     let target = match tools::resolve_target(&config, arguments) {
+        Ok(target) if target.s3.is_some() => return ("SSH commands are unavailable for S3.".into(), true),
         Ok(target) => target,
         Err(error) => return (error, true),
     };

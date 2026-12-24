@@ -78,8 +78,8 @@ pub fn download_relative<'a>(folder: &Entry, object: &'a Entry) -> Result<(&'a s
     Ok((relative, directory))
 }
 
-async fn upload_items(path: &Path, prefix: &str) -> Result<Vec<UploadItem>, String> {
-    let mut pending = vec![(path.to_owned(), format!("{prefix}{}", upload_name(path)?))];
+async fn upload_items(path: &Path, key: &str) -> Result<Vec<UploadItem>, String> {
+    let mut pending = vec![(path.to_owned(), key.to_owned())];
     let mut items = Vec::new();
     while let Some((path, key)) = pending.pop() {
         let metadata = fs::symlink_metadata(&path).await.map_err(local_error)?;
@@ -117,7 +117,20 @@ impl Storage {
         path: &Path,
         progress: impl Fn(u64, Option<u64>) + Clone + Send + Sync + 'static,
     ) -> Result<(), String> {
-        let items = upload_items(path, &location.prefix).await?;
+        let key = format!("{}{}", location.prefix, upload_name(path)?);
+        self.upload_to(&location.bucket, &key, path, false, progress)
+            .await
+    }
+
+    pub(crate) async fn upload_to(
+        &self,
+        bucket: &str,
+        key: &str,
+        path: &Path,
+        overwrite: bool,
+        progress: impl Fn(u64, Option<u64>) + Clone + Send + Sync + 'static,
+    ) -> Result<(), String> {
+        let items = upload_items(path, key).await?;
         let total = items
             .iter()
             .map(|item| match item {
@@ -134,7 +147,7 @@ impl Storage {
                     let report = progress.clone();
                     let sent = sent.clone();
                     match self
-                        .upload_file(&location.bucket, &key, &path, move |bytes| {
+                        .upload_file(bucket, &key, &path, overwrite, move |bytes| {
                             let previous = sent.fetch_add(bytes, Ordering::Relaxed);
                             report(previous.saturating_add(bytes), Some(total));
                         })
@@ -145,13 +158,11 @@ impl Storage {
                         Err(error) => return Err(error),
                     }
                 }
-                UploadItem::EmptyFolder(key) => {
-                    match self.create_folder(&location.bucket, &key).await {
-                        Ok(()) => {}
-                        Err(error) if error == "s3.objectExists" => {}
-                        Err(error) => return Err(error),
-                    }
-                }
+                UploadItem::EmptyFolder(key) => match self.create_folder(bucket, &key).await {
+                    Ok(()) => {}
+                    Err(error) if error == "s3.objectExists" => {}
+                    Err(error) => return Err(error),
+                },
             }
         }
         conflict.map_or(Ok(()), Err)
@@ -162,6 +173,7 @@ impl Storage {
         bucket: &str,
         key: &str,
         path: &Path,
+        overwrite: bool,
         progress: impl Fn(u64) + Clone + Send + Sync + 'static,
     ) -> Result<(), String> {
         let mut file = File::open(path).await.map_err(local_error)?;
@@ -198,7 +210,7 @@ impl Storage {
             }
         });
         let response = self
-            .request(Method::PUT, bucket, key, &[], &hash)?
+            .object_put(bucket, key, &hash, overwrite)?
             .header("Content-Length", size)
             .body(reqwest::Body::wrap_stream(body))
             .send()
@@ -213,6 +225,18 @@ impl Storage {
         location: &Location,
         entry: &Entry,
         path: &Path,
+        progress: impl FnMut(u64, Option<u64>) + Send,
+    ) -> Result<(), String> {
+        self.download_to(location, entry, path, true, progress)
+            .await
+    }
+
+    pub(crate) async fn download_to(
+        &self,
+        location: &Location,
+        entry: &Entry,
+        path: &Path,
+        overwrite: bool,
         mut progress: impl FnMut(u64, Option<u64>) + Send,
     ) -> Result<(), String> {
         validate_download_name(&entry.name)?;
@@ -223,7 +247,17 @@ impl Storage {
             self.download_file(&location.bucket, &entry.key, &mut file, &mut progress)
                 .await?;
             drop(file);
-            temporary.persist(path).map_err(|_| "s3.localError")?;
+            if overwrite {
+                temporary.persist(path).map_err(|_| "s3.localError")?;
+            } else {
+                temporary.persist_noclobber(path).map_err(|error| {
+                    if error.error.kind() == std::io::ErrorKind::AlreadyExists {
+                        "s3.downloadExists"
+                    } else {
+                        "s3.localError"
+                    }
+                })?;
+            }
             return Ok(());
         }
         let folder = download_folder_location(location, entry)?;
@@ -277,7 +311,11 @@ impl Storage {
         self.list_entries(&folder, true).await
     }
 
-    pub async fn open_download(&self, bucket: &str, key: &str) -> Result<reqwest::Response, String> {
+    pub async fn open_download(
+        &self,
+        bucket: &str,
+        key: &str,
+    ) -> Result<reqwest::Response, String> {
         self.empty_request(Method::GET, bucket, key, &[]).await
     }
 

@@ -318,14 +318,14 @@ impl Remote {
                                 .child(
                                     div()
                                         .truncate()
-                                        .text_size(px(c.font() + 6.))
+                                        .text_size(px(c.font() + 10.))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .child(name),
                                 )
                                 .child(
                                     div()
                                         .truncate()
-                                        .text_size(px(c.font() - 1.))
+                                        .text_size(px(c.font() + 2.))
                                         .text_color(rgb(c.ui.palette().muted))
                                         .child(format!("SSH {address}")),
                                 ),

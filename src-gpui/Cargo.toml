@@ -1,6 +1,6 @@
 [package]
 name = "yassh-gpui"
-version = "5.0.5"
+version = "5.0.6"
 edition = "2024"
 publish = false
 
@@ -55,6 +55,7 @@ futures = "0.3"
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "stream"] }
 hmac = "0.13"
+md-5 = "0.11"
 sha2 = "0.11"
 roxmltree = "0.21"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }

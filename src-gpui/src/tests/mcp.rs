@@ -46,7 +46,17 @@ fn проверяет_bearer_токен() {
 #[test]
 fn описывает_инструменты() {
     let tools = tools_list();
-    assert_eq!(tools.len(), 10);
+    assert_eq!(tools.len(), 26);
+    for name in [
+        "s3_create_bucket", "s3_delete_bucket", "s3_create_folder", "s3_delete_folder",
+        "s3_delete_object", "s3_copy", "s3_move", "s3_rename", "s3_presign",
+        "s3_get_metadata", "s3_set_metadata", "s3_get_acl", "s3_set_acl",
+        "s3_get_bucket_policy", "s3_set_bucket_policy", "s3_delete_bucket_policy",
+    ] {
+        let tool = tools.iter().find(|item| item["name"] == name).expect("инструмент S3");
+        assert_eq!(tool["annotations"]["readOnlyHint"], name.starts_with("s3_get_"));
+        assert!(tool["inputSchema"]["properties"]["connection_id"].is_object());
+    }
     assert_eq!(tools[0]["name"], "list_connections");
     assert_eq!(tools[1]["name"], "execute_command");
     for name in ["list_servers", "run_command", "read_file", "write_file", "list_directory", "terminal_read", "upload", "download"] {

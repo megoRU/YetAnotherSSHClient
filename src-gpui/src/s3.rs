@@ -7,7 +7,9 @@ use std::time::Duration;
 
 use crate::config::{S3Settings, SshConfig};
 
+mod operations;
 mod transfer;
+type Headers = std::collections::BTreeMap<String, String>;
 pub use transfer::{download_relative, validate_download_name};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -162,6 +164,19 @@ impl Storage {
         query: &[(&str, &str)],
         hash: &str,
     ) -> Result<reqwest::RequestBuilder, String> {
+        let mut headers = Headers::new();
+        if method == Method::PUT {
+            headers.insert("if-none-match".into(), "*".into());
+        }
+        self.signed_request(method, bucket, key, query, hash, headers)
+    }
+
+    fn target(
+        &self,
+        bucket: &str,
+        key: &str,
+        query: &[(&str, &str)],
+    ) -> Result<(Url, String), String> {
         if !bucket.is_empty() && !valid_bucket(bucket) {
             return Err("s3.invalidProfile".into());
         }
@@ -211,50 +226,59 @@ impl Storage {
         if parsed.path() != path {
             return Err("s3.unsupportedKey".into());
         }
-        let now = Utc::now();
-        let date = now.format("%Y%m%d").to_string();
-        let timestamp = now.format("%Y%m%dT%H%M%SZ").to_string();
-        let scope = format!("{date}/{}/s3/aws4_request", self.settings.region);
-        // All PUT operations here create new objects. Sign the precondition
-        // along with the payload so a proxy cannot remove it.
-        let creating = method == Method::PUT;
-        let (precondition, signed_headers) = if creating {
-            (
-                "if-none-match:*\n",
-                "host;if-none-match;x-amz-content-sha256;x-amz-date",
-            )
-        } else {
-            ("", "host;x-amz-content-sha256;x-amz-date")
-        };
-        let headers = format!(
-            "host:{host}\n{precondition}x-amz-content-sha256:{hash}\nx-amz-date:{timestamp}\n"
-        );
-        let canonical = format!("{method}\n{path}\n{query}\n{headers}\n{signed_headers}\n{hash}");
+        Ok((parsed, host))
+    }
+
+    fn signature(&self, date: &str, timestamp: &str, scope: &str, canonical: &str) -> String {
         let to_sign = format!(
             "AWS4-HMAC-SHA256\n{timestamp}\n{scope}\n{}",
             hex::encode(Sha256::digest(canonical))
         );
-        let date_key = sign(format!("AWS4{}", self.secret).as_bytes(), &date);
+        let date_key = sign(format!("AWS4{}", self.secret).as_bytes(), date);
         let region_key = sign(&date_key, &self.settings.region);
         let service_key = sign(&region_key, "s3");
         let signing_key = sign(&service_key, "aws4_request");
-        let signature = hex::encode(sign(&signing_key, &to_sign));
+        hex::encode(sign(&signing_key, &to_sign))
+    }
+
+    fn signed_request(
+        &self,
+        method: Method,
+        bucket: &str,
+        key: &str,
+        query: &[(&str, &str)],
+        hash: &str,
+        mut headers: Headers,
+    ) -> Result<reqwest::RequestBuilder, String> {
+        let (url, host) = self.target(bucket, key, query)?;
+        let now = Utc::now();
+        let date = now.format("%Y%m%d").to_string();
+        let timestamp = now.format("%Y%m%dT%H%M%SZ").to_string();
+        let scope = format!("{date}/{}/s3/aws4_request", self.settings.region);
+        headers.insert("host".into(), host);
+        headers.insert("x-amz-content-sha256".into(), hash.into());
+        headers.insert("x-amz-date".into(), timestamp.clone());
+        let signed_headers = headers.keys().cloned().collect::<Vec<_>>().join(";");
+        let mut canonical_headers = String::new();
+        for (name, value) in &headers {
+            let normalized = value.split_ascii_whitespace().collect::<Vec<_>>().join(" ");
+            canonical_headers.push_str(&format!("{name}:{normalized}\n"));
+        }
+        let canonical = format!(
+            "{method}\n{}\n{}\n{canonical_headers}\n{signed_headers}\n{hash}",
+            url.path(),
+            url.query().unwrap_or_default()
+        );
+        let signature = self.signature(&date, &timestamp, &scope, &canonical);
         let auth = format!(
             "AWS4-HMAC-SHA256 Credential={}/{scope}, SignedHeaders={signed_headers}, Signature={signature}",
             self.access
         );
-        let request = self
-            .http
-            .request(method, parsed)
-            .header("Host", host)
-            .header("x-amz-date", timestamp)
-            .header("x-amz-content-sha256", hash)
-            .header("Authorization", auth);
-        Ok(if creating {
-            request.header("If-None-Match", "*")
-        } else {
-            request
-        })
+        let mut request = self.http.request(method, url);
+        for (name, value) in headers {
+            request = request.header(name, value);
+        }
+        Ok(request.header("Authorization", auth))
     }
 
     async fn checked(response: Response) -> Result<Response, String> {
@@ -291,6 +315,64 @@ impl Storage {
             .await
             .map_err(transport_error)?;
         Self::checked(response).await
+    }
+
+    pub(crate) async fn read_chunk(
+        &self,
+        bucket: &str,
+        key: &str,
+        offset: u64,
+        limit: u64,
+    ) -> Result<Vec<u8>, String> {
+        let hash = hex::encode(Sha256::digest([]));
+        let request = self.request(Method::GET, bucket, key, &[], &hash)?;
+        // A range starting at zero can return 416 for an empty object.
+        let request = if offset == 0 {
+            request
+        } else {
+            request.header("Range", format!("bytes={offset}-{}", offset + limit))
+        };
+        let response = request.send().await.map_err(transport_error)?;
+        if response.status() == reqwest::StatusCode::RANGE_NOT_SATISFIABLE
+            && response
+                .headers()
+                .get("content-range")
+                .and_then(|v| v.to_str().ok())
+                == Some(format!("bytes */{offset}").as_str())
+        {
+            return Ok(Vec::new());
+        }
+        let mut response = Self::checked(response).await?;
+        if offset != 0 && response.status() != reqwest::StatusCode::PARTIAL_CONTENT {
+            return Err("s3.invalidResponse".into());
+        }
+        let mut bytes = Vec::new();
+        let capacity = limit as usize + 1;
+        while let Some(chunk) = response.chunk().await.map_err(transport_error)? {
+            bytes.extend_from_slice(&chunk[..chunk.len().min(capacity - bytes.len())]);
+            if bytes.len() == capacity {
+                break;
+            }
+        }
+        Ok(bytes)
+    }
+
+    pub(crate) async fn put_object(
+        &self,
+        bucket: &str,
+        key: &str,
+        bytes: Vec<u8>,
+        overwrite: bool,
+    ) -> Result<(), String> {
+        let hash = hex::encode(Sha256::digest(&bytes));
+        let response = self
+            .object_put(bucket, key, &hash, overwrite)?
+            .body(bytes)
+            .send()
+            .await
+            .map_err(transport_error)?;
+        Self::checked(response).await?;
+        Ok(())
     }
 
     pub async fn list(&self, location: &Location) -> Result<Vec<Entry>, String> {

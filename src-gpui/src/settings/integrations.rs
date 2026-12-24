@@ -419,7 +419,6 @@ impl Client {
             .config
             .favorites
             .iter()
-            .filter(|server| server.s3.is_none())
             .filter_map(|server| Some((server, server.id.as_ref()?)))
             .collect();
         let panel = column()
@@ -461,7 +460,9 @@ impl Client {
                     } else {
                         &server.name
                     };
-                    let logo = if let Some(os) = server.os_pretty_name.as_deref() {
+                    let logo = if server.s3.is_some() {
+                        icon("box", 26.).text_color(rgb(p.accent)).into_any_element()
+                    } else if let Some(os) = server.os_pretty_name.as_deref() {
                         os_icon(os, 26.).into_any_element()
                     } else {
                         center()
@@ -488,12 +489,7 @@ impl Client {
                                             .child(name.clone()),
                                     )
                                     .child(div().truncate().text_color(rgb(p.muted)).child(
-                                        format!(
-                                            "{}@{}:{}",
-                                            server.user,
-                                            server.host,
-                                            server.effective_port()
-                                        ),
+                                        crate::mcp_tab::connection_label(server),
                                     )),
                             ),
                         )

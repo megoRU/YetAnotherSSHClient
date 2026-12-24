@@ -75,6 +75,14 @@ impl Client {
     }
 }
 
+pub(super) fn connection_label(server: &SshConfig) -> String {
+    if let Some(s3) = &server.s3 {
+        format!("S3 {}/{}", server.host.trim_end_matches('/'), s3.bucket)
+    } else {
+        format!("{}@{}:{}", server.user, server.host, server.effective_port())
+    }
+}
+
 impl McpTab {
     fn server_name(&self) -> &str {
         if self.server.name.is_empty() {
@@ -85,7 +93,9 @@ impl McpTab {
     }
 
     pub fn title(&self) -> String {
-        let name = if self.server.name.is_empty() {
+        let name = if self.server.s3.is_some() {
+            self.server_name().to_owned()
+        } else if self.server.name.is_empty() {
             format!("{}@{}", self.server.user, self.server.host)
         } else {
             self.server.name.clone()
@@ -246,12 +256,7 @@ impl McpTab {
                                     .max_w_full()
                                     .truncate()
                                     .text_color(rgb(p.muted))
-                                    .child(format!(
-                                        "{}@{}:{}",
-                                        self.server.user,
-                                        self.server.host,
-                                        self.server.effective_port(),
-                                    )),
+                                    .child(connection_label(&self.server)),
                             )
                             .child(
                                 c.button(
