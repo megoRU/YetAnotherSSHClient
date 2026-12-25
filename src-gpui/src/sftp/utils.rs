@@ -55,20 +55,39 @@ pub async fn ensure_remote_directory(sftp: &SftpSession, path: &str) -> Result<b
     }
 }
 
+/// Один компонент удалённого POSIX-пути, без перехода к родителю.
+pub fn valid_remote_filename(name: &str) -> bool {
+    !matches!(name, "" | "." | "..") && !name.contains(['/', '\0'])
+}
+
 /// Проверяет, что удалённое имя остаётся одним компонентом локального пути.
 /// На POSIX обратный слэш допустим в имени, но на Windows он разделяет путь.
-pub fn validate_local_filename(filename: &str) -> Result<&str, String> {
-    if filename.is_empty()
-        || filename == "."
-        || filename == ".."
-        || filename.contains('/')
-        || filename.contains('\\')
-        || filename.contains(':')
-        || filename.contains('\0')
-    {
+pub fn validate_local_filename(name: &str) -> Result<&str, String> {
+    if !valid_remote_filename(name) || name.contains(['\\', ':']) {
         return Err(crate::i18n::t("errors.invalidRemoteFilename", &[]));
     }
-    Ok(filename)
+    #[cfg(windows)]
+    {
+        let stem = name.split('.').next().unwrap_or_default().trim_end();
+        let device = ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"]
+            .iter()
+            .any(|reserved| stem.eq_ignore_ascii_case(reserved))
+            || stem.split_at_checked(3).is_some_and(|(prefix, suffix)| {
+                (prefix.eq_ignore_ascii_case("COM") || prefix.eq_ignore_ascii_case("LPT"))
+                    && matches!(
+                        suffix,
+                        "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+                    )
+            });
+        if device
+            || name.ends_with(['.', ' '])
+            || name.contains(['<', '>', '"', '|', '?', '*'])
+            || name.bytes().any(|byte| byte < b' ')
+        {
+            return Err("errors.invalidRemoteFilename".into());
+        }
+    }
+    Ok(name)
 }
 
 /// Временный путь для незавершённой загрузки.
@@ -126,8 +145,8 @@ pub async fn remove_remote_path_strict(sftp: &SftpSession, remote_path: &str) ->
         };
         for entry in entries {
             let filename = entry.file_name();
-            if filename == "." || filename == ".." {
-                continue;
+            if !valid_remote_filename(&filename) {
+                return Err(crate::i18n::t("errors.invalidRemoteFilename", &[]));
             }
             let item_path = normalize_remote_path(&format!("{normalized}/{filename}"));
             Box::pin(remove_remote_path_strict(sftp, &item_path)).await?;
@@ -173,8 +192,8 @@ async fn merge_and_remove_remote_dir(sftp: &SftpSession, source_dir: &str, dest_
     let entries = sftp.read_dir(source_dir.to_owned()).await.map_err(|err| err.to_string())?;
     for entry in entries {
         let filename = entry.file_name();
-        if filename == "." || filename == ".." {
-            continue;
+        if !valid_remote_filename(&filename) {
+            return Err(crate::i18n::t("errors.invalidRemoteFilename", &[]));
         }
         let source_item = normalize_remote_path(&format!("{source_dir}/{filename}"));
         let dest_item = normalize_remote_path(&format!("{dest_dir}/{filename}"));
@@ -333,35 +352,45 @@ pub async fn create_private_dir(path: &Path) -> std::io::Result<()> {
 
 /// Размер локального каталога (симлинки не разворачиваются).
 pub async fn local_folder_size(dir: &Path) -> u64 {
-    let mut total = 0u64;
-    let mut visited: HashSet<PathBuf> = HashSet::new();
-    let Ok(canonical) = std::fs::canonicalize(dir) else { return 0 };
-    if !visited.insert(canonical) {
-        return 0;
-    }
-    collect_local_size(dir, &mut visited, 0, &mut total).await;
-    total
+    let dir = dir.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let mut total = 0u64;
+        let Ok(canonical) = std::fs::canonicalize(&dir) else {
+            return 0;
+        };
+        let mut visited = HashSet::from([canonical]);
+        collect_local_size(&dir, &mut visited, 0, &mut total);
+        total
+    })
+    .await
+    .unwrap_or_default()
 }
 
-async fn collect_local_size(dir: &Path, visited: &mut HashSet<PathBuf>, depth: usize, total: &mut u64) {
+fn collect_local_size(dir: &Path, visited: &mut HashSet<PathBuf>, depth: usize, total: &mut u64) {
     if depth > 20 {
         return;
     }
-    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
     for entry in entries.flatten() {
         let path = entry.path();
-        let Ok(metadata) = std::fs::symlink_metadata(&path) else { continue };
+        let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
         if metadata.file_type().is_symlink() {
             continue;
         }
         if metadata.is_dir() {
-            let Ok(canonical) = std::fs::canonicalize(&path) else { continue };
+            let Ok(canonical) = std::fs::canonicalize(&path) else {
+                continue;
+            };
             if !visited.insert(canonical) {
                 continue;
             }
-            Box::pin(collect_local_size(&path, visited, depth + 1, total)).await;
+            collect_local_size(&path, visited, depth + 1, total);
         } else {
-            *total += metadata.len();
+            *total = total.saturating_add(metadata.len());
         }
     }
 }
@@ -385,18 +414,18 @@ pub async fn remote_folder_size(sftp: &SftpSession, remote_path: &str, depth: us
     let mut total = 0u64;
     for entry in entries {
         let filename = entry.file_name();
-        if filename == "." || filename == ".." {
+        if !valid_remote_filename(&filename) {
             continue;
         }
         let metadata = entry.metadata();
         if is_symlink(&metadata) {
             continue;
         }
-        let item_path = normalize_remote_path(&format!("{remote_path}/{filename}"));
         if is_dir(&metadata) {
-            total += Box::pin(remote_folder_size(sftp, &item_path, depth + 1)).await;
+            let size = Box::pin(remote_folder_size(sftp, &entry.path(), depth + 1)).await;
+            total = total.saturating_add(size);
         } else {
-            total += metadata.size.unwrap_or(0);
+            total = total.saturating_add(metadata.size.unwrap_or(0));
         }
     }
     total

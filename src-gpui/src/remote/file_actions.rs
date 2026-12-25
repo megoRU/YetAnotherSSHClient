@@ -98,11 +98,7 @@ impl OverwritePrompt {
 }
 
 fn remote_path(parent: &str, name: &str) -> Result<String, String> {
-    if parent.is_empty()
-        || name.is_empty()
-        || matches!(name, "." | "..")
-        || name.contains(['/', '\0'])
-    {
+    if parent.is_empty() || !utils::valid_remote_filename(name) {
         return Err("errors.invalidRemoteFilename".into());
     }
     Ok(utils::normalize_remote_path(&format!("{parent}/{name}")))
@@ -200,11 +196,24 @@ impl Client {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let remote = &self.remotes[&tab];
+        let Some(remote) = self.remotes.get(&tab) else {
+            return;
+        };
+        let Phase::Ready(connection) = &remote.phase else {
+            return;
+        };
         if remote.pending.is_some() || remote.dir.path.is_empty() || remote.browser.dialog.is_some()
         {
             return;
         }
+        // Пока открыт системный диалог, вкладка может сменить папку или переподключиться.
+        let handle = connection.handle.clone();
+        let still_current = move |client: &Self, directory: &str| {
+            client.remotes.get(&tab).is_some_and(|remote| {
+                remote.dir.path == directory
+                    && matches!(&remote.phase, Phase::Ready(conn) if Arc::ptr_eq(&handle, &conn.handle))
+            })
+        };
         let parent = remote.dir.path.clone();
         match action {
             FileAction::Open(name) => {
@@ -274,7 +283,9 @@ impl Client {
                 cx.spawn_in(w, async move |view, cx| {
                     if let Ok(Ok(Some(paths))) = picker.await {
                         let _ = view.update_in(cx, |this, w, cx| {
-                            this.upload_files(tab, parent, paths, w, cx);
+                            if still_current(this, &parent) {
+                                this.upload_files(tab, parent, paths, w, cx);
+                            }
                         });
                     }
                 })
@@ -295,6 +306,9 @@ impl Client {
                 cx.spawn_in(w, async move |view, cx| {
                     if let Ok(Ok(Some(path))) = picker.await {
                         let _ = view.update_in(cx, |this, w, cx| {
+                            if !still_current(this, &parent) {
+                                return;
+                            }
                             this.download_files(
                                 tab,
                                 vec![Download {
@@ -336,8 +350,11 @@ impl Client {
                                 })
                             })
                             .collect();
-                        let _ = view
-                            .update_in(cx, |this, w, cx| this.download_files(tab, files, w, cx));
+                        let _ = view.update_in(cx, |this, w, cx| {
+                            if still_current(this, &parent) {
+                                this.download_files(tab, files, w, cx);
+                            }
+                        });
                     }
                 })
                 .detach();
@@ -469,7 +486,7 @@ impl Client {
                     .map_err(|_| "errors.sftpClientNotFound".to_owned())?;
                 let sftp = std::sync::Arc::new(sftp);
                 let result = operation(sftp.clone()).await;
-                let entries = files::readdir(&sftp, &parent).await;
+                let entries = files::readdir_for_browser(&sftp, &parent).await;
                 Ok((parent, result, entries))
             },
             move |this, (parent, result, entries), w, cx| {
@@ -503,7 +520,6 @@ impl Client {
                     }
                 }
                 if let Err(error) = result {
-                    remote.browser.finish_transfer(true);
                     this.notify_error("common.error", &error, cx);
                     return;
                 } else if close_dialog && remote.browser.dialog.is_some() {
@@ -544,7 +560,7 @@ impl Client {
                     .into_owned()
             }),
         );
-        remote.browser.transfers.push(group.clone());
+        let group = group.start(&mut remote.browser.transfers);
         self.watch_transfer(tab, &group, cx);
         let app = self.services.backend.host.clone();
         let directory = parent.clone();
@@ -558,7 +574,7 @@ impl Client {
                 let mut first_error = None;
                 let mut fresh = Vec::new();
                 let mut conflicts = Vec::new();
-                for (path, item) in paths.into_iter().zip(&group.items) {
+                for (path, item) in paths.into_iter().zip(group.items.iter()) {
                     if group.cancelled.load(Ordering::Relaxed) {
                         break;
                     }
@@ -675,7 +691,7 @@ impl Client {
             Direction::Download,
             files.iter().map(|file| file.name.clone()),
         );
-        remote.browser.transfers.push(group.clone());
+        let group = group.start(&mut remote.browser.transfers);
         self.watch_transfer(tab, &group, cx);
         let app = self.services.backend.host.clone();
         self.request(
@@ -685,7 +701,7 @@ impl Client {
                     .await
                     .map_err(|_| "errors.sftpClientNotFound".to_owned())?;
                 let mut first_error = None;
-                for (file, item) in files.into_iter().zip(&group.items) {
+                for (file, item) in files.into_iter().zip(group.items.iter()) {
                     if group.cancelled.load(Ordering::Relaxed) {
                         break;
                     }
@@ -853,6 +869,16 @@ async fn download_item(
     let parent = file.path.parent().unwrap_or_else(|| Path::new("."));
     let temporary_path = parent.join(format!(".yassh-{}.part", context.transfer_id));
     if file.directory {
+        let metadata = sftp
+            .symlink_metadata(file.remote.clone())
+            .await
+            .map_err(|error| error.to_string())?;
+        if !utils::is_dir(&metadata) {
+            return Err(yassh_gpui::i18n::t(
+                "sftp.directoryChanged",
+                &[("path", &file.remote)],
+            ));
+        }
         context.aggregate = Some(AggregateState::new(
             &file.remote,
             utils::remote_folder_size(sftp, &file.remote, 0).await,
@@ -880,7 +906,9 @@ async fn download_item(
         if !context.active() {
             return Ok(false);
         }
-        result?;
+        if result?.cancelled == Some(true) {
+            return Ok(false);
+        }
     } else {
         let path_on_disk = temporary
             .path

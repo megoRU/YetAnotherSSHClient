@@ -1,6 +1,37 @@
 use super::*;
 
 #[test]
+fn имя_удалённой_записи_не_выходит_из_папки() {
+    for name in ["", ".", "..", "a/b", "/foo", "../bar", "a\0b"] {
+        assert!(!valid_remote_filename(name));
+    }
+    for name in [".env", "папка с пробелами", "a..b", "foo:bar"] {
+        assert!(valid_remote_filename(name));
+    }
+    assert!(validate_local_filename("foo:bar").is_err());
+}
+
+#[cfg(windows)]
+#[test]
+fn запрещённые_имена_windows_отклоняются_перед_скачиванием() {
+    for name in [
+        "NUL.txt",
+        "aux",
+        "com1",
+        "LPT².log",
+        "x.",
+        "x ",
+        "x?y",
+        "x\ny",
+    ] {
+        assert!(validate_local_filename(name).is_err(), "{name:?}");
+    }
+    for name in ["config", "COM10", "пример.txt", ".env"] {
+        assert!(validate_local_filename(name).is_ok(), "{name:?}");
+    }
+}
+
+#[test]
 fn нормализует_пути() {
     assert_eq!(normalize_remote_path("//a//b/"), "/a/b");
     assert_eq!(normalize_remote_path("/"), "/");

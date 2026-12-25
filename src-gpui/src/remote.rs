@@ -285,7 +285,6 @@ impl Client {
                 }
                 remote.pending = None;
                 remote.browser.set_directory_loading(false, cx);
-                let failed = result.is_err();
                 match result {
                     Ok(value) => finish(this, value, window, cx),
                     Err(key) => {
@@ -319,11 +318,6 @@ impl Client {
                             remote.error = Some(key);
                         }
                     }
-                }
-                if let Some(remote) = this.remotes.get_mut(&tab)
-                    && remote.pending.is_none()
-                {
-                    remote.browser.finish_transfer(failed);
                 }
                 cx.notify();
             });
@@ -633,16 +627,22 @@ impl Client {
             tab,
             async move {
                 tokio::time::timeout(Duration::from_secs(45), async {
-                    let sftp = subsystem::open_subsystem(&conn)
-                        .await
-                        .map_err(|error| {
-                            yassh_gpui::i18n::t("errors.sftpOpenError", &[("message", &error.to_string())])
-                        })?;
+                    let sftp = subsystem::open_subsystem(&conn).await.map_err(|error| {
+                        yassh_gpui::i18n::t(
+                            "errors.sftpOpenError",
+                            &[("message", &error.to_string())],
+                        )
+                    })?;
                     let path = files::realpath(&sftp, if path.is_empty() { "." } else { &path })
                         .await
-                        .map_err(|message| yassh_gpui::i18n::t("errors.readdirError", &[("message", &message)]))?;
-                    let entries = files::readdir(&sftp, &path).await?;
-                    Ok(Directory { path, entries: entries.into() })
+                        .map_err(|message| {
+                            yassh_gpui::i18n::t("errors.readdirError", &[("message", &message)])
+                        })?;
+                    let entries = files::readdir_for_browser(&sftp, &path).await?;
+                    Ok(Directory {
+                        path,
+                        entries: entries.into(),
+                    })
                 })
                 .await
                 .map_err(|_| "common.tcpTimeout".to_owned())?

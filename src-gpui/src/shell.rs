@@ -352,9 +352,10 @@ impl Client {
             .p(px(8.))
             .pr(gpui_base::Scrollbar::width());
         for (i, s) in self.config.favorites.iter().enumerate() {
-            if ![&s.name, &s.host, &s.user]
-                .iter()
-                .any(|v| v.to_lowercase().contains(&query))
+            if !query.is_empty()
+                && ![&s.name, &s.host, &s.user]
+                    .iter()
+                    .any(|v| v.to_lowercase().contains(&query))
             {
                 continue;
             }

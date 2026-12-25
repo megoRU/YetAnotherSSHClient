@@ -77,7 +77,7 @@ impl Client {
         }
         let connection = connection.clone();
         let group = browser::Transfer::new(Direction::Download, [name.clone()]);
-        remote.browser.transfers.push(group.clone());
+        let group = group.start(&mut remote.browser.transfers);
         self.watch_transfer(tab, &group, cx);
         let context = transfer_context(
             &self.services.backend.host,
@@ -217,7 +217,7 @@ impl Client {
                     .into_owned()
             }),
         );
-        remote.browser.transfers.push(group.clone());
+        let group = group.start(&mut remote.browser.transfers);
         self.watch_transfer(tab, &group, cx);
         let app = self.services.backend.host.clone();
         self.mutate_files(
@@ -226,7 +226,7 @@ impl Client {
             false,
             move |sftp| async move {
                 let mut first_error = None;
-                for (file, item) in files.into_iter().zip(&group.items) {
+                for (file, item) in files.into_iter().zip(group.items.iter()) {
                     file.take_change();
                     if group.cancelled.load(Ordering::Relaxed) {
                         continue;

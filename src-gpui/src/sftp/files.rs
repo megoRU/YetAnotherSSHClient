@@ -4,10 +4,13 @@
 //! `st_mode` (вместе с битами типа файла), потому что рендерер определяет
 //! каталог/файл/симлинк через `mode & 0o170000`.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
-use russh_sftp::client::{SftpSession, fs::Metadata};
+use futures::stream::{self, StreamExt};
+use russh_sftp::client::{SftpSession, error::Error, fs::Metadata};
+use russh_sftp::protocol::StatusCode;
 use serde::Serialize;
 
 use crate::i18n;
@@ -60,57 +63,70 @@ fn is_dir_mode(mode: u32) -> bool {
     mode & 0o170_000 == 0o040_000
 }
 
-/// Чтение каталога с разрешением симлинков и сортировкой «каталоги первыми».
+const LINK_CONCURRENCY: usize = 16;
+
+/// MCP группирует записи по собственному типу, браузер — по типу цели ссылки.
 pub async fn readdir(sftp: &SftpSession, path: &str) -> Result<Vec<FileEntry>, String> {
+    read_entries(sftp, path, false).await
+}
+
+pub async fn readdir_for_browser(sftp: &SftpSession, path: &str) -> Result<Vec<FileEntry>, String> {
+    read_entries(sftp, path, true).await
+}
+
+async fn read_entries(
+    sftp: &SftpSession,
+    path: &str,
+    group_link_targets: bool,
+) -> Result<Vec<FileEntry>, String> {
     let entries = match sftp.read_dir(path.to_owned()).await {
         Ok(entries) => entries,
-        Err(err) => return Err(i18n::t("errors.readdirError", &[("message", &err.to_string())])),
+        Err(err) => {
+            return Err(i18n::t(
+                "errors.readdirError",
+                &[("message", &err.to_string())],
+            ));
+        }
     };
 
-    let mut result: Vec<FileEntry> = Vec::new();
+    let mut result = Vec::new();
+    let mut links = Vec::new();
     for entry in entries {
         let filename = entry.file_name();
-        if filename == "." || filename == ".." {
+        if !utils::valid_remote_filename(&filename) {
             continue;
         }
         let metadata = entry.metadata();
         let attrs = FileAttrs::from(&metadata);
 
-        // Симлинк читаем отдельно, чтобы UI показал содержимое ссылки.
-        let target_attrs = if utils::is_symlink(&metadata) {
-            let full_path = utils::normalize_remote_path(&format!("{path}/{filename}"));
-            sftp.metadata(full_path).await.ok().map(|target| FileAttrs::from(&target))
-        } else {
-            None
-        };
+        if utils::is_symlink(&metadata) {
+            links.push((result.len(), entry.path()));
+        }
 
         result.push(FileEntry {
             longname: longname(&filename, &metadata),
             filename,
             attrs,
-            target_attrs,
+            target_attrs: None,
         });
     }
 
-    result.sort_by(|left, right| {
-        right
-            .attrs
-            .mode
-            .is_dir_mode()
-            .cmp(&left.attrs.mode.is_dir_mode())
-            .then_with(|| left.filename.to_lowercase().cmp(&right.filename.to_lowercase()))
+    let mut targets = stream::iter(links)
+        .map(|(index, path)| async move { (index, sftp.metadata(path).await) })
+        .buffer_unordered(LINK_CONCURRENCY);
+    while let Some((index, metadata)) = targets.next().await {
+        result[index].target_attrs = metadata.as_ref().ok().map(FileAttrs::from);
+    }
+
+    result.sort_by_cached_key(|entry| {
+        let attrs = if group_link_targets {
+            entry.target_attrs.unwrap_or(entry.attrs)
+        } else {
+            entry.attrs
+        };
+        (!is_dir_mode(attrs.mode), entry.filename.to_lowercase())
     });
     Ok(result)
-}
-
-trait ModeExt {
-    fn is_dir_mode(&self) -> bool;
-}
-
-impl ModeExt for u32 {
-    fn is_dir_mode(&self) -> bool {
-        is_dir_mode(*self)
-    }
 }
 
 /// Воспроизводит колонку `longname` в формате `ls -l`.
@@ -173,32 +189,29 @@ const DELETE_CONCURRENCY: usize = 16;
 /// Рекурсивное удаление с ограничением числа параллельных операций.
 ///
 /// Каталог удаляется только после всех своих детей, симлинки не разворачиваются.
-/// Сначала собирается список путей (обход итеративный, стек не растёт), затем
-/// элементы удаляются пачками по [`DELETE_CONCURRENCY`]; сортировка по глубине
-/// убывающе гарантирует, что ребёнок удаляется раньше родителя.
-pub async fn delete_remote_tree(sftp: &SftpSession, root: &str, concurrency: usize) -> Result<(), String> {
-    use futures::stream::{self, StreamExt};
-
-    let mut paths = collect_tree(sftp, root).await?;
-    paths.sort_by_key(|entry| std::cmp::Reverse(depth_of(&entry.0)));
-
-    let mut results = stream::iter(paths.into_iter().map(|(path, is_dir)| {
-        async move {
-            if is_dir {
-                sftp.remove_dir(path).await.map_err(|err| err.to_string())
-            } else {
-                sftp.remove_file(path).await.map_err(|err| err.to_string())
-            }
-        }
-    }))
-    .buffer_unordered(concurrency.max(1));
-
-    while let Some(result) = results.next().await {
-        if let Err(err) = result {
-            // «Уже нет такого файла» игнорируем: элемент мог исчезнуть между
-            // обходом и удалением.
-            if !utils::is_no_such_file(&err) {
-                return Err(err);
+/// Параллельны только запросы одного уровня. До удаления родительских папок
+/// дожидаемся всех ответов для дочерних элементов.
+pub async fn delete_remote_tree(
+    sftp: &SftpSession,
+    root: &str,
+    concurrency: usize,
+) -> Result<(), String> {
+    let levels = collect_tree(sftp, root).await?;
+    for paths in levels.into_values().rev() {
+        let mut results = stream::iter(paths)
+            .map(|(path, is_dir)| async move {
+                if is_dir {
+                    sftp.remove_dir(path).await
+                } else {
+                    sftp.remove_file(path).await
+                }
+            })
+            .buffer_unordered(concurrency.max(1));
+        while let Some(result) = results.next().await {
+            match result {
+                Ok(()) => {}
+                Err(Error::Status(status)) if status.status_code == StatusCode::NoSuchFile => {}
+                Err(err) => return Err(err.to_string()),
             }
         }
     }
@@ -206,45 +219,50 @@ pub async fn delete_remote_tree(sftp: &SftpSession, root: &str, concurrency: usi
     Ok(())
 }
 
-/// Собирает все пути дерева, включая сам `root`: сначала файлы, затем каталоги.
-async fn collect_tree(sftp: &SftpSession, root: &str) -> Result<Vec<(String, bool)>, String> {
-    let mut collected: Vec<(String, bool)> = Vec::new();
+type TreeLevels = BTreeMap<usize, Vec<(String, bool)>>;
+
+async fn collect_tree(sftp: &SftpSession, root: &str) -> Result<TreeLevels, String> {
+    let mut collected = TreeLevels::new();
     let root = utils::normalize_remote_path(root);
-    // Корень тоже удаляется: иначе содержимое исчезнет, а сама папка останется.
-    // Тип берём из атрибутов; симлинк не разворачивается и удаляется как файл.
-    let root_is_dir = match sftp.metadata(root.clone()).await {
-        Ok(metadata) => utils::is_dir(&metadata) && !utils::is_symlink(&metadata),
-        // Не смогли прочитать атрибуты — считаем каталогом, как и вызывающий.
-        Err(_) => true,
-    };
-    collected.push((root.clone(), root_is_dir));
+    if root == "/" || root.split('/').any(|part| matches!(part, "." | "..")) {
+        return Err(i18n::t("errors.invalidRemoteFilename", &[]));
+    }
+    // Между показом списка и подтверждением каталог могли заменить ссылкой.
+    match sftp.symlink_metadata(root.clone()).await {
+        Ok(metadata) if utils::is_dir(&metadata) => {}
+        Ok(_) => return Err(i18n::t("sftp.directoryChanged", &[("path", &root)])),
+        Err(Error::Status(status)) if status.status_code == StatusCode::NoSuchFile => {
+            return Ok(collected);
+        }
+        Err(err) => return Err(err.to_string()),
+    }
+    collected
+        .entry(depth_of(&root))
+        .or_default()
+        .push((root.clone(), true));
     let mut directories: Vec<String> = vec![root];
 
     while let Some(directory) = directories.pop() {
-        let entries = match sftp.read_dir(directory.clone()).await {
+        let entries = match sftp.read_dir(directory).await {
             Ok(entries) => entries,
-            Err(err) => {
-                let text = err.to_string();
-                if utils::is_no_such_file(&text) {
-                    continue;
-                }
-                return Err(text);
-            }
+            Err(Error::Status(status)) if status.status_code == StatusCode::NoSuchFile => continue,
+            Err(err) => return Err(err.to_string()),
         };
 
         for entry in entries {
             let filename = entry.file_name();
-            if filename == "." || filename == ".." {
-                continue;
+            if !utils::valid_remote_filename(&filename) {
+                return Err(i18n::t("errors.invalidRemoteFilename", &[]));
             }
-            let metadata = entry.metadata();
-            let path = utils::normalize_remote_path(&format!("{directory}/{filename}"));
-            // Симлинк не разворачивается: удаляется как файл.
-            let is_dir = !utils::is_symlink(&metadata) && utils::is_dir(&metadata);
-            collected.push((path.clone(), is_dir));
+            let path = entry.path();
+            let is_dir = utils::is_dir(&entry.metadata());
             if is_dir {
-                directories.push(path);
+                directories.push(path.clone());
             }
+            collected
+                .entry(depth_of(&path))
+                .or_default()
+                .push((path, is_dir));
         }
     }
 
@@ -252,7 +270,7 @@ async fn collect_tree(sftp: &SftpSession, root: &str) -> Result<Vec<(String, boo
 }
 
 fn depth_of(path: &str) -> usize {
-    path.chars().filter(|ch| *ch == '/').count()
+    path.bytes().filter(|&ch| ch == b'/').count()
 }
 
 /// Локальный `stat` с размером папки (порт `statLocal`).

@@ -95,7 +95,6 @@ impl Client {
                     remote.browser.editors.clear();
                     remote.browser.dismiss_menu();
                     remote.browser.set_directory_loading(false, cx);
-                    remote.browser.finish_transfer(true);
                     remote.error = Some("sftp.connectionClosed".into());
                     this.schedule_sftp_reconnect(tab, window, cx);
                     cx.notify();

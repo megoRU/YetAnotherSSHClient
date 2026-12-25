@@ -484,11 +484,7 @@ impl Storage {
             }
             token = next.to_owned();
         }
-        entries.sort_by(|a, b| {
-            (a.kind == Kind::Object)
-                .cmp(&(b.kind == Kind::Object))
-                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-        });
+        entries.sort_by_cached_key(|entry| (entry.kind == Kind::Object, entry.name.to_lowercase()));
         Ok(entries)
     }
 

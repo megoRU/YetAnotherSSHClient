@@ -347,7 +347,12 @@ impl Terminal {
                             .await;
                         if this
                             .update_in(cx, |this, window, cx| {
-                                if this.focus.is_focused(window) {
+                                if window.is_window_active()
+                                    && this.focus.is_focused(window)
+                                    && this.term.grid().display_offset() == 0
+                                    && this.term.mode().contains(TermMode::SHOW_CURSOR)
+                                    && this.term.cursor_style().blinking
+                                {
                                     this.cursor_on = !this.cursor_on;
                                     cx.notify();
                                 }
@@ -388,18 +393,19 @@ impl Terminal {
     }
 
     fn reply_to_queries(&self, window: &Window, cx: &App) {
+        if self.events.0.borrow().is_empty() {
+            return;
+        }
         let Some(pty) = &self.pty else { return };
         let Some(client) = self.client.upgrade() else {
             return;
         };
-        let theme = client.read(cx).ssh_palette(window);
-        let events = self.events.0.take();
-        for event in events {
+        for event in self.events.0.borrow_mut().drain(..) {
             let reply = match event {
                 Event::PtyWrite(text) => text,
                 Event::ColorRequest(index, reply) => {
                     let color = self.term.renderable_content().colors[index]
-                        .unwrap_or_else(|| theme.indexed_rgb(index));
+                        .unwrap_or_else(|| client.read(cx).ssh_palette(window).indexed_rgb(index));
                     reply(color)
                 }
                 Event::TextAreaSizeRequest(reply) => {

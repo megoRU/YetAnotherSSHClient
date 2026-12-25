@@ -6,8 +6,11 @@ use crate::remote::{
 };
 use gpui_base::{InteractiveElementExt as _, Scrollbar};
 use std::{
+    cell::RefCell,
+    collections::HashMap,
     future::Future,
     path::PathBuf,
+    rc::Rc,
     sync::{Arc, atomic::Ordering},
     time::Duration,
 };
@@ -41,12 +44,38 @@ struct EntryMenu {
     entry: Entry,
 }
 
+#[derive(Default)]
+struct Listing {
+    entries: Arc<Vec<Entry>>,
+    modified: RefCell<HashMap<usize, SharedString>>,
+}
+
+impl Listing {
+    fn modified(&self, index: usize) -> SharedString {
+        self.modified
+            .borrow_mut()
+            .entry(index)
+            .or_insert_with(|| {
+                chrono::DateTime::parse_from_rfc3339(&self.entries[index].modified)
+                    .ok()
+                    .map(|date| {
+                        date.with_timezone(&chrono::Local)
+                            .format("%d.%m.%Y %H:%M")
+                            .to_string()
+                            .into()
+                    })
+                    .unwrap_or_default()
+            })
+            .clone()
+    }
+}
+
 pub struct S3Tab {
     draft: Draft,
     original: Option<SshConfig>,
     storage: Option<Storage>,
     location: Location,
-    entries: Arc<Vec<Entry>>,
+    listing: Rc<Listing>,
     selected: Option<usize>,
     scroll: UniformListScrollHandle,
     show_connection: bool,
@@ -222,7 +251,7 @@ impl Client {
                 original,
                 storage: None,
                 location: Location::default(),
-                entries: Arc::new(Vec::new()),
+                listing: Rc::default(),
                 selected: None,
                 scroll: UniformListScrollHandle::new(),
                 show_connection: false,
@@ -361,11 +390,6 @@ impl Client {
                 if status == "common.loading" {
                     RefreshRotation::update(&mut state.refresh_rotation, false, cx);
                 }
-                if matches!(status, "sftp.uploading" | "sftp.downloading")
-                    && let Some(transfer) = state.transfers.last()
-                {
-                    transfer.finish(result.is_err());
-                }
                 match result {
                     Ok(value) => finish(this, value, w, cx),
                     Err(error) => state.error = Some(error),
@@ -431,8 +455,7 @@ impl Client {
                 state.original = saved;
                 state.storage = Some(storage);
                 state.location = location;
-                state.entries = Arc::new(entries);
-                state.selected = None;
+                state.replace_entries(entries);
                 state
                     .draft
                     .secret
@@ -462,10 +485,11 @@ impl Client {
             },
             move |this, (location, entries), _, _| {
                 let state = this.s3_tabs.get_mut(&tab).unwrap();
-                state.location = location;
-                state.entries = Arc::new(entries);
-                state.selected = None;
-                state.scroll.scroll_to_item(0, ScrollStrategy::Top);
+                if state.location != location {
+                    state.scroll = UniformListScrollHandle::new();
+                    state.location = location;
+                }
+                state.replace_entries(entries);
             },
             w,
             cx,
@@ -546,20 +570,22 @@ impl Client {
             return;
         };
         let transfer = Transfer::new(Direction::Download, [entry.name.clone()]);
-        state.transfers.push(transfer.clone());
+        let transfer = transfer.start(&mut state.transfers);
         self.watch_transfer(tab, &transfer, cx);
         self.s3_request(
             tab,
             "sftp.downloading",
             async move {
                 let item = &transfer.items[0];
-                tokio::select! {
+                let result = tokio::select! {
                     biased;
                     _ = wait_for_cancel(&transfer) => Ok(()),
                     result = storage.download_entry(&location, &entry, &path, |bytes, total| {
                         item.update_bytes(bytes, total);
                     }) => result,
-                }
+                };
+                transfer.finish(result.is_err());
+                result
             },
             |_, _, _, _| {},
             w,
@@ -632,8 +658,8 @@ impl Client {
         let transfer = Transfer::new(Direction::Upload, labels);
         let cancelled = transfer.cancelled.clone();
         let (show_prompt, prompts) = tokio::sync::mpsc::unbounded_channel();
-        let listing = (location == destination).then(|| state.entries.clone());
-        state.transfers.push(transfer.clone());
+        let listing = (location == destination).then(|| state.listing.entries.clone());
+        let transfer = transfer.start(&mut state.transfers);
         self.watch_transfer(tab, &transfer, cx);
         self.s3_request(
             tab,
@@ -650,11 +676,7 @@ impl Client {
             },
             move |this, (entries, error), _, _| {
                 let state = this.s3_tabs.get_mut(&tab).unwrap();
-                state.selected = None;
-                match entries {
-                    Ok(entries) => state.entries = Arc::new(entries),
-                    Err(error) => state.error = Some(error),
-                }
+                state.refresh_after_change(entries);
                 if let Some(error) = error {
                     state.error = Some(error);
                 }
@@ -708,11 +730,7 @@ impl Client {
             },
             move |this, (entries, result), _, _| {
                 let state = this.s3_tabs.get_mut(&tab).unwrap();
-                state.selected = None;
-                match entries {
-                    Ok(entries) => state.entries = Arc::new(entries),
-                    Err(error) => state.error = Some(error),
-                }
+                state.refresh_after_change(entries);
                 if let Err(error) = result {
                     state.error = Some(error);
                 }
@@ -882,6 +900,24 @@ impl Client {
 }
 
 impl S3Tab {
+    fn refresh_after_change(&mut self, entries: Result<Vec<Entry>, String>) {
+        match entries {
+            Ok(entries) => self.replace_entries(entries),
+            Err(error) => {
+                self.selected = None;
+                self.error = Some(error);
+            }
+        }
+    }
+
+    fn replace_entries(&mut self, entries: Vec<Entry>) {
+        self.listing = Rc::new(Listing {
+            entries: Arc::new(entries),
+            modified: RefCell::default(),
+        });
+        self.selected = None;
+    }
+
     pub(super) fn accepts_file_drop(&self) -> bool {
         self.storage.is_some()
             && self.pending.is_none()
@@ -1311,7 +1347,7 @@ impl S3Tab {
         let in_bucket = !self.location.bucket.is_empty();
         let entry = self
             .selected
-            .and_then(|index| self.entries.get(index))
+            .and_then(|index| self.listing.entries.get(index))
             .filter(|entry| entry.kind != Kind::Bucket);
         let action = |id, glyph, label| {
             c.button(id, icon(glyph, 16.), false)
@@ -1512,10 +1548,10 @@ impl S3Tab {
             .child(cell(100.).child(c.t("sftp.type")))
             .child(cell(100.).child(c.t("sftp.size")))
             .child(cell(160.).child(c.t("sftp.modified")));
-        let entries = self.entries.clone();
+        let listing = self.listing.clone();
         let selected = self.selected;
         let labels = [c.t("s3.bucketType"), c.t("sftp.folder"), c.t("sftp.file")];
-        let count = entries.len();
+        let count = listing.entries.len();
         let drop_highlight = p.accent;
         let can_drop = self.accepts_file_drop();
         #[cfg(windows)]
@@ -1523,20 +1559,13 @@ impl S3Tab {
         let renderer = cx.processor(move |_, range: std::ops::Range<usize>, _, cx| {
             range
                 .map(|index| {
-                    let entry = &entries[index];
+                    let entry = &listing.entries[index];
                     let (glyph, color, label) = match entry.kind {
                         Kind::Bucket => ("box", 0xf59e0b, &labels[0]),
                         Kind::Folder => ("folder", 0xf59e0b, &labels[1]),
                         Kind::Object => ("file", muted, &labels[2]),
                     };
-                    let modified = chrono::DateTime::parse_from_rfc3339(&entry.modified)
-                        .ok()
-                        .map(|date| {
-                            date.with_timezone(&chrono::Local)
-                                .format("%d.%m.%Y %H:%M")
-                                .to_string()
-                        })
-                        .unwrap_or_default();
+                    let modified = listing.modified(index);
                     let size = if entry.kind == Kind::Object {
                         super::remote::s3_size_label(entry.size)
                     } else {
@@ -1607,28 +1636,47 @@ impl S3Tab {
                             },
                         )
                         .when(editable, |d| {
-                            let entry = entry.clone();
-                            let context_entry = entry.clone();
+                            let context_listing = listing.clone();
+                            let listing = listing.clone();
                             d.on_mouse_down(
                                 MouseButton::Right,
                                 cx.listener(move |this, event: &MouseDownEvent, _, cx| {
                                     cx.stop_propagation();
-                                    let state = this.s3_tabs.get_mut(&tab).unwrap();
+                                    let Some(state) = this
+                                        .s3_tabs
+                                        .get_mut(&tab)
+                                        .filter(|s| Rc::ptr_eq(&s.listing, &context_listing))
+                                    else {
+                                        return;
+                                    };
                                     state.selected = Some(index);
                                     state.menu = Some(EntryMenu {
                                         position: event.position,
-                                        entry: context_entry.clone(),
+                                        entry: context_listing.entries[index].clone(),
                                     });
                                     cx.notify();
                                 }),
                             )
                             .on_click(cx.listener(
                                 move |this, event: &ClickEvent, w, cx| {
-                                    let state = this.s3_tabs.get_mut(&tab).unwrap();
+                                    let Some(state) = this
+                                        .s3_tabs
+                                        .get_mut(&tab)
+                                        .filter(|s| Rc::ptr_eq(&s.listing, &listing))
+                                    else {
+                                        return;
+                                    };
+                                    let open =
+                                        event.click_count() == 2 && state.selected == Some(index);
                                     state.selected = Some(index);
                                     cx.notify();
-                                    if event.click_count() == 2 {
-                                        this.open_s3_entry(tab, entry.clone(), w, cx);
+                                    if open {
+                                        this.open_s3_entry(
+                                            tab,
+                                            listing.entries[index].clone(),
+                                            w,
+                                            cx,
+                                        );
                                     }
                                 },
                             ))

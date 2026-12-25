@@ -476,6 +476,7 @@
     ("sftp.open", "Open"),
     ("sftp.openWith", "Open with..."),
     ("sftp.regularFileOnly", "Only regular files can be opened in an editor."),
+    ("sftp.directoryChanged", "The expected folder is no longer at “{path}”. Refresh the file list."),
     ("sftp.openWithSelectedApplication", "Selected application: {app}"),
     ("sftp.fileAssociationUnavailableTitle", "File association is unavailable"),
     ("sftp.fileAssociationUnavailableMessage", "The saved application for {extension} was not found.\n\n{applicationPath}\n\nChoose Yes to select a new application, or No to remove the association."),

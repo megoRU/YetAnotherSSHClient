@@ -195,13 +195,6 @@ impl Browser {
         true
     }
 
-    pub(super) fn finish_transfer(&mut self, failed: bool) {
-        if let Some(transfer) = self.transfers.last_mut()
-        {
-            transfer.finish(failed);
-        }
-    }
-
     pub(super) fn dismiss_menu(&mut self) {
         self.menu = None;
     }
@@ -222,9 +215,14 @@ impl Browser {
             && let Some(start) = navigation.iter().position(|row| row.name == *anchor)
             && let Some(end) = navigation.iter().position(|row| row.name == name)
         {
-            Rc::make_mut(&mut self.selected).extend(
-                navigation[start.min(end)..=start.max(end)].iter().map(|row| row.name.clone()),
-            );
+            let range = navigation[start.min(end)..=start.max(end)]
+                .iter()
+                .map(|row| row.name.clone());
+            if modifiers.control || modifiers.platform {
+                Rc::make_mut(&mut self.selected).extend(range);
+            } else {
+                self.selected = Rc::new(range.collect());
+            }
         } else if modifiers.control || modifiers.platform {
             let selected = Rc::make_mut(&mut self.selected);
             if !selected.remove(name) {
@@ -285,7 +283,7 @@ struct NavigationRow {
 struct FileRow {
     entry: usize,
     folder: bool,
-    kind: String,
+    kind: SharedString,
     modified: OnceCell<String>,
     valid: bool,
     destination: Option<String>,
@@ -337,6 +335,17 @@ impl Client {
     fn toggle_sftp_hidden(&mut self, tab: usize, _: &mut Window, cx: &mut Context<Self>) {
         let browser = &mut self.remotes.get_mut(&tab).unwrap().browser;
         browser.hidden = !browser.hidden;
+        if !browser.hidden {
+            let visible = |name: &str| name == ".." || !name.starts_with('.');
+            Rc::make_mut(&mut browser.selected).retain(|name| visible(name));
+            if browser
+                .selection_anchor
+                .as_deref()
+                .is_some_and(|name| !visible(name))
+            {
+                browser.selection_anchor = None;
+            }
+        }
         cx.notify();
     }
 
@@ -403,7 +412,10 @@ impl Remote {
                 directory: Some(path.clone()),
             });
         }
-        let mut entries: Vec<_> = dir
+        let folder_label = SharedString::from(c.t("sftp.folder"));
+        let link_label = SharedString::from(c.t("sftp.link"));
+        let file_label = SharedString::from(c.t("sftp.file"));
+        let mut rows: Vec<_> = dir
             .entries
             .iter()
             .enumerate()
@@ -412,64 +424,70 @@ impl Remote {
                 let attrs = f.target_attrs.unwrap_or(f.attrs);
                 let folder = attrs.mode & 0o170000 == 0o040000;
                 let kind = if folder {
-                    c.t("sftp.folder")
+                    folder_label.clone()
                 } else if f.attrs.mode & 0o170000 == 0o120000 {
-                    c.t("sftp.link")
+                    link_label.clone()
                 } else if let Some((_, ext)) = f.filename.rsplit_once('.')
                     && ext.len() <= 4
                 {
-                    ext.to_uppercase()
+                    ext.to_uppercase().into()
                 } else {
-                    c.t("sftp.file")
+                    file_label.clone()
                 };
-                (
-                    f,
+                let valid = utils::valid_remote_filename(&f.filename);
+                FileRow {
+                    entry: index,
                     folder,
                     kind,
-                    attrs.size,
-                    f.filename.to_lowercase(),
-                    index,
-                )
-            })
-            .collect();
-        entries.sort_by(|a, b| {
-            b.1.cmp(&a.1).then_with(|| {
-                let order = match self.browser.sort {
-                    Sort::Name => a.4.cmp(&b.4),
-                    Sort::Type => a.2.cmp(&b.2),
-                    Sort::Size => a.3.cmp(&b.3),
-                    Sort::Modified => a.0.attrs.mtime.cmp(&b.0.attrs.mtime),
-                };
-                if self.browser.descending {
-                    order.reverse()
-                } else {
-                    order
+                    modified: OnceCell::new(),
+                    valid,
+                    destination: (folder && valid).then(|| {
+                        utils::normalize_remote_path(&format!("{}/{}", dir.path, f.filename))
+                    }),
                 }
             })
-        });
+            .collect();
+        // По умолчанию readdir_for_browser уже вернул папки и файлы по имени.
+        let entry = |row: &FileRow| &dir.entries[row.entry];
+        let order = |a: &FileRow, b: &FileRow| {
+            let (left, right) = if self.browser.descending {
+                (b, a)
+            } else {
+                (a, b)
+            };
+            b.folder
+                .cmp(&a.folder)
+                .then_with(|| match self.browser.sort {
+                    Sort::Name => std::cmp::Ordering::Equal,
+                    Sort::Type => left.kind.cmp(&right.kind),
+                    Sort::Size => {
+                        let size = |f: &files::FileEntry| f.target_attrs.unwrap_or(f.attrs).size;
+                        size(entry(left)).cmp(&size(entry(right)))
+                    }
+                    Sort::Modified => entry(left).attrs.mtime.cmp(&entry(right).attrs.mtime),
+                })
+        };
+        if self.browser.sort != Sort::Name {
+            rows.sort_by(order);
+        } else if self.browser.descending {
+            rows.sort_by_cached_key(|row| {
+                (
+                    !row.folder,
+                    std::cmp::Reverse(entry(row).filename.to_lowercase()),
+                )
+            });
+        }
 
         let first_entry = navigation.len();
-        let mut rows = Vec::with_capacity(entries.len());
-        for (index, (f, folder, kind, _, _, entry)) in entries.into_iter().enumerate() {
-            let valid_component =
-                !matches!(f.filename.as_str(), "." | "..") && !f.filename.contains(['/', '\0']);
-            let destination = (folder && valid_component)
-                .then(|| utils::normalize_remote_path(&format!("{}/{}", dir.path, f.filename)));
-            if valid_component {
+        navigation.reserve(rows.len());
+        for (index, row) in rows.iter().enumerate() {
+            if row.valid {
                 navigation.push(NavigationRow {
                     index: first_entry + index,
-                    name: f.filename.clone(),
-                    directory: destination.clone(),
+                    name: entry(row).filename.clone(),
+                    directory: row.destination.clone(),
                 });
             }
-            rows.push(FileRow {
-                entry,
-                folder,
-                kind,
-                modified: OnceCell::new(),
-                valid: valid_component,
-                destination,
-            });
         }
         let listing = Rc::new(Listing {
             entries: dir.entries.clone(),
@@ -497,8 +515,11 @@ impl Remote {
         let hover = p.hover;
         let listing = self.listing(c);
         let has_hidden = listing.has_hidden;
-        let active =
-            show_files && self.profile(cx).sftp_default_directory.as_ref() == Some(&dir.path);
+        let active = show_files
+            && self.saved.as_ref().map_or_else(
+                || self.draft.directory.read(cx).value().trim() == dir.path,
+                |server| server.sftp_default_directory.as_ref() == Some(&dir.path),
+            );
         let updating = self.browser.loading_directory || self.browser.refreshing;
         let tooltip = self.browser.visible_tooltip(window);
         let go =
@@ -746,10 +767,12 @@ impl Remote {
                         return line("..".into(), true)
                             .id(("sftp-parent", tab))
                             .font_weight(FontWeight::BOLD)
-                            .cursor_pointer()
                             .when(selected.contains(".."), |d| d.bg(rgb(hover)))
                             .hover(move |d| d.bg(rgb(hover)))
-                            .on_click(select_row("..".into(), visible.parent.clone()))
+                            .when(editable, |d| {
+                                d.cursor_pointer()
+                                    .on_click(select_row("..".into(), visible.parent.clone()))
+                            })
                             .into_any_element();
                     }
                     let row = &visible.rows[index - first_entry];
@@ -842,7 +865,7 @@ impl Remote {
                                 }),
                             )
                         })
-                        .when(valid_component, |d| {
+                        .when(editable && valid_component, |d| {
                             d.cursor_pointer()
                                 .on_click(select_row(f.filename.clone(), row.destination.clone()))
                         })

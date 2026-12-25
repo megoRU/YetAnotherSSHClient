@@ -235,7 +235,8 @@ pub async fn get_file(
         .metadata(remote_path.to_owned())
         .await
         .map_err(|err| err.to_string())?;
-    download_contents(context, sftp, remote_path, local_path, metadata.size.unwrap_or(0)).await
+    let total = metadata.size.unwrap_or(0);
+    download_contents(context, sftp, remote_path, local_path, total, false).await
 }
 
 async fn download_contents(
@@ -244,12 +245,27 @@ async fn download_contents(
     remote_path: &str,
     local_path: &str,
     total: u64,
+    create_new: bool,
 ) -> Result<u64, String> {
-    let mut remote = sftp.open(remote_path.to_owned()).await.map_err(|err| err.to_string())?;
-    if let Some(parent) = Path::new(local_path).parent() {
-        tokio::fs::create_dir_all(parent).await.map_err(|err| err.to_string())?;
-    }
-    let mut local = tokio::fs::File::create(local_path).await.map_err(|err| err.to_string())?;
+    let mut remote = sftp
+        .open(remote_path.to_owned())
+        .await
+        .map_err(|err| err.to_string())?;
+    let mut local = if create_new {
+        // В новой папке Foo и foo могут оказаться одним локальным файлом.
+        tokio::fs::File::create_new(local_path)
+            .await
+            .map_err(local_creation_error)?
+    } else {
+        if let Some(parent) = Path::new(local_path).parent() {
+            tokio::fs::create_dir_all(parent)
+                .await
+                .map_err(|err| err.to_string())?;
+        }
+        tokio::fs::File::create(local_path)
+            .await
+            .map_err(|err| err.to_string())?
+    };
 
     let mut transferred = 0u64;
     let mut buffer = vec![0u8; CHUNK];
@@ -309,29 +325,37 @@ pub async fn upload_recursive(
         entries.sort();
 
         let mut items: Vec<TransferOutcome> = Vec::with_capacity(entries.len());
+        let mut cancelled = false;
         for path in entries {
             if !context.active() {
-                return Ok(TransferOutcome {
-                    remote_path: normalized_remote,
-                    is_dir: Some(true),
-                    items: Some(items),
-                    cancelled: Some(true),
-                    ..TransferOutcome::empty()
-                });
+                cancelled = true;
+                break;
             }
             let name = path
                 .file_name()
-                .map(|name| name.to_string_lossy().to_string())
-                .unwrap_or_default();
+                .and_then(|name| name.to_str())
+                .filter(|name| utils::valid_remote_filename(name))
+                .ok_or("errors.invalidRemoteFilename")?;
             let child_remote = format!("{normalized_remote}/{name}");
-            items.push(
-                Box::pin(upload_recursive(context, sftp, &path, &child_remote, delete_partial_on_cancel)).await?,
-            );
+            let child = Box::pin(upload_recursive(
+                context,
+                sftp,
+                &path,
+                &child_remote,
+                delete_partial_on_cancel,
+            ))
+            .await?;
+            cancelled = child.cancelled == Some(true);
+            items.push(child);
+            if cancelled {
+                break;
+            }
         }
 
         return Ok(TransferOutcome {
             remote_path: normalized_remote,
             is_dir: Some(true),
+            cancelled: cancelled.then_some(true),
             items: Some(items),
             ..TransferOutcome::empty()
         });
@@ -375,27 +399,61 @@ pub async fn upload_recursive(
     }
 }
 
-/// Рекурсивное скачивание каталога или файла.
+fn local_creation_error(error: std::io::Error) -> String {
+    if error.kind() == std::io::ErrorKind::AlreadyExists {
+        "gpui.sftpNameExists".into()
+    } else {
+        error.to_string()
+    }
+}
+
+/// Рекурсивное скачивание во временную папку, созданную вызывающим кодом.
 pub async fn download_recursive(
     context: &TransferContext,
     sftp: &SftpSession,
     remote: &str,
     local: &Path,
 ) -> Result<TransferOutcome, String> {
+    download_entry(context, sftp, remote, local, true).await
+}
+
+async fn download_entry(
+    context: &TransferContext,
+    sftp: &SftpSession,
+    remote: &str,
+    local: &Path,
+    root: bool,
+) -> Result<TransferOutcome, String> {
     let normalized_remote = utils::normalize_remote_path(remote);
     let metadata = sftp
-        .metadata(normalized_remote.clone())
+        .symlink_metadata(normalized_remote.clone())
         .await
         .map_err(|err| err.to_string())?;
+    if utils::is_symlink(&metadata) {
+        return Err(crate::i18n::t(
+            "mcp.symlinkNotSupported",
+            &[("path", &normalized_remote)],
+        ));
+    }
 
     if utils::is_dir(&metadata) {
-        tokio::fs::create_dir_all(local).await.map_err(|err| err.to_string())?;
+        if root {
+            tokio::fs::create_dir_all(local)
+                .await
+                .map_err(local_creation_error)?;
+        } else {
+            tokio::fs::create_dir(local)
+                .await
+                .map_err(local_creation_error)?;
+        }
 
         let entries = sftp
             .read_dir(normalized_remote.clone())
             .await
             .map_err(|err| err.to_string())?;
+        // Как при подсчёте размера и перетаскивании, не обходим вложенные ссылки.
         let mut names: Vec<String> = entries
+            .filter(|entry| !utils::is_symlink(&entry.metadata()))
             .map(|entry| entry.file_name())
             .filter(|name| name != "." && name != "..")
             .collect();
@@ -405,23 +463,36 @@ pub async fn download_recursive(
         }
 
         let mut items: Vec<TransferOutcome> = Vec::with_capacity(names.len());
+        let mut cancelled = false;
         for name in names {
             if !context.active() {
+                cancelled = true;
                 break;
             }
             let child_remote = format!("{normalized_remote}/{name}");
             let child_local = local.join(&name);
-            match Box::pin(download_recursive(context, sftp, &child_remote, &child_local)).await {
-                Ok(outcome) => items.push(outcome),
-                Err(err) if is_cancellation_like(&err, context.active()) => {
-                    items.push(TransferOutcome {
-                        remote_path: child_remote,
-                        local_path: Some(child_local.to_string_lossy().to_string()),
-                        ..TransferOutcome::empty()
-                    });
-                    break;
-                }
+            let result = Box::pin(download_entry(
+                context,
+                sftp,
+                &child_remote,
+                &child_local,
+                false,
+            ))
+            .await;
+            let child = match result {
+                Ok(outcome) => outcome,
+                Err(err) if is_cancellation_like(&err, context.active()) => TransferOutcome {
+                    remote_path: child_remote,
+                    local_path: Some(child_local.to_string_lossy().to_string()),
+                    cancelled: Some(true),
+                    ..TransferOutcome::empty()
+                },
                 Err(err) => return Err(err),
+            };
+            cancelled = child.cancelled == Some(true);
+            items.push(child);
+            if cancelled {
+                break;
             }
         }
 
@@ -429,13 +500,24 @@ pub async fn download_recursive(
             remote_path: normalized_remote,
             local_path: Some(local.to_string_lossy().to_string()),
             is_dir: Some(true),
+            cancelled: cancelled.then_some(true),
             items: Some(items),
             ..TransferOutcome::empty()
         });
     }
 
-    let local_path = local.to_string_lossy().to_string();
-    match get_file(context, sftp, &normalized_remote, &local_path).await {
+    if !matches!(metadata.permissions.unwrap_or(0) & 0o170000, 0 | 0o100000) {
+        return Err(crate::i18n::t(
+            "mcp.notRegularFile",
+            &[("path", &normalized_remote)],
+        ));
+    }
+    let local_path = local
+        .to_str()
+        .ok_or("errors.invalidRemoteFilename")?
+        .to_owned();
+    let total = metadata.size.unwrap_or(0);
+    match download_contents(context, sftp, &normalized_remote, &local_path, total, true).await {
         Ok(size) => Ok(TransferOutcome {
             remote_path: normalized_remote,
             local_path: Some(local_path),
@@ -445,6 +527,7 @@ pub async fn download_recursive(
         Err(err) if is_cancellation_like(&err, context.active()) => Ok(TransferOutcome {
             remote_path: normalized_remote,
             local_path: Some(local_path),
+            cancelled: Some(true),
             ..TransferOutcome::empty()
         }),
         Err(err) => Err(err),
@@ -526,7 +609,8 @@ pub async fn download_and_watch(
     let local_path = dir.path().join(filename);
 
     let path = local_path.to_str().ok_or("errors.invalidRemoteFilename")?;
-    download_contents(context, sftp, remote_path, path, metadata.size.unwrap_or(0)).await?;
+    let total = metadata.size.unwrap_or(0);
+    download_contents(context, sftp, remote_path, path, total, true).await?;
 
     let changed = Arc::new(AtomicBool::new(false));
     Ok(WatchedFile {

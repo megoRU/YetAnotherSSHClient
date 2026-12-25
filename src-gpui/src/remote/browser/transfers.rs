@@ -2,7 +2,7 @@ use super::*;
 use gpui_component::tooltip::Tooltip;
 use std::sync::{
     Mutex,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 use yassh_gpui::{
     paths,
@@ -20,11 +20,20 @@ pub(crate) enum TransferStatus {
     Cancelled,
 }
 
+const SPEED_TIMEOUT: Duration = Duration::from_millis(1500);
+
+#[derive(Default)]
+struct TransferActivity {
+    remaining: AtomicUsize,
+    changed: AtomicBool,
+}
+
 #[derive(Clone)]
 pub(crate) struct TransferItem {
     pub id: String,
     pub label: String,
     state: Arc<Mutex<TransferState>>,
+    activity: Arc<TransferActivity>,
 }
 
 #[derive(Clone, Copy)]
@@ -39,10 +48,11 @@ struct TransferState {
 }
 
 impl TransferItem {
-    fn new(label: String) -> Self {
+    fn new(label: String, activity: Arc<TransferActivity>) -> Self {
         Self {
             id: paths::new_uuid(),
             label,
+            activity,
             state: Arc::new(Mutex::new(TransferState {
                 status: TransferStatus::Active,
                 progress: 0,
@@ -61,15 +71,18 @@ impl TransferItem {
 
     pub fn set_total(&self, total: u64) {
         self.state.lock().unwrap().total = Some(total);
+        self.activity.changed.store(true, Ordering::Relaxed);
     }
 
     pub fn finish(&self, status: TransferStatus) {
         let mut state = self.state.lock().unwrap();
-        if state.status == TransferStatus::Active {
+        if state.status == TransferStatus::Active && status != TransferStatus::Active {
             state.status = status;
             if status == TransferStatus::Done {
                 state.progress = 100;
             }
+            self.activity.remaining.fetch_sub(1, Ordering::Relaxed);
+            self.activity.changed.store(true, Ordering::Relaxed);
         }
     }
 
@@ -89,14 +102,20 @@ impl TransferItem {
         let progress = state
             .total
             .map_or(0, |total| ratio_progress(transferred, total, 0));
-        Self::record_state(&mut state, progress.min(99), Some(transferred), None);
+        self.record_state(&mut state, progress.min(99), Some(transferred), None);
     }
 
     fn record_progress(&self, progress: u32, transferred: Option<u64>, total: Option<u64>) {
-        Self::record_state(&mut self.state.lock().unwrap(), progress, transferred, total);
+        self.record_state(
+            &mut self.state.lock().unwrap(),
+            progress,
+            transferred,
+            total,
+        );
     }
 
     fn record_state(
+        &self,
         state: &mut TransferState,
         progress: u32,
         transferred: Option<u64>,
@@ -105,6 +124,7 @@ impl TransferItem {
         if state.status != TransferStatus::Active {
             return;
         }
+        self.activity.changed.store(true, Ordering::Relaxed);
         state.progress = progress.clamp(state.progress, 100);
         state.total = total.or(state.total);
         if let Some(bytes) = transferred {
@@ -127,23 +147,68 @@ pub(crate) struct Transfer {
     id: String,
     direction: Direction,
     count: usize,
-    pub items: Vec<TransferItem>,
+    activity: Arc<TransferActivity>,
+    pub items: Arc<Vec<TransferItem>>,
     pub cancelled: Arc<AtomicBool>,
+}
+
+// Задача владеет своей группой независимо от порядка и очистки строк панели.
+// При прерывании задачи или раннем выходе по ? завершаются только её строки.
+pub(crate) struct TransferJob {
+    transfer: Transfer,
+    failed: bool,
+}
+
+impl std::ops::Deref for TransferJob {
+    type Target = Transfer;
+
+    fn deref(&self) -> &Transfer {
+        &self.transfer
+    }
+}
+
+impl TransferJob {
+    pub(crate) fn finish(mut self, failed: bool) {
+        self.failed = failed;
+    }
+}
+
+impl Drop for TransferJob {
+    fn drop(&mut self) {
+        self.transfer.finish(self.failed);
+    }
 }
 
 impl Transfer {
     pub fn new(direction: Direction, labels: impl IntoIterator<Item = String>) -> Self {
-        let items: Vec<_> = labels.into_iter().map(TransferItem::new).collect();
+        let activity = Arc::new(TransferActivity::default());
+        let items: Vec<_> = labels
+            .into_iter()
+            .map(|label| TransferItem::new(label, activity.clone()))
+            .collect();
+        activity.remaining.store(items.len(), Ordering::Relaxed);
         Self {
             id: paths::new_uuid(),
             direction,
             count: items.len(),
-            items,
+            activity,
+            items: Arc::new(items),
             cancelled: Arc::default(),
         }
     }
 
+    pub(crate) fn start(self, panel: &mut Vec<Self>) -> TransferJob {
+        panel.push(self.clone());
+        TransferJob {
+            transfer: self,
+            failed: true,
+        }
+    }
+
     pub fn finish(&self, failed: bool) {
+        if !self.active() {
+            return;
+        }
         let status = if self.cancelled.load(Ordering::Relaxed) {
             TransferStatus::Cancelled
         } else if failed {
@@ -151,13 +216,17 @@ impl Transfer {
         } else {
             TransferStatus::Done
         };
-        for item in &self.items {
+        for item in self.items.iter() {
             item.finish(status);
         }
     }
 
     fn active(&self) -> bool {
-        self.items.iter().any(TransferItem::active)
+        self.activity.remaining.load(Ordering::Relaxed) != 0
+    }
+
+    fn has_finished_items(&self) -> bool {
+        self.activity.remaining.load(Ordering::Relaxed) < self.items.len()
     }
 
     fn succeeded(&self) -> bool {
@@ -183,6 +252,7 @@ impl Client {
     pub(crate) fn watch_transfer(&self, tab: usize, transfer: &Transfer, cx: &mut Context<Self>) {
         let transfer = transfer.clone();
         cx.spawn(async move |owner, cx| {
+            let mut last_change = None;
             loop {
                 cx.background_executor()
                     .timer(Duration::from_millis(150))
@@ -194,7 +264,16 @@ impl Client {
                         }
                         let active =
                             transfer.active() && !transfer.cancelled.load(Ordering::Relaxed);
-                        if this.page == Page::Remote(tab) {
+                        // При остановке потока один раз сбрасываем скорость на экране.
+                        let changed = transfer.activity.changed.swap(false, Ordering::Relaxed);
+                        let stale =
+                            last_change.is_some_and(|time: Instant| time.elapsed() > SPEED_TIMEOUT);
+                        if changed {
+                            last_change = Some(Instant::now());
+                        } else if stale {
+                            last_change = None;
+                        }
+                        if this.page == Page::Remote(tab) && (changed || stale || !active) {
                             cx.notify();
                         }
                         if !active && transfer.succeeded() && this.config.sftp_sound_enabled {
@@ -222,9 +301,7 @@ impl Client {
         let c = self;
         let p = c.ui.palette();
         let active = transfers.iter().filter(|task| task.active()).count();
-        let finished = transfers
-            .iter()
-            .any(|task| task.items.iter().any(|item| !item.active()));
+        let finished = transfers.iter().any(Transfer::has_finished_items);
         column()
             .w(px(350.))
             .max_w(relative(0.35))
@@ -257,7 +334,10 @@ impl Client {
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     if let Some(transfers) = this.transfers_mut(tab) {
                                         transfers.retain_mut(|group| {
-                                            group.items.retain(TransferItem::active);
+                                            if group.has_finished_items() {
+                                                Arc::make_mut(&mut group.items)
+                                                    .retain(TransferItem::active);
+                                            }
                                             !group.items.is_empty()
                                         });
                                         cx.notify();
@@ -353,7 +433,7 @@ impl Client {
             TransferStatus::Active => {
                 let speed = if state
                     .updated
-                    .is_some_and(|time| time.elapsed() > Duration::from_millis(1500))
+                    .is_some_and(|time| time.elapsed() > SPEED_TIMEOUT)
                 {
                     Some(0.)
                 } else {
@@ -512,7 +592,8 @@ impl Client {
                             transfers[index].cancelled.store(true, Ordering::Relaxed);
                         }
                         if let Some(item_id) = &item_id {
-                            transfers[index].items.retain(|item| &item.id != item_id);
+                            Arc::make_mut(&mut transfers[index].items)
+                                .retain(|item| &item.id != item_id);
                         }
                         if item_id.is_none() || transfers[index].items.is_empty() {
                             transfers.remove(index);
@@ -544,5 +625,40 @@ impl RenderOnce for TransferProgress {
             .w(relative(fraction))
             .rounded_full()
             .bg(rgb(self.color))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Direction, Transfer, TransferItem, TransferStatus};
+    use std::sync::{Arc, atomic::Ordering};
+
+    #[test]
+    fn завершение_передачи_не_меняет_соседнюю_группу() {
+        let mut panel = Vec::new();
+        let first = Transfer::new(Direction::Download, ["a".into()]).start(&mut panel);
+        let second = Transfer::new(Direction::Upload, ["b".into()]).start(&mut panel);
+        first.finish(false);
+        assert!(panel[0].succeeded());
+        assert!(panel[1].active());
+        drop(second);
+        assert!(!panel[1].active());
+        assert!(!panel[1].succeeded());
+    }
+
+    #[test]
+    fn очистка_панели_сохраняет_индексы_работающей_задачи() {
+        let mut panel = Vec::new();
+        let job = Transfer::new(Direction::Upload, ["a".into(), "b".into()]).start(&mut panel);
+        job.items[0].finish(TransferStatus::Done);
+        job.items[0].finish(TransferStatus::Failed);
+        assert!(panel[0].has_finished_items());
+        Arc::make_mut(&mut panel[0].items).retain(TransferItem::active);
+        assert!(!panel[0].has_finished_items());
+        assert_eq!(job.items[1].id, panel[0].items[0].id);
+        job.cancelled.store(true, Ordering::Relaxed);
+        job.finish(false);
+        assert!(!panel[0].active());
+        assert!(panel[0].items[0].state.lock().unwrap().status == TransferStatus::Cancelled);
     }
 }

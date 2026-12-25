@@ -2,8 +2,9 @@ use super::*;
 mod menu;
 use config::ServerCategory;
 use gpui_base::{ElementExt as _, MotionReveal, Spring, spring};
+use std::borrow::Cow;
 use std::cell::Cell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::rc::{Rc, Weak};
 use std::time::Duration;
 
@@ -717,14 +718,22 @@ impl Client {
         let categories = &self.config.server_categories;
         let has_headers = !categories.is_empty();
         let mut groups = vec![vec![]; categories.len() + 1];
+        let mut category_index = HashMap::with_capacity(categories.len());
+        for (index, category) in categories.iter().enumerate() {
+            let matches = searching && category.name.to_lowercase().contains(&query);
+            category_index
+                .entry(category.id.as_str())
+                .or_insert((index, matches));
+        }
         for (index, server) in self.config.favorites.iter().enumerate() {
-            let i = categories
-                .iter()
-                .position(|g| Some(&g.id) == server.category_id.as_ref())
-                .unwrap_or(categories.len());
-            let name = categories.get(i).map_or("", |g| g.name.as_str());
+            let (i, category_matches) = server
+                .category_id
+                .as_deref()
+                .and_then(|id| category_index.get(id).copied())
+                .unwrap_or((categories.len(), false));
             if !searching
-                || [&server.name, &server.host, &server.user, name]
+                || category_matches
+                || [&server.name, &server.host, &server.user]
                     .iter()
                     .any(|s| s.to_lowercase().contains(&query))
             {
@@ -848,16 +857,17 @@ impl Client {
                         .child(icon("folder-plus", 18.))
                         .child(self.t("home.dropHere"))
                 } else {
-                    let mut items = group.servers.clone();
+                    let mut items = Cow::Borrowed(group.servers.as_slice());
                     let mut insert_at = target
                         .filter(|target| !target.header)
                         .map(|target| target.slot);
-                    if let (Some(drag), Some(slot)) = (&drag, insert_at)
-                        && let Some(from) = items.iter().position(|&index| index == drag.source)
-                    {
-                        let source = items.remove(from);
+                    if let (Some(drag), Some(slot)) = (&drag, insert_at) {
+                        let items = items.to_mut();
+                        if let Some(from) = items.iter().position(|&index| index == drag.source) {
+                            items.remove(from);
+                        }
                         let slot = slot.min(items.len());
-                        items.insert(slot, source);
+                        items.insert(slot, drag.source);
                         insert_at = Some(slot);
                     }
                     let mut grid = div()
@@ -886,9 +896,7 @@ impl Client {
                             );
                         }
                     }
-                    if insert_at == Some(items.len()) {
-                        grid = grid.child(placeholder());
-                    } else if category.is_none() {
+                    if category.is_none() {
                         grid = grid.child(
                             self.add_card(layout, cx)
                                 .when(!items.is_empty(), |d| d.min_h(height)),

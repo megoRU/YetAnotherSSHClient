@@ -54,24 +54,25 @@ static ADDRESSES: LazyLock<Regex> = LazyLock::new(|| {
 static KEYWORDS: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\b(?:ERROR|WARNING|WARN|OK|INFO|DEBUG)\b").unwrap());
 
-fn highlights(text: &str, keywords: bool) -> Vec<(std::ops::Range<usize>, u32)> {
-    let mut ranges: Vec<_> = ADDRESSES
-        .find_iter(text)
-        .filter(|m| {
+fn highlights(text: &str, keywords: bool, ranges: &mut Vec<(std::ops::Range<usize>, u32)>) {
+    if text.contains(['.', ':']) {
+        for m in ADDRESSES.find_iter(text) {
             let adjacent = [
                 text[..m.start()].chars().next_back(),
                 text[m.end()..].chars().next(),
             ];
-            adjacent.iter().flatten().all(|c| {
-                if m.as_str().contains('.') {
+            let ipv4 = m.as_str().contains('.');
+            if adjacent.iter().flatten().all(|c| {
+                if ipv4 {
                     !c.is_ascii_digit()
                 } else {
                     !c.is_ascii_hexdigit() && *c != ':'
                 }
-            })
-        })
-        .map(|m| (m.range(), 0xd2549a))
-        .collect();
+            }) {
+                ranges.push((m.range(), 0xd2549a));
+            }
+        }
+    }
     if keywords {
         ranges.extend(KEYWORDS.find_iter(text).map(|m| {
             let color = match m.as_str().to_ascii_uppercase().as_str() {
@@ -85,7 +86,6 @@ fn highlights(text: &str, keywords: bool) -> Vec<(std::ops::Range<usize>, u32)> 
         }));
         ranges.sort_unstable_by_key(|(range, _)| range.start);
     }
-    ranges
 }
 
 struct GlyphRun {
@@ -203,6 +203,8 @@ impl Terminal {
         });
         let mut cells = leading.chain(content.display_iter).peekable();
         let mut line = Vec::with_capacity(geometry.grid.columns());
+        let mut text = String::new();
+        let mut ranges = Vec::new();
         while let Some(first) = cells.next() {
             let row = first.point.line;
             line.push(first);
@@ -212,10 +214,15 @@ impl Terminal {
             let y = geometry.bounds.origin.y
                 + shift
                 + geometry.cell.height * (row.0 + content.display_offset as i32) as f32;
-            let ranges = highlight.map_or_else(Vec::new, |keywords| {
-                let text: String = line.iter().map(|cell| cell.c).collect();
-                highlights(&text, keywords)
-            });
+            ranges.clear();
+            if let Some(keywords) = highlight
+                && let Some(last) = line.iter().rposition(|cell| cell.c != ' ')
+            {
+                // Сохраняем байтовые смещения в начале строки, пропускаем пустой хвост.
+                text.clear();
+                text.extend(line[..=last].iter().map(|cell| cell.c));
+                highlights(&text, keywords, &mut ranges);
+            }
             let mut ranges = ranges.iter().peekable();
             let mut byte_offset = 0;
             let mut run: Option<GlyphRun> = None;

@@ -48,36 +48,7 @@ fn upload_name(path: &Path) -> Result<&str, String> {
 }
 
 pub fn validate_download_name(name: &str) -> Result<&str, String> {
-    crate::sftp::utils::validate_local_filename(name)?;
-    #[cfg(windows)]
-    {
-        let stem = name
-            .split('.')
-            .next()
-            .unwrap_or_default()
-            .trim_end()
-            .to_ascii_uppercase();
-        let device = matches!(
-            stem.as_str(),
-            "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
-        ) || stem
-            .strip_prefix("COM")
-            .or_else(|| stem.strip_prefix("LPT"))
-            .is_some_and(|suffix| {
-                matches!(
-                    suffix,
-                    "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
-                )
-            });
-        if device
-            || name.ends_with(['.', ' '])
-            || name.contains(['<', '>', '"', '|', '?', '*'])
-            || name.bytes().any(|byte| byte < b' ')
-        {
-            return Err("errors.invalidRemoteFilename".into());
-        }
-    }
-    Ok(name)
+    crate::sftp::utils::validate_local_filename(name)
 }
 
 pub fn download_relative<'a>(folder: &Entry, object: &'a Entry) -> Result<(&'a str, bool), String> {
