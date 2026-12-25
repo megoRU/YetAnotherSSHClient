@@ -162,21 +162,46 @@ fn save(
         })
         .collect();
     let mut system_secrets = Vec::new();
-    // S3 uses the same protected credential slot as an SSH password.
-    // Consume a newly entered secret before serializing the favorite.
-    for favorite in next.favorites.iter_mut().filter(|favorite| favorite.s3.is_some()) {
-        let Some(secret) = favorite.password.take() else { continue };
-        let id = favorite.id.as_ref().ok_or(ERROR)?;
-        let store = disk.encrypted_passwords.get_or_insert_default();
-        let sealed = vault::is_unlocked();
-        if sealed {
-            store.insert(id.clone(), vault::encrypt(&secret).map_err(|_| ERROR)?);
-        } else {
-            store.remove(id);
+    // Изъять введённые секреты до сериализации избранного. Отсутствие
+    // значения при редактировании оставляет сохранённый секрет без изменений.
+    for favorite in &mut next.favorites {
+        // При замене ключа старый системный слот иначе перекроет новый блоб.
+        if let Some(id) = &favorite.id
+            && favorite.has_private_key_blob()
+            && let Some(old) = previous.favorites.iter().find(|s| s.id.as_ref() == Some(id))
+            && old.private_key != favorite.private_key
+            && let Some(key) = favorite.private_key_secret()
+        {
+            let value = vault::decrypt(&key).map_err(|_| ERROR)?;
+            system_secrets.push((Slot::PrivateKey(id.clone()), value, true, false));
         }
-        let fresh = !previous.favorites.iter().any(|server| server.id.as_ref() == Some(id));
-        system_secrets.push((Slot::Password(id.clone()), secret, sealed, fresh));
-        object.insert("encryptedPasswords".into(), serde_json::to_value(store).map_err(|_| ERROR)?);
+        for (field, store, slot, secret) in [
+            (
+                "encryptedPasswords",
+                &mut disk.encrypted_passwords,
+                Slot::Password as fn(String) -> Slot,
+                favorite.password.take(),
+            ),
+            (
+                "encryptedKeyPassphrases",
+                &mut disk.encrypted_key_passphrases,
+                Slot::KeyPassphrase,
+                favorite.key_passphrase.take(),
+            ),
+        ] {
+            let Some(secret) = secret.filter(|s| !s.is_empty()) else { continue };
+            let id = favorite.id.as_ref().filter(|id| !id.is_empty()).ok_or(ERROR)?;
+            let store = store.get_or_insert_default();
+            let sealed = vault::is_unlocked();
+            if sealed {
+                store.insert(id.clone(), vault::encrypt(&secret).map_err(|_| ERROR)?);
+            } else {
+                store.remove(id);
+            }
+            let fresh = !previous.favorites.iter().any(|server| server.id.as_ref() == Some(id));
+            system_secrets.push((slot(id.clone()), secret, sealed, fresh));
+            object.insert(field.into(), serde_json::to_value(store).map_err(|_| ERROR)?);
+        }
     }
     for (key, store, slot, legacy_value) in [
         (

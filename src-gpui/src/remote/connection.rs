@@ -120,7 +120,8 @@ impl Remote {
             .unwrap_or_default();
         server.user = self.user.read(cx).value().trim().into();
         // Не переносим авторизацию или доверие к хосту на другой адрес.
-        if let Some(old) = &d.original
+        if self.saved.is_none()
+            && let Some(old) = &d.original
             && self.same_endpoint(cx)
         {
             server.fingerprint = old.fingerprint.clone();
@@ -136,6 +137,53 @@ impl Remote {
         }
         server
     }
+    fn profile_for_save(&self, cx: &App) -> SshConfig {
+        let mut server = self.profile(cx);
+        let value = self.secret.read(cx).value();
+        if !value.is_empty() {
+            if server.auth_type_is_key() {
+                server.key_passphrase = Some(value.to_string());
+            } else {
+                server.password = Some(value.to_string());
+            }
+        }
+        server
+    }
+
+    pub(super) fn secret_input(
+        &self,
+        c: &Client,
+        padding: f32,
+        busy: bool,
+        cx: &Context<Client>,
+    ) -> Div {
+        let tab = self.tab;
+        let masked = self.secret.read(cx).presentation().is_masked();
+        row()
+            .relative()
+            .child(
+                div().flex_1().min_w_0()
+                    .child(c.text_input(&self.secret, padding).pr(px(40.)).disabled(busy)),
+            )
+            .child(
+                c.icon_button("show-secret", if masked { "eye" } else { "eye-off" }, 18.)
+                    .absolute()
+                    .right(px(5.))
+                    .opacity(0.5)
+                    .hover(|d| d.opacity(1.))
+                    .on_click(cx.listener(move |this, _, w, cx| {
+                        if busy {
+                            return;
+                        }
+                        this.remotes[&tab].secret.update(cx, |s, cx| {
+                            s.set_masked(!masked, w, cx);
+                            s.focus(w, cx);
+                        });
+                        cx.notify();
+                    })),
+            )
+    }
+
     fn general(&self, c: &Client, cx: &Context<Client>) -> Div {
         let tab = self.tab;
         let p = c.ui.palette();
@@ -289,7 +337,6 @@ impl Remote {
                 },
             ));
         }
-        let masked = self.secret.read(cx).presentation().is_masked();
         let secret = column()
             .gap(px(8.))
             .py(px(8.))
@@ -300,28 +347,7 @@ impl Remote {
             } else {
                 "connection.password"
             }))
-            .child(
-                row()
-                    .relative()
-                    .child(
-                        div()
-                            .flex_1()
-                            .child(c.text_input(&self.secret, 8.).pr(px(40.))),
-                    )
-                    .child(
-                        c.icon_button("show-secret", if masked { "eye" } else { "eye-off" }, 18.)
-                            .absolute()
-                            .right(px(5.))
-                            .opacity(0.55)
-                            .hover(|d| d.opacity(1.))
-                            .on_click(cx.listener(move |this, _, w, cx| {
-                                this.remotes[&tab]
-                                    .secret
-                                    .update(cx, |s, cx| s.set_masked(!masked, w, cx));
-                                cx.notify();
-                            })),
-                    ),
-            );
+            .child(self.secret_input(c, 8., false, cx));
         form.child(secret).child(
             row()
                 .py(px(8.))
@@ -336,7 +362,7 @@ impl Remote {
                             div()
                                 .text_size(px(c.font() - 1.))
                                 .text_color(rgb(p.muted))
-                                .child(c.t("gpui.favoriteCredentials")),
+                                .child(c.t("connection.saveToFavoritesDesc")),
                         ),
                 )
                 .child(
@@ -449,8 +475,8 @@ impl Remote {
                     d.on_click(cx.listener(move |this, _, _, cx| {
                         let remote = &this.remotes[&tab];
                         let original = remote.draft.original.clone();
-                        let mut server = remote.profile(cx);
-                        if server.id.is_none() {
+                        let mut server = remote.profile_for_save(cx);
+                        if server.id.as_deref().is_none_or(str::is_empty) {
                             server.id = Some(yassh_gpui::paths::new_uuid());
                         }
                         if original.as_ref().is_some_and(|original| !this.config.favorites.iter().any(|server| catalog::same_server(server, original))) {

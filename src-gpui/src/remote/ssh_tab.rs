@@ -169,6 +169,10 @@ impl Client {
         let Some(remote) = self.remotes.get(&tab) else {
             return;
         };
+        if remote.auth_kind().is_some() {
+            remote.focus_auth(window, cx);
+            return;
+        }
         if remote.files {
             remote.focus_sftp_content(window, cx);
             return;
@@ -180,12 +184,6 @@ impl Client {
                 }
             }
             Phase::Fingerprint(_) => remote.fingerprint_focus.focus(window, cx),
-            Phase::Challenge(..) => remote
-                .secret
-                .update(cx, |input, cx| input.focus(window, cx)),
-            Phase::Form if remote.needs_ssh_login() => {
-                remote.user.update(cx, |input, cx| input.focus(window, cx));
-            }
             _ => {}
         }
     }
@@ -235,16 +233,6 @@ impl Client {
 }
 
 impl Remote {
-    pub(super) fn needs_ssh_login(&self) -> bool {
-        !self.files
-            && ((self.terminal.is_none()
-                && self
-                    .saved
-                    .as_ref()
-                    .is_some_and(|server| server.user_name().is_empty()))
-                || self.error.as_deref() == Some("terminal.loginRequired"))
-    }
-
     pub(crate) fn is_ssh_tab(&self) -> bool {
         !self.files && (self.terminal.is_some() || self.saved.is_some())
     }
@@ -290,15 +278,8 @@ impl Remote {
         let waiting = self.pending.is_some()
             || self.ssh_connect_requested
             || matches!(self.phase, Phase::Ready(_));
-        let login = self.needs_ssh_login();
-        let passphrase = matches!(self.phase, Phase::Challenge(_, SecretPrompt::Passphrase))
-            || self.error.as_deref() == Some("errors.keyPassphraseRequired");
-        let password = matches!(
-            self.phase,
-            Phase::Challenge(_, SecretPrompt::Password { .. })
-        ) || self.error.as_deref() == Some("terminal.authFailed");
-        let content = if !waiting && (login || passphrase || password) {
-            self.ssh_credentials(c, login, passphrase, cx)
+        let content = if let Some(kind) = self.auth_kind() {
+            self.auth_form(c, kind, cx)
         } else {
             let address = sftp_connection::server_address(&server);
             let name = if server.name.is_empty() {
@@ -434,83 +415,6 @@ impl Remote {
                                 this.restart_ssh(tab, window, cx)
                             }),
                         ),
-                    ),
-            )
-    }
-
-    fn ssh_credentials(
-        &self,
-        c: &Client,
-        login: bool,
-        passphrase: bool,
-        cx: &Context<Client>,
-    ) -> Div {
-        let tab = self.tab;
-        let label = if passphrase {
-            "terminal.authPassphrase"
-        } else {
-            "terminal.authPassword"
-        };
-        let title = if login {
-            "terminal.loginRequired"
-        } else {
-            "terminal.authTitle"
-        };
-        let prompt = match &self.phase {
-            Phase::Challenge(_, SecretPrompt::Password { prompts, .. }) => prompts.first().cloned(),
-            _ => None,
-        };
-        c.surface()
-            .w(px(460.))
-            .max_w(relative(0.95))
-            .p(px(24.))
-            .rounded(px(12.))
-            .child(
-                column()
-                    .gap(px(14.))
-                    .child(
-                        div()
-                            .text_size(px(c.font() + 4.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(c.t(title)),
-                    )
-                    .when(login, |d| {
-                        d.child(
-                            column()
-                                .gap(px(6.))
-                                .child(c.t("connection.user"))
-                                .child(c.text_input(&self.user, 8.)),
-                        )
-                    })
-                    .when(!login || !self.profile(cx).auth_type_is_key(), |d| {
-                        d.child(
-                            column()
-                                .gap(px(6.))
-                                .child(prompt.unwrap_or_else(|| c.t(label)))
-                                .child(c.text_input(&self.secret, 8.)),
-                        )
-                    })
-                    .children(
-                        self.error
-                            .as_ref()
-                            .map(|error| div().text_color(rgb(0xef4444)).child(c.t(error))),
-                    )
-                    .child(
-                        row()
-                            .justify_end()
-                            .gap(px(12.))
-                            .child(
-                                c.button("ssh-cancel-auth", c.t("common.cancel"), false)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.close_remote(tab, cx)
-                                    })),
-                            )
-                            .child(
-                                c.button("ssh-continue-auth", c.t("terminal.loginContinue"), true)
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.connect(tab, window, cx)
-                                    })),
-                            ),
                     ),
             )
     }

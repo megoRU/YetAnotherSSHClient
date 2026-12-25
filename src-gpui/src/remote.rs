@@ -5,6 +5,8 @@ pub(super) fn s3_size_label(bytes: u64) -> String {
 }
 use std::sync::Arc;
 pub(super) mod browser;
+mod auth_dialog;
+use auth_dialog::{AuthDialog, AuthKind};
 mod connection;
 mod file_actions;
 pub(crate) use file_actions::{OverwritePrompt, UploadQuestion, ask_overwrite};
@@ -50,6 +52,7 @@ pub struct Remote {
     port: Entity<InputState>,
     user: Entity<InputState>,
     secret: Entity<InputState>,
+    auth_dialog: AuthDialog,
     forwarding_auth: Arc<SessionAuth>,
     terminal: Option<Entity<terminal::Terminal>>,
     monitoring: bool,
@@ -179,17 +182,13 @@ impl Client {
                 return;
             }
             if matches!(event, InputEvent::PressEnter { .. }) {
-                if this.remotes.get(&tab).is_some_and(|remote| remote.files && remote.sftp_started) {
-                    this.retry_sftp(tab, window, cx);
-                } else {
-                    this.connect(tab, window, cx);
-                }
+                this.submit_remote_auth(tab, window, cx);
+            } else {
+                cx.notify();
             }
         })
         .detach();
-        if saved.is_none() {
-            secret.update(cx, |s, cx| s.set_placeholder("••••••••", window, cx));
-        }
+        secret.update(cx, |s, cx| s.set_placeholder("••••••••", window, cx));
         let draft = connection::Draft::new(self, window, cx);
         let host = input(server.host.clone(), false, window, cx);
         let port = input(server.effective_port().to_string(), false, window, cx);
@@ -203,6 +202,7 @@ impl Client {
             window,
             cx,
         );
+        user.update(cx, |s, cx| s.set_placeholder("root", window, cx));
         host.update(cx, |s, cx| s.set_placeholder("127.0.0.1", window, cx));
         for state in [&host, &port, &user] {
             cx.subscribe(state, |_, _, _: &InputEvent, cx| cx.notify())
@@ -211,9 +211,9 @@ impl Client {
         cx.subscribe_in(&user, window, move |this, _, event, window, cx| {
             if matches!(event, InputEvent::PressEnter { .. })
                 && this.page == Page::Remote(tab)
-                && this.remotes.get(&tab).is_some_and(Remote::needs_ssh_login)
+                && this.remotes.get(&tab).is_some_and(Remote::needs_login)
             {
-                this.connect(tab, window, cx);
+                this.submit_remote_auth(tab, window, cx);
             }
         })
         .detach();
@@ -241,6 +241,7 @@ impl Client {
                 port,
                 user,
                 secret,
+                auth_dialog: AuthDialog::default(),
                 forwarding_auth: Arc::default(),
             },
         );
@@ -248,7 +249,7 @@ impl Client {
         cx.notify();
         if auto_connect {
             self.connect(tab, window, cx);
-        } else if self.remotes[&tab].needs_ssh_login() {
+        } else if self.remotes[&tab].needs_login() {
             self.focus_remote_tab(tab, window, cx);
         }
     }
@@ -288,12 +289,25 @@ impl Client {
                 match result {
                     Ok(value) => finish(this, value, window, cx),
                     Err(key) => {
-                        if !remote.files && matches!(key.as_str(), "terminal.authFailed" | "errors.keyPassphraseRequired")
-                            && this.page == Page::Remote(tab)
-                        {
+                        let submitted = remote.auth_dialog.submitting.take().is_some();
+                        let auth_error = matches!(key.as_str(), "terminal.authFailed" | "errors.keyPassphraseRequired");
+                        if auth_error {
+                            let had_input = !remote.secret.read(cx).value().is_empty()
+                                || (remote.auth_dialog.selected_key.is_some() && key == "terminal.authFailed");
+                            remote.auth_dialog.rejected(&key, had_input);
+                            remote.forwarding_auth = Arc::default();
+                        } else if submitted {
+                            remote.auth_dialog = AuthDialog::default();
+                            remote.approved_fingerprint = None;
+                        }
+                        // Ответ на интерактивный запрос не должен уйти как пароль при повторе.
+                        if auth_error || submitted {
                             remote.secret.update(cx, |input, cx| {
                                 input.set_value("", window, cx);
-                                input.focus(window, cx);
+                                input.set_masked(true, window, cx);
+                                if auth_error && this.page == Page::Remote(tab) {
+                                    input.focus(window, cx);
+                                }
                             });
                         }
                         if remote.files && matches!(remote.phase, Phase::Ready(_)) {
@@ -356,6 +370,18 @@ impl Client {
         }
         r.sftp_reconnect = None;
         let mut server = r.profile(cx);
+        let kind = r.auth_kind();
+        let submit_key = r.auth_dialog.key_tab && kind.is_some();
+        if submit_key {
+            r.auth_dialog.selected_key = r.auth_dialog.key_draft.take();
+            r.secret.update(cx, |input, cx| {
+                input.set_value("", window, cx);
+                input.set_masked(true, window, cx);
+            });
+        }
+        if let Some(key) = &r.auth_dialog.selected_key {
+            key.apply(&mut server);
+        }
         let invalid = if server.host.is_empty() {
             Some("connection.hostRequired")
         } else if server.port == 0 {
@@ -383,40 +409,50 @@ impl Client {
         if r.files {
             r.sftp_started = true;
         }
-        let mut auth = if r.files { SessionAuth::default() } else { (*r.forwarding_auth).clone() };
-        if !secret.is_empty() {
-            if server.auth_type_is_key() {
-                auth.key_passphrase = Some(secret.clone());
+        let mut challenge = None;
+        match std::mem::replace(&mut r.phase, Phase::Form) {
+            Phase::Challenge(conn, _) if submit_key => {
+                self.runtime.spawn(async move { conn.disconnect("Switching to key").await });
+            }
+            Phase::Challenge(conn, prompt) => challenge = Some((conn, prompt)),
+            Phase::Fingerprint(value) => r.approved_fingerprint = Some(value),
+            _ => {}
+        }
+        if r.approved_fingerprint.is_some() {
+            server.fingerprint.clone_from(&r.approved_fingerprint);
+        }
+
+        // Данные текущей попытки не должны повторно записываться при автоподключении.
+        let mut entered = r.auth_dialog.entered.take().unwrap_or_default();
+        if submit_key {
+            entered = SessionAuth::default();
+        }
+        if let Some(auth_dialog::AuthKey::Encrypted(key)) = &r.auth_dialog.selected_key {
+            entered.private_key = Some(key.clone());
+        }
+        let one_time = matches!(challenge, Some((_, SecretPrompt::Password { reusable: false, .. })));
+        if !secret.is_empty() && !submit_key && !one_time {
+            let passphrase = match kind {
+                Some(AuthKind::Passphrase) => true,
+                Some(AuthKind::Password) => false,
+                _ => server.auth_type_is_key(),
+            };
+            if passphrase {
+                entered.key_passphrase = Some(secret.clone());
             } else {
-                auth.password = Some(secret.clone());
+                entered = SessionAuth { password: Some(secret.clone()), ..Default::default() };
+                server.auth_type = Some("password".into());
             }
         }
-        let mut approved = None;
-        let challenge = match std::mem::replace(&mut r.phase, Phase::Form) {
-            Phase::Challenge(conn, prompt) => {
-                approved = r.approved_fingerprint.take();
-                Some((conn, prompt))
-            }
-            Phase::Fingerprint(value) => {
-                approved = Some(value);
-                None
-            }
-            _ => None,
+        r.auth_dialog.begin(kind);
+        let auth = if !r.files && r.auth_dialog.selected_key.is_none()
+            && entered.password.is_none() && entered.key_passphrase.is_none()
+        {
+            (*r.forwarding_auth).clone()
+        } else {
+            entered.clone()
         };
-        if approved.is_some() {
-            server.fingerprint.clone_from(&approved);
-        }
-        let forwarding_auth = match &challenge {
-            Some((_, SecretPrompt::Passphrase)) => SessionAuth {
-                key_passphrase: Some(secret.clone()),
-                ..Default::default()
-            },
-            Some((_, SecretPrompt::Password { .. })) => SessionAuth {
-                password: Some(secret.clone()),
-                ..Default::default()
-            },
-            None => auth.clone(),
-        };
+        let forwarding_auth = auth.clone();
         let profile = server.clone();
         let recover = r.saved.is_some() || server.id.is_some();
         let job = async move {
@@ -425,7 +461,7 @@ impl Client {
                     return match session::resume_with_secret(
                         &conn,
                         &server,
-                        &SessionAuth::default(),
+                        &auth,
                         &prompt,
                         &secret,
                     )
@@ -464,6 +500,8 @@ impl Client {
             job,
             move |this, outcome, window, cx| {
                 let r = this.remotes.get_mut(&tab).unwrap();
+                r.auth_dialog.submitting = None;
+                r.auth_dialog.key_tab = false;
                 if !matches!(outcome, ConnectOutcome::NeedsFingerprint { .. }) {
                     r.secret.update(cx, |s, cx| {
                         s.set_value("", window, cx);
@@ -481,7 +519,7 @@ impl Client {
                 };
                 if !matches!(r.phase, Phase::Ready(_)) {
                     if matches!(r.phase, Phase::Challenge(..)) {
-                        r.approved_fingerprint = approved;
+                        r.auth_dialog.challenge(entered);
                     }
                     if this.page == Page::Remote(tab) {
                         this.focus_remote_tab(tab, window, cx);
@@ -490,11 +528,20 @@ impl Client {
                 }
                 r.forwarding_auth = Arc::new(forwarding_auth);
                 let browse = r.files;
-                let previous = r.saved.clone().or_else(|| r.draft.original.clone());
-                let is_new = r.saved.is_none() && r.draft.favorite;
+                let update_profile = r.saved.is_none() && r.draft.favorite;
+                let previous = if update_profile {
+                    r.draft.original.clone()
+                } else {
+                    r.saved.clone().filter(|s| {
+                        s.id.is_some() || this.config.favorites.iter().any(|f| catalog::same_server(f, s))
+                    })
+                };
+                let new_key = r.auth_dialog.selected_key.is_some();
+                r.auth_dialog = AuthDialog::default();
+                r.approved_fingerprint = None;
                 let path = profile.sftp_default_directory.clone().unwrap_or_default();
                 let initial_commands = profile.initial_commands.clone();
-                let result = this.save_connected_profile(profile, previous, approved, is_new, cx);
+                let result = this.save_connected_profile(profile, previous, update_profile, entered, new_key, cx);
                 if browse {
                     this.browse(tab, path, window, cx);
                 } else {
@@ -516,39 +563,55 @@ impl Client {
         &mut self,
         mut profile: SshConfig,
         previous: Option<SshConfig>,
-        approved: Option<String>,
-        is_new: bool,
+        update_profile: bool,
+        entered: SessionAuth,
+        new_key: bool,
         cx: &mut Context<Self>,
     ) -> Result<Option<SshConfig>, &'static str> {
-        if !is_new && (approved.is_none() || previous.is_none()) {
+        if !update_profile && previous.is_none() {
             return Ok(None);
         }
-        if previous.as_ref().is_some_and(|previous| {
-            !self.config.favorites.iter().any(|server| catalog::same_server(server, previous))
-        }) {
-            self.home_state.notice = Some("gpui.catalogConflict");
-            self.notify_error("common.error", "gpui.catalogConflict", cx);
-            return Err("gpui.catalogConflict");
-        }
-        let saved = if is_new {
-            if profile.id.is_none() {
-                profile.id = Some(yassh_gpui::paths::new_uuid());
-            }
-            self.edit_catalog(|config| Remote::store_profile(config, previous.as_ref(), profile.clone()), cx)
-        } else {
-            let previous = previous.unwrap();
-            self.edit_catalog(|config| {
-                if let Some(server) = config.favorites.iter_mut().find(|server| catalog::same_server(server, &previous)) {
-                    server.fingerprint = approved;
-                    profile = server.clone();
+        if let Some(old) = &previous {
+            let Some(current) = self.config.favorites.iter().find(|s| catalog::same_server(s, old)) else {
+                self.home_state.notice = Some("gpui.catalogConflict");
+                self.notify_error("common.error", "gpui.catalogConflict", cx);
+                return Err("gpui.catalogConflict");
+            };
+            if !update_profile {
+                let mut next = current.clone();
+                if old.user_name().is_empty() {
+                    next.user = profile.user;
                 }
-            }, cx)
-        };
-        if saved {
-            Ok(Some(profile))
-        } else {
-            Err(self.home_state.notice.unwrap_or("gpui.catalogSaveError"))
+                if profile.fingerprint != old.fingerprint {
+                    next.fingerprint = profile.fingerprint;
+                }
+                if new_key {
+                    next.auth_type = profile.auth_type;
+                    next.private_key = profile.private_key;
+                    next.private_key_path = profile.private_key_path;
+                }
+                if next == *current && entered.password.is_none() && entered.key_passphrase.is_none() {
+                    return Ok(None);
+                }
+                profile = next;
+            }
         }
+        if entered.password.is_some() {
+            profile.auth_type = Some("password".into());
+            profile.password = entered.password;
+        }
+        if entered.key_passphrase.is_some() {
+            profile.key_passphrase = entered.key_passphrase;
+        }
+        if profile.id.as_deref().is_none_or(str::is_empty) {
+            profile.id = Some(yassh_gpui::paths::new_uuid());
+        }
+        let id = profile.id.clone();
+        if !self.edit_catalog(|config| Remote::store_profile(config, previous.as_ref(), profile), cx) {
+            return Err(self.home_state.notice.unwrap_or("gpui.catalogSaveError"));
+        }
+        // Каталог уже перенёс секреты в защищённое хранилище.
+        Ok(self.config.favorites.iter().find(|s| s.id == id).cloned())
     }
 
     fn browse(&mut self, tab: usize, path: String, window: &mut Window, cx: &mut Context<Self>) {

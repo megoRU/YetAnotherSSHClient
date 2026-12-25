@@ -563,6 +563,14 @@ pub fn resolve_private_key(server: &SshConfig) -> PrivateKeyLookup {
 pub fn stage_removals(previous: &AppConfig, next: &AppConfig) {
     let next_ids: BTreeSet<&str> = next.favorites.iter().filter_map(|favorite| favorite.id.as_deref()).collect();
 
+    // При закрытом вольте пароли могут существовать только в хранилище ОС.
+    for server_id in previous.favorites.iter().filter_map(|s| s.id.as_deref()) {
+        if !next_ids.contains(server_id) {
+            for kind in [Kind::Password, Kind::KeyPassphrase, Kind::PrivateKey] {
+                stage(Op::Remove { kind, server_id: server_id.to_owned() });
+            }
+        }
+    }
     for (kind, secrets) in vault_secret_ids(previous) {
         for server_id in secrets {
             if !next_ids.contains(server_id) {

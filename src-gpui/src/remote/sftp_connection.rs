@@ -41,6 +41,8 @@ impl Client {
                 .filter(|server| *server != saved)
         {
             if !catalog::same_server(saved, server) || saved.auth_type != server.auth_type {
+                remote.approved_fingerprint = None;
+                remote.auth_dialog = AuthDialog::default();
                 remote
                     .secret
                     .update(cx, |input, cx| input.set_value("", window, cx));
@@ -158,10 +160,11 @@ fn server_details(c: &Client, server: &SshConfig, compact: bool) -> Div {
     let address = server_address(server);
     row()
         .gap(px(if compact { 12. } else { 16. }))
-        .child(os_icon(
-            server.os_pretty_name.as_deref().unwrap_or_default(),
-            size,
-        ))
+        .child(if compact && server.os_pretty_name.as_deref().is_none_or(str::is_empty) {
+            icon("server", size).text_color(rgb(p.muted)).into_any_element()
+        } else {
+            os_icon(server.os_pretty_name.as_deref().unwrap_or_default(), size).into_any_element()
+        })
         .child(
             column()
                 .min_w_0()
@@ -177,13 +180,26 @@ fn server_details(c: &Client, server: &SshConfig, compact: bool) -> Div {
                         .truncate()
                         .text_size(px(if compact { c.font() - 1. } else { c.font() }))
                         .text_color(rgb(p.muted))
-                        .child(if compact && !server.user.is_empty() {
+                        .child(if compact && server.user.is_empty() {
+                            address
+                        } else if compact {
                             format!("{}@{address}", server.user)
                         } else {
                             format!("SFTP {address}")
                         }),
                 ),
         )
+}
+
+pub(super) fn server_bubble(c: &Client, server: &SshConfig) -> Div {
+    let p = c.ui.palette();
+    server_details(c, server, true)
+        .px(px(16.))
+        .py(px(12.))
+        .bg(rgb(p.hover))
+        .border_1()
+        .border_color(rgba(p.border))
+        .rounded(px(10.))
 }
 
 pub(crate) fn connection_spinner(
@@ -246,7 +262,7 @@ impl Remote {
         }
         match self.phase {
             Phase::Fingerprint(_) => self.fingerprint_focus.focus(window, cx),
-            Phase::Challenge(_, _) => self.secret.update(cx, |input, cx| input.focus(window, cx)),
+            Phase::Challenge(_, _) => self.focus_auth(window, cx),
             Phase::Ready(_) if !self.dir.path.is_empty() => match &self.browser.dialog {
                 Some(
                     FileDialog::Overwrite(OverwritePrompt { focus, .. })
@@ -263,6 +279,9 @@ impl Remote {
     }
 
     pub(super) fn sftp_connection_panel(&self, c: &Client, cx: &Context<Client>) -> Div {
+        if let Some(kind) = self.auth_kind() {
+            return self.auth_form(c, kind, cx).flex_1().min_h_0();
+        }
         let tab = self.tab;
         let server = self.profile(cx);
         let content = if self.pending.is_some() {
@@ -399,13 +418,6 @@ impl Remote {
     fn sftp_connection_form(&self, c: &Client, server: &SshConfig, cx: &Context<Client>) -> Div {
         let p = c.ui.palette();
         let tab = self.tab;
-        let authentication_error = self.error.as_deref() == Some("terminal.authFailed");
-        let missing_user = server.user_name().is_empty();
-        let passphrase_error = self.error.as_deref() == Some("errors.keyPassphraseRequired");
-        let challenge = match &self.phase {
-            Phase::Challenge(_, prompt) => Some(prompt),
-            _ => None,
-        };
         let closed = self.error.as_deref() == Some("sftp.connectionClosed");
         let countdown = self.sftp_reconnect.map(|deadline| {
             deadline
@@ -418,8 +430,6 @@ impl Remote {
             let tone = if closed { p.muted } else { 0xef4444 };
             let glyph = if closed {
                 "plug"
-            } else if authentication_error || passphrase_error {
-                "lock"
             } else {
                 "triangle-alert"
             };
@@ -448,47 +458,6 @@ impl Remote {
                 ),
             );
         }
-        if missing_user && challenge.is_none() {
-            content = content.child(
-                column()
-                    .w_full()
-                    .gap(px(6.))
-                    .child(c.t("connection.user"))
-                    .child(c.text_input(&self.user, 8.)),
-            );
-        }
-        if challenge.is_some() || authentication_error || passphrase_error || missing_user {
-            let label = match challenge {
-                Some(SecretPrompt::Passphrase) => c.t("terminal.authPassphrase"),
-                Some(SecretPrompt::Password { prompts, .. }) => prompts
-                    .first()
-                    .filter(|s| !s.is_empty())
-                    .cloned()
-                    .unwrap_or_else(|| c.t("terminal.authPassword")),
-                None if server.auth_type_is_key() => c.t("terminal.authPassphrase"),
-                None => c.t("terminal.authPassword"),
-            };
-            content = content.child(
-                column()
-                    .w_full()
-                    .gap(px(6.))
-                    .when_some(challenge, |d, prompt| {
-                        if let SecretPrompt::Password {
-                            name, instructions, ..
-                        } = prompt
-                        {
-                            d.when(!name.trim().is_empty(), |d| d.child(name.clone()))
-                                .when(!instructions.trim().is_empty(), |d| {
-                                    d.child(instructions.clone())
-                                })
-                        } else {
-                            d
-                        }
-                    })
-                    .child(label)
-                    .child(c.text_input(&self.secret, 8.)),
-            );
-        }
         let edited = server.clone();
         content.child(
             row()
@@ -501,17 +470,15 @@ impl Remote {
                         .px(px(22.))
                         .on_click(cx.listener(move |this, _, _, cx| this.close_remote(tab, cx))),
                 )
-                .when(challenge.is_none(), |d| {
-                    d.child(
-                        c.button("sftp-edit-connection", c.t("common.edit"), false)
-                            .h(px(44.))
-                            .px(px(22.))
-                            .on_click(cx.listener(move |this, _, w, cx| {
-                                this.remotes.get_mut(&tab).unwrap().sftp_reconnect = None;
-                                this.edit_connection(edited.clone(), w, cx);
-                            })),
-                    )
-                })
+                .child(
+                    c.button("sftp-edit-connection", c.t("common.edit"), false)
+                        .h(px(44.))
+                        .px(px(22.))
+                        .on_click(cx.listener(move |this, _, w, cx| {
+                            this.remotes.get_mut(&tab).unwrap().sftp_reconnect = None;
+                            this.edit_connection(edited.clone(), w, cx);
+                        })),
+                )
                 .child(
                     c.button(
                         "sftp-connect",
@@ -591,15 +558,7 @@ impl Remote {
                                 "terminal.fingerprintTitle"
                             })),
                     )
-                    .child(
-                        server_details(c, &server, true)
-                            .px(px(16.))
-                            .py(px(12.))
-                            .bg(rgb(p.hover))
-                            .border_1()
-                            .border_color(rgba(p.border))
-                            .rounded(px(10.)),
-                    )
+                    .child(server_bubble(c, &server))
                     .when_some(previous, |d, old| {
                         d.child(
                             div()

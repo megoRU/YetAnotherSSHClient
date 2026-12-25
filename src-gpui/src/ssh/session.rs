@@ -51,7 +51,13 @@ pub struct Connection {
 #[derive(Debug, Clone)]
 pub enum SecretPrompt {
     /// Пароль или код (keyboard-interactive).
-    Password { name: String, instructions: String, prompts: Vec<String> },
+    Password {
+        name: String,
+        instructions: String,
+        prompts: Vec<String>,
+        /// Только первый явный запрос пароля можно запомнить. Коды 2FA — разовые.
+        reusable: bool,
+    },
     /// Парольная фраза зашифрованного приватного ключа.
     Passphrase,
 }
@@ -260,17 +266,23 @@ async fn start_keyboard_interactive(
         match response {
             KeyboardInteractiveAuthResponse::Success => return Ok(KeyboardOutcome::Authenticated),
             KeyboardInteractiveAuthResponse::Failure { .. } => return Ok(KeyboardOutcome::Rejected),
-            KeyboardInteractiveAuthResponse::InfoRequest { prompts: next, .. } => {
+            KeyboardInteractiveAuthResponse::InfoRequest { name, instructions, prompts: next } => {
                 return Ok(KeyboardOutcome::NeedsPrompt(SecretPrompt::Password {
                     name,
                     instructions,
+                    reusable: false,
                     prompts: next.into_iter().map(|item| item.prompt).collect(),
                 }));
             }
         }
     }
 
+    let reusable = prompts.len() == 1 && !prompts[0].echo && {
+        let label = prompts[0].prompt.trim().trim_end_matches(':').trim().to_lowercase();
+        matches!(label.as_str(), "password" | "пароль") || label.ends_with("'s password")
+    };
     Ok(KeyboardOutcome::NeedsPrompt(SecretPrompt::Password {
+        reusable,
         name,
         instructions,
         prompts: prompts.into_iter().map(|item| item.prompt).collect(),
