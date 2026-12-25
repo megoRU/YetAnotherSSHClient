@@ -239,7 +239,6 @@ impl Client {
                         .id(name)
                         .w(px(46.))
                         .h_full()
-                        .cursor_pointer()
                         .when(cfg!(windows), |d| d.window_control_area(area))
                         .when(!cfg!(windows), |d| {
                             d.on_click(move |_, w, _| match name {
