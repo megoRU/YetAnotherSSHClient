@@ -1,5 +1,6 @@
 use super::*;
 use std::collections::VecDeque;
+use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -16,11 +17,32 @@ struct Notification {
     action: Option<(String, oneshot::Sender<bool>)>,
 }
 
+struct Toast {
+    message: String,
+    shown: Instant,
+    closing: Option<Instant>,
+}
+
+impl Toast {
+    fn visibility(&self, reduce_motion: bool) -> f32 {
+        if reduce_motion {
+            return if self.closing.is_some() { 0. } else { 1. };
+        }
+        let now = Instant::now();
+        let entered = self.closing.unwrap_or(now).duration_since(self.shown);
+        let exit = self
+            .closing
+            .map_or(0., |start| now.duration_since(start).as_secs_f32());
+        let t = ((entered.as_secs_f32() / 0.22).min(1.) - exit / 0.18).max(0.);
+        t * t * (3. - 2. * t)
+    }
+}
+
 pub(super) struct Notifications {
     pending: VecDeque<Notification>,
     focus: FocusHandle,
     previous_focus: Option<FocusHandle>,
-    toast: Option<String>,
+    toast: Option<Toast>,
     toast_timer: Option<Task<()>>,
 }
 
@@ -80,15 +102,14 @@ impl Client {
     }
 
     pub(super) fn notify_success(&mut self, message: &str, cx: &mut Context<Self>) {
-        self.notifications.toast = Some(self.t(message));
+        self.notifications.toast = Some(Toast {
+            message: self.t(message),
+            shown: Instant::now(),
+            closing: None,
+        });
         self.notifications.toast_timer = Some(cx.spawn(async move |view, cx| {
-            cx.background_executor()
-                .timer(std::time::Duration::from_secs(5))
-                .await;
-            let _ = view.update(cx, |this, cx| {
-                this.notifications.toast = None;
-                cx.notify();
-            });
+            cx.background_executor().timer(Duration::from_secs(5)).await;
+            let _ = view.update(cx, Self::dismiss_toast);
         }));
         cx.notify();
     }
@@ -234,16 +255,35 @@ impl Client {
         )
     }
 
-    pub(super) fn toast_overlay(&self, cx: &Context<Self>) -> Option<Div> {
-        let message = self.notifications.toast.as_ref()?;
+    fn dismiss_toast(&mut self, cx: &mut Context<Self>) {
+        if let Some(toast) = &mut self.notifications.toast {
+            toast.closing.get_or_insert_with(Instant::now);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn toast_overlay(&mut self, window: &mut Window, cx: &Context<Self>) -> Option<Div> {
+        let toast = self.notifications.toast.as_ref()?;
+        let visibility = toast.visibility(cx.reduce_motion());
+        if toast.closing.is_some() && visibility == 0. {
+            self.notifications.toast = None;
+            self.notifications.toast_timer = None;
+            return None;
+        }
+        if visibility < 1. || toast.closing.is_some() {
+            window.request_animation_frame();
+        }
+        let p = self.ui.palette();
         Some(
             center()
                 .absolute()
-                .bottom(px(30.))
+                .bottom(px(30. - 100. * (1. - visibility)))
+                .opacity(visibility)
                 .left_0()
                 .right_0()
                 .child(
                     self.surface()
+                        .occlude()
                         .rounded_full()
                         .shadow_lg()
                         .px(px(20.))
@@ -253,14 +293,17 @@ impl Client {
                             row()
                                 .gap(px(10.))
                                 .child(icon("circle-check", 20.).text_color(rgb(0x2ea44f)))
-                                .child(div().min_w_0().child(message.clone()))
-                                .child(self.icon_button("toast-close", "x", 16.).on_click(
-                                    cx.listener(|this, _, _, cx| {
-                                        this.notifications.toast = None;
-                                        this.notifications.toast_timer = None;
-                                        cx.notify();
-                                    }),
-                                )),
+                                .child(div().min_w_0().child(toast.message.clone()))
+                                .child(
+                                    self.icon_button("toast-close", "x", 16.)
+                                        .flex_none()
+                                        .rounded_full()
+                                        .text_color(rgb(p.muted))
+                                        .hover(move |d| d.bg(rgb(p.hover)).text_color(rgb(p.text)))
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| this.dismiss_toast(cx)),
+                                        ),
+                                ),
                         ),
                 ),
         )

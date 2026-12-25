@@ -512,11 +512,11 @@ impl Client {
             .child(body)
             .children(self.home_overlay(cx))
             .children(self.s3_overlay(cx))
-            .children(self.sftp_dialog_overlay(cx))
+            .children(self.file_dialog_overlay(cx))
             .children(self.mcp_confirmation(cx))
             .children(self.vault_unlock_overlay(cx))
             .children(self.backup_key_overlay(cx))
             .children(notification)
-            .children(self.toast_overlay(cx))
+            .children(self.toast_overlay(window, cx))
     }
 }

@@ -228,6 +228,7 @@
     ("settings.exportDesc", "Save application settings and data to a backup file"),
     ("settings.import", "Import"),
     ("settings.importDesc", "Restore application settings and data from a backup file"),
+    ("settings.selectJson", "Select a configuration file with the .json extension."),
     ("settings.importReplaceConfirm", "Current settings, servers and stored secrets will be replaced with data from the backup. Continue?"),
     ("settings.logs", "Logs"),
     ("settings.logsSubtitle", "Export application logs for troubleshooting"),

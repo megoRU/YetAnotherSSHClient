@@ -2307,6 +2307,27 @@ impl App {
         self.platform.prompt_for_new_path(directory, suggested_name)
     }
 
+    /// Ask for existing files, filtering by extension where supported.
+    pub fn prompt_for_paths_with_extension(
+        &self,
+        options: PathPromptOptions,
+        extension: &'static str,
+    ) -> oneshot::Receiver<Result<Option<Vec<PathBuf>>>> {
+        self.platform
+            .prompt_for_paths_with_extension(options, Some(extension))
+    }
+
+    /// Suggest a file type and default extension where supported.
+    pub fn prompt_for_new_path_with_extension(
+        &self,
+        directory: &Path,
+        suggested_name: Option<&str>,
+        extension: &'static str,
+    ) -> oneshot::Receiver<Result<Option<PathBuf>>> {
+        self.platform
+            .prompt_for_new_path_with_extension(directory, suggested_name, Some(extension))
+    }
+
     /// Reveals the specified path at the platform level, such as in Finder on macOS.
     pub fn reveal_path(&self, path: &Path) {
         self.platform.reveal_path(path)

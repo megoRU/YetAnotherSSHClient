@@ -4,16 +4,25 @@ use gpui_base::{Checkbox, CheckboxState};
 use gpui_component::{Sizable, spinner::Spinner, tooltip::Tooltip};
 
 impl Client {
-    pub(crate) fn sftp_dialog_overlay(&self, cx: &Context<Self>) -> Option<Div> {
+    pub(crate) fn file_dialog_overlay(&self, cx: &Context<Self>) -> Option<Div> {
         let Page::Remote(tab) = self.page else {
             return None;
         };
+        if let Some(state) = self.s3_tabs.get(&tab) {
+            return Some(self.upload_dialog(tab, state.overwrite.as_ref()?, cx));
+        }
         let remote = self.remotes.get(&tab)?;
         let dialog = remote.browser.dialog.as_ref()?;
         Some(remote.file_dialog(self, dialog, cx))
     }
 
-    fn dismiss_sftp_dialog(&mut self, tab: usize, window: &mut Window, cx: &mut Context<Self>) {
+    fn dismiss_file_dialog(&mut self, tab: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(state) = self.s3_tabs.get_mut(&tab) {
+            state.overwrite = None;
+            window.blur(cx);
+            cx.notify();
+            return;
+        }
         if let Some(remote) = self.remotes.get_mut(&tab) {
             remote.browser.dialog = None;
             remote.error = None;
@@ -22,22 +31,25 @@ impl Client {
         }
     }
 
-    fn replace_sftp_uploads(
+    fn replace_uploads(
         &mut self,
         tab: usize,
         all: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(state) = self.s3_tabs.get_mut(&tab) {
+            if let Some(prompt) = state.overwrite.take() {
+                prompt.submit(all);
+                self.dismiss_file_dialog(tab, window, cx);
+            }
+            return;
+        }
         let Some(remote) = self.remotes.get_mut(&tab) else {
             return;
         };
         match remote.browser.dialog.take() {
-            Some(FileDialog::Overwrite {
-                entries, decision, ..
-            }) => {
-                let _ = decision.send(entries.iter().map(|entry| all || entry.selected).collect());
-            }
+            Some(FileDialog::Overwrite(prompt)) => prompt.submit(all),
             Some(FileDialog::Updates { entries, .. }) => {
                 let files = entries
                     .into_iter()
@@ -51,7 +63,7 @@ impl Client {
                 return;
             }
         }
-        self.dismiss_sftp_dialog(tab, window, cx);
+        self.dismiss_file_dialog(tab, window, cx);
     }
 }
 
@@ -286,20 +298,13 @@ impl Remote {
                             .child(name.clone())
                     })),
             ),
-            FileDialog::Overwrite { entries, focus, .. } => {
-                let folder = entries.len() == 1 && entries[0].directory;
-                let choices = entries
-                    .iter()
-                    .map(|e| (e.path.as_str(), e.selected))
-                    .collect();
-                return self.overwrite_dialog(c, choices, folder, focus, cx);
-            }
+            FileDialog::Overwrite(prompt) => return c.upload_dialog(tab, prompt, cx),
             FileDialog::Updates { entries, focus } => {
                 let choices = entries
                     .iter()
                     .map(|e| (e.file.remote.as_str(), e.selected))
                     .collect();
-                return self.overwrite_dialog(c, choices, false, focus, cx);
+                return c.overwrite_dialog(tab, choices, false, true, focus, cx);
             }
             FileDialog::Application {
                 name,
@@ -363,9 +368,9 @@ impl Remote {
         } else {
             (body.child(footer).into_any_element(), None)
         };
-        self.sftp_dialog_backdrop(delete_focus, cx).child(
-            self.sftp_dialog_surface(c, width)
-                .child(self.sftp_dialog_header(c, div().child(title), deleting, cx))
+        c.file_dialog_backdrop(tab, delete_focus, cx).child(
+            c.file_dialog_surface(width)
+                .child(c.file_dialog_header(tab, div().child(title), deleting, cx))
                 .child(body)
                 .children(footer),
         )
@@ -454,7 +459,7 @@ impl Remote {
                                 this.config.file_associations.remove(&extension);
                                 this.save_preferences(cx);
                             }
-                            this.dismiss_sftp_dialog(tab, w, cx);
+                            this.dismiss_file_dialog(tab, w, cx);
                         }),
                     ))
                     .child(
@@ -469,7 +474,7 @@ impl Remote {
                                 else {
                                     return;
                                 };
-                                this.dismiss_sftp_dialog(tab, w, cx);
+                                this.dismiss_file_dialog(tab, w, cx);
                                 if let Some(remember) = remember {
                                     this.open_sftp_file(
                                         tab,
@@ -485,25 +490,52 @@ impl Remote {
                             })),
                     ),
             );
-        self.sftp_dialog_backdrop(Some(focus), cx).child(
-            self.sftp_dialog_surface(c, 500.)
-                .child(self.sftp_dialog_header(c, div().child(c.t(title)), true, cx))
+        c.file_dialog_backdrop(tab, Some(focus), cx).child(
+            c.file_dialog_surface(500.)
+                .child(c.file_dialog_header(tab, div().child(c.t(title)), true, cx))
                 .child(body),
         )
+    }
+}
+
+impl Client {
+    fn upload_dialog(&self, tab: usize, prompt: &OverwritePrompt, cx: &Context<Self>) -> Div {
+        let folder = prompt.entries.len() == 1 && prompt.entries[0].directory;
+        let choices = prompt
+            .entries
+            .iter()
+            .map(|e| (e.path.as_str(), e.selected))
+            .collect();
+        self.overwrite_dialog(tab, choices, folder, false, &prompt.focus, cx)
+    }
+
+    fn overwrite_selection(&mut self, tab: usize, index: usize) -> Option<&mut bool> {
+        let prompt = if let Some(state) = self.s3_tabs.get_mut(&tab) {
+            state.overwrite.as_mut()?
+        } else {
+            match self.remotes.get_mut(&tab)?.browser.dialog.as_mut()? {
+                FileDialog::Overwrite(prompt) => prompt,
+                FileDialog::Updates { entries, .. } => {
+                    return Some(&mut entries.get_mut(index)?.selected);
+                }
+                _ => return None,
+            }
+        };
+        Some(&mut prompt.entries.get_mut(index)?.selected)
     }
 
     fn overwrite_dialog(
         &self,
-        c: &Client,
+        tab: usize,
         entries: Vec<(&str, bool)>,
         single_folder: bool,
+        updates: bool,
         focus: &FocusHandle,
         cx: &Context<Client>,
     ) -> Div {
-        let tab = self.tab;
+        let c = self;
         let p = c.ui.palette();
         let single = entries.len() == 1;
-        let updates = matches!(self.browser.dialog, Some(FileDialog::Updates { .. }));
         let can_replace = entries.iter().any(|(_, selected)| *selected);
         let title = c.t(if updates {
             "sftp.fileUpdateTitle"
@@ -516,7 +548,11 @@ impl Remote {
             c.t("sftp.fileUpdateConfirm")
                 .replace("{name}", &entries.len().to_string())
         } else if single {
-            let name = entries[0].0.rsplit('/').next().unwrap_or(entries[0].0);
+            let name = if self.s3_tabs.contains_key(&tab) {
+                entries[0].0
+            } else {
+                entries[0].0.rsplit('/').next().unwrap_or(entries[0].0)
+            };
             c.t(if single_folder {
                 "sftp.overwriteConfirmDir"
             } else {
@@ -583,24 +619,7 @@ impl Remote {
                                         )
                                         .on_change(move |state, _, _, cx| {
                                             owner.update(cx, |this, cx| {
-                                                let Some(remote) = this.remotes.get_mut(&tab)
-                                                else {
-                                                    return;
-                                                };
-                                                let selected = match remote.browser.dialog.as_mut()
-                                                {
-                                                    Some(FileDialog::Overwrite {
-                                                        entries, ..
-                                                    }) => entries
-                                                        .get_mut(index)
-                                                        .map(|e| &mut e.selected),
-                                                    Some(FileDialog::Updates {
-                                                        entries, ..
-                                                    }) => entries
-                                                        .get_mut(index)
-                                                        .map(|e| &mut e.selected),
-                                                    _ => None,
-                                                };
+                                                let selected = this.overwrite_selection(tab, index);
                                                 if let Some(selected) = selected {
                                                     *selected = state == CheckboxState::Checked;
                                                     cx.notify();
@@ -620,7 +639,7 @@ impl Remote {
         };
         let dismiss_button = |id, key| {
             button(id, key, false).on_click(cx.listener(move |this, _, w, cx| {
-                this.dismiss_sftp_dialog(tab, w, cx);
+                this.dismiss_file_dialog(tab, w, cx);
             }))
         };
         let footer = row()
@@ -637,7 +656,7 @@ impl Remote {
             })
             .when(!single, |d| {
                 d.child(button("overwrite-all", "sftp.replaceAll", false).on_click(
-                    cx.listener(move |this, _, w, cx| this.replace_sftp_uploads(tab, true, w, cx)),
+                    cx.listener(move |this, _, w, cx| this.replace_uploads(tab, true, w, cx)),
                 ))
             })
             .child(
@@ -656,16 +675,16 @@ impl Remote {
                         .hover(move |d| d.bg(rgb(p.accent)))
                 })
                 .when(can_replace, |d| {
-                    d.on_click(cx.listener(move |this, _, w, cx| {
-                        this.replace_sftp_uploads(tab, false, w, cx)
-                    }))
+                    d.on_click(
+                        cx.listener(move |this, _, w, cx| this.replace_uploads(tab, false, w, cx)),
+                    )
                 }),
             );
-        self.sftp_dialog_backdrop(Some(focus), cx).child(
-            self.sftp_dialog_surface(c, 680.)
+        c.file_dialog_backdrop(tab, Some(focus), cx).child(
+            c.file_dialog_surface(680.)
                 .child(
-                    self.sftp_dialog_header(
-                        c,
+                    self.file_dialog_header(
+                        tab,
                         row()
                             .gap(px(10.))
                             .child(icon("triangle-alert", 20.).text_color(rgb(0xef4444)))
@@ -679,8 +698,12 @@ impl Remote {
         )
     }
 
-    fn sftp_dialog_backdrop(&self, focus: Option<&FocusHandle>, cx: &Context<Client>) -> Div {
-        let tab = self.tab;
+    fn file_dialog_backdrop(
+        &self,
+        tab: usize,
+        focus: Option<&FocusHandle>,
+        cx: &Context<Client>,
+    ) -> Div {
         center()
             .absolute()
             .inset_0()
@@ -690,12 +713,13 @@ impl Remote {
             .on_key_down(cx.listener(move |this, e: &KeyDownEvent, w, cx| {
                 if e.keystroke.key == "escape" {
                     cx.stop_propagation();
-                    this.dismiss_sftp_dialog(tab, w, cx);
+                    this.dismiss_file_dialog(tab, w, cx);
                 }
             }))
     }
 
-    fn sftp_dialog_surface(&self, c: &Client, width: f32) -> Div {
+    fn file_dialog_surface(&self, width: f32) -> Div {
+        let c = self;
         c.surface()
             .flex()
             .flex_col()
@@ -708,14 +732,14 @@ impl Remote {
             .shadow_lg()
     }
 
-    fn sftp_dialog_header(
+    fn file_dialog_header(
         &self,
-        c: &Client,
+        tab: usize,
         title: Div,
         confirmation: bool,
         cx: &Context<Client>,
     ) -> Div {
-        let tab = self.tab;
+        let c = self;
         let p = c.ui.palette();
         let close = c.t("common.close");
         row()
@@ -744,11 +768,13 @@ impl Remote {
                         .tooltip(move |w, cx| Tooltip::new(close.clone()).build(w, cx))
                 })
                 .on_click(cx.listener(move |this, _, w, cx| {
-                    this.dismiss_sftp_dialog(tab, w, cx);
+                    this.dismiss_file_dialog(tab, w, cx);
                 })),
             )
     }
+}
 
+impl Remote {
     fn permissions(
         &self,
         c: &Client,

@@ -7,6 +7,7 @@ use std::sync::Arc;
 pub(super) mod browser;
 mod connection;
 mod file_actions;
+pub(crate) use file_actions::{OverwritePrompt, UploadQuestion, ask_overwrite};
 mod local_tab;
 mod monitor;
 mod sftp_connection;

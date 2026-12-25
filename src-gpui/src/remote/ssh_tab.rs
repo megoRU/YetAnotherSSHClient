@@ -153,6 +153,12 @@ impl Client {
     }
 
     pub(crate) fn focus_remote_tab(&self, tab: usize, window: &mut Window, cx: &mut App) {
+        if let Some(state) = self.s3_tabs.get(&tab) {
+            if let Some(prompt) = &state.overwrite {
+                prompt.focus.focus(window, cx);
+            }
+            return;
+        }
         if let Some(local) = self.local_tabs.get(&tab) {
             local.focus(window, cx);
             return;

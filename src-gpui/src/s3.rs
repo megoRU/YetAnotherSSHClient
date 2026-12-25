@@ -10,7 +10,7 @@ use crate::config::{S3Settings, SshConfig};
 mod operations;
 mod transfer;
 type Headers = std::collections::BTreeMap<String, String>;
-pub use transfer::{download_relative, validate_download_name};
+pub use transfer::{UploadItem, download_relative, prepare_upload, validate_download_name};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Location {

@@ -8,14 +8,11 @@ YetAnotherSSHClient is a lightweight and fast open-source SSH client designed fo
 [![Downloads](https://img.shields.io/github/downloads/megoRU/YetAnotherSSHClient/total?style=flat-square&label=downloads&labelColor=30363d)](https://github.com/megoRU/YetAnotherSSHClient/releases)
 [![Stars](https://img.shields.io/github/stars/megoRU/YetAnotherSSHClient?style=flat-square&label=stars&labelColor=30363d)](https://github.com/megoRU/YetAnotherSSHClient/stargazers)
 [![License](https://img.shields.io/github/license/megoRU/YetAnotherSSHClient?style=flat-square&label=license&labelColor=30363d)](LICENSE)
+[![UI framework: GPUI](https://img.shields.io/badge/UI-GPUI-6e56cf?style=flat-square&labelColor=30363d)](https://www.gpui.rs/)
 
 </div>
 
 ---
-
-## Development
-
-Build with `cargo build --locked --manifest-path src-gpui/Cargo.toml`. Run with `node src-gpui/dev.mjs` or use `node src-gpui/dev.mjs --hmr` for hot reload. See [architecture](docs/ARCHITECTURE.md) and [updates](docs/UPDATER.md).
 
 ## ⬇️ Download latest version
 
@@ -45,7 +42,7 @@ Build with `cargo build --locked --manifest-path src-gpui/Cargo.toml`. Run with 
 
 | Criteria         | YetAnotherSSHClient   | Termius                             |
 |------------------|-----------------------|-------------------------------------|
-| Memory usage     | ~150 MB               | ~500 MB                             |
+| Memory usage     | ~35 MB                | ~500 MB                             |
 | Startup speed    | Ultra Fast            | Slower                              |
 | Interface        | Responsive            | May lag on heavy use                |
 | Backups / Sync   | Free                  | Paid                                |
@@ -55,6 +52,7 @@ Build with `cargo build --locked --manifest-path src-gpui/Cargo.toml`. Run with 
 | Cross-platform   | Windows, Linux, macOS | Windows, Linux, macOS, iOS, Android |
 | Account required | No                    | Yes                                 |
 | SFTP support     | Yes                   | Yes                                 |
+| S3 support       | Yes                   | No                                  |
 | Port forwarding  | Yes                   | Yes                                 |
 | MCP Server       | Yes                   | No                                  |
 | Local Terminal   | Yes                   | No                                  |

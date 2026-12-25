@@ -7,6 +7,11 @@ mod integrations;
 mod releases;
 mod select;
 
+fn is_json_path(path: &std::path::Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+}
+
 #[derive(IntoElement)]
 struct VolumeSlider {
     state: Entity<SliderState>,

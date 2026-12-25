@@ -82,11 +82,15 @@ impl Client {
         let Some(home) = yassh_gpui::paths::home_dir() else {
             return;
         };
-        let prompt = cx.prompt_for_new_path(&home, Some("minissh_config_backup.json"));
+        let prompt = cx.prompt_for_new_path_with_extension(
+            &home,
+            Some("minissh_config_backup.json"),
+            "json",
+        );
         let runtime = self.runtime.clone();
         let snapshot = self.config.clone();
         cx.spawn(async move |view, cx| {
-            let path = match prompt.await {
+            let mut path = match prompt.await {
                 Ok(Ok(Some(path))) => path,
                 Ok(Ok(None)) => return,
                 _ => {
@@ -96,6 +100,32 @@ impl Client {
                     return;
                 }
             };
+            if !is_json_path(&path) {
+                path.as_mut_os_string().push(".json");
+                // The native picker only confirmed overwriting the original name.
+                let target = path.clone();
+                if cx
+                    .background_executor()
+                    .spawn(async move { target.exists() })
+                    .await
+                {
+                    let Ok(confirm) = view.update(cx, |this, cx| {
+                        this.confirm_notification(
+                            "settings.export",
+                            this.t("sftp.overwriteConfirm")
+                                .replace("{name}", &path.to_string_lossy()),
+                            "sftp.replace",
+                            notifications::NotificationKind::Info,
+                            cx,
+                        )
+                    }) else {
+                        return;
+                    };
+                    if !confirm.await.unwrap_or(false) {
+                        return;
+                    }
+                }
+            }
             let result = runtime
                 .spawn(async move {
                     let safe = yassh_gpui::backup_export::prepare_config_export(snapshot)

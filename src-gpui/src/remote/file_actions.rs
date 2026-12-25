@@ -1,7 +1,7 @@
 use super::*;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 use yassh_gpui::{
     paths,
     sftp::{
@@ -45,11 +45,7 @@ pub(super) enum FileDialog {
         entries: Vec<(String, String, bool)>,
         focus: FocusHandle,
     },
-    Overwrite {
-        entries: Vec<UploadConflict>,
-        focus: FocusHandle,
-        decision: oneshot::Sender<Vec<bool>>,
-    },
+    Overwrite(OverwritePrompt),
 }
 
 pub(super) struct EditChoice {
@@ -57,10 +53,48 @@ pub(super) struct EditChoice {
     pub selected: bool,
 }
 
-pub(super) struct UploadConflict {
+pub(crate) struct UploadConflict {
     pub path: String,
     pub directory: bool,
     pub selected: bool,
+}
+
+pub(crate) struct OverwritePrompt {
+    pub entries: Vec<UploadConflict>,
+    pub focus: FocusHandle,
+    decision: oneshot::Sender<Vec<bool>>,
+}
+
+pub(crate) type UploadQuestion = (Vec<UploadConflict>, oneshot::Sender<Vec<bool>>);
+
+pub(crate) fn ask_overwrite(
+    prompts: &mpsc::UnboundedSender<UploadQuestion>,
+    paths: impl Iterator<Item = (String, bool)>,
+) -> Option<oneshot::Receiver<Vec<bool>>> {
+    let mut entries: Vec<_> = paths
+        .map(|(path, directory)| UploadConflict {
+            path,
+            directory,
+            selected: false,
+        })
+        .collect();
+    if entries.is_empty() {
+        return None;
+    }
+    if entries.len() == 1 {
+        entries[0].selected = true;
+    }
+    let (submit, selection) = oneshot::channel();
+    prompts.send((entries, submit)).ok()?;
+    Some(selection)
+}
+
+impl OverwritePrompt {
+    pub fn submit(self, all: bool) {
+        let _ = self
+            .decision
+            .send(self.entries.iter().map(|e| all || e.selected).collect());
+    }
 }
 
 fn remote_path(parent: &str, name: &str) -> Result<String, String> {
@@ -440,7 +474,7 @@ impl Client {
             },
             move |this, (parent, result, entries), w, cx| {
                 let remote = this.remotes.get_mut(&tab).unwrap();
-                if matches!(remote.browser.dialog, Some(FileDialog::Overwrite { .. })) {
+                if matches!(remote.browser.dialog, Some(FileDialog::Overwrite(_))) {
                     remote.browser.dialog = None;
                     if this.page == Page::Remote(tab) {
                         remote.focus_sftp_content(w, cx);
@@ -515,7 +549,7 @@ impl Client {
         let app = self.services.backend.host.clone();
         let directory = parent.clone();
         let cancelled = group.cancelled.clone();
-        let (show_prompt, prompt) = oneshot::channel();
+        let (show_prompt, prompt) = mpsc::unbounded_channel();
         self.mutate_files(
             tab,
             parent,
@@ -535,21 +569,12 @@ impl Client {
                     }
                 }
 
-                let mut decision = None;
-                if !conflicts.is_empty() && !group.cancelled.load(Ordering::Relaxed) {
-                    let entries = conflicts
+                let mut decision = ask_overwrite(
+                    &show_prompt,
+                    conflicts
                         .iter()
-                        .map(|(upload, _)| UploadConflict {
-                            path: upload.destination.clone(),
-                            directory: upload.directory,
-                            selected: conflicts.len() == 1,
-                        })
-                        .collect();
-                    let (submit, selection) = oneshot::channel();
-                    if show_prompt.send((entries, submit)).is_ok() {
-                        decision = Some(selection);
-                    }
-                }
+                        .map(|(upload, _)| (upload.destination.clone(), upload.directory)),
+                );
 
                 for (replace, batch) in [(false, fresh), (true, conflicts)] {
                     if batch.is_empty() || group.cancelled.load(Ordering::Relaxed) {
@@ -580,29 +605,48 @@ impl Client {
             w,
             cx,
         );
-        let request = self.remotes[&tab].pending.as_ref().map(|task| task.id());
+        self.watch_upload_conflicts(tab, prompt, cancelled, w, cx);
+    }
+
+    pub(crate) fn watch_upload_conflicts(
+        &self,
+        tab: usize,
+        mut prompts: mpsc::UnboundedReceiver<UploadQuestion>,
+        cancelled: Arc<std::sync::atomic::AtomicBool>,
+        w: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let request = self
+            .remotes
+            .get(&tab)
+            .and_then(|r| r.pending.as_ref())
+            .map(|task| task.id());
         cx.spawn_in(w, async move |owner, cx| {
-            if let Ok((entries, decision)) = prompt.await {
+            while let Some((entries, decision)) = prompts.recv().await {
                 let _ = owner.update_in(cx, |this, w, cx| {
-                    let Some(remote) = this.remotes.get_mut(&tab) else {
-                        return;
-                    };
-                    if remote.pending.as_ref().map(|task| task.id()) != request
-                        || remote.browser.dialog.is_some()
-                        || cancelled.load(Ordering::Relaxed)
-                        || decision.is_closed()
-                    {
+                    // Dropping the waiting upload also closes its decision receiver.
+                    if cancelled.load(Ordering::Relaxed) || decision.is_closed() {
                         return;
                     }
                     let focus = cx.focus_handle();
+                    let prompt = OverwritePrompt {
+                        entries,
+                        focus: focus.clone(),
+                        decision,
+                    };
+                    if let Some(state) = this.s3_tabs.get_mut(&tab) {
+                        state.overwrite = Some(prompt);
+                    } else if let Some(remote) = this.remotes.get_mut(&tab)
+                        && remote.pending.as_ref().map(|task| task.id()) == request
+                        && remote.browser.dialog.is_none()
+                    {
+                        remote.browser.dialog = Some(FileDialog::Overwrite(prompt));
+                    } else {
+                        return;
+                    }
                     if this.page == Page::Remote(tab) {
                         focus.focus(w, cx);
                     }
-                    remote.browser.dialog = Some(FileDialog::Overwrite {
-                        entries,
-                        focus,
-                        decision,
-                    });
                     cx.notify();
                 });
             }

@@ -814,12 +814,20 @@ impl Platform for WindowsPlatform {
         &self,
         options: PathPromptOptions,
     ) -> Receiver<Result<Option<Vec<PathBuf>>>> {
+        self.prompt_for_paths_with_extension(options, None)
+    }
+
+    fn prompt_for_paths_with_extension(
+        &self,
+        options: PathPromptOptions,
+        extension: Option<&'static str>,
+    ) -> Receiver<Result<Option<Vec<PathBuf>>>> {
         let owner = self
             .find_current_active_window()
             .and_then(|hwnd| self.window_from_hwnd(hwnd))
             .map(|window| window.dialog_owner.clone());
         crate::dialog::show_dialog(owner, &self.foreground_executor, move |window| {
-            file_open_dialog(options, Some(window))
+            file_open_dialog(options, extension, Some(window))
         })
     }
 
@@ -828,6 +836,15 @@ impl Platform for WindowsPlatform {
         directory: &Path,
         suggested_name: Option<&str>,
     ) -> Receiver<Result<Option<PathBuf>>> {
+        self.prompt_for_new_path_with_extension(directory, suggested_name, None)
+    }
+
+    fn prompt_for_new_path_with_extension(
+        &self,
+        directory: &Path,
+        suggested_name: Option<&str>,
+        extension: Option<&'static str>,
+    ) -> Receiver<Result<Option<PathBuf>>> {
         let directory = directory.to_owned();
         let suggested_name = suggested_name.map(|s| s.to_owned());
         let owner = self
@@ -835,7 +852,7 @@ impl Platform for WindowsPlatform {
             .and_then(|hwnd| self.window_from_hwnd(hwnd))
             .map(|window| window.dialog_owner.clone());
         crate::dialog::show_dialog(owner, &self.foreground_executor, move |window| {
-            file_save_dialog(directory, suggested_name, Some(window))
+            file_save_dialog(directory, suggested_name, extension, Some(window))
         })
     }
 
@@ -1636,8 +1653,25 @@ fn open_target_in_explorer(target: &Path) -> Result<()> {
     })
 }
 
+fn set_file_extension(dialog: &IFileDialog, extension: &str) -> Result<()> {
+    let pattern = HSTRING::from(format!("*.{extension}"));
+    let label = HSTRING::from(format!(
+        "{} (*.{extension})",
+        extension.to_ascii_uppercase()
+    ));
+    unsafe {
+        dialog.SetFileTypes(&[Common::COMDLG_FILTERSPEC {
+            pszName: PCWSTR(label.as_ptr()),
+            pszSpec: PCWSTR(pattern.as_ptr()),
+        }])?;
+        dialog.SetDefaultExtension(&HSTRING::from(extension))?;
+    }
+    Ok(())
+}
+
 fn file_open_dialog(
     options: PathPromptOptions,
+    extension: Option<&str>,
     window: Option<HWND>,
 ) -> Result<Option<Vec<PathBuf>>> {
     let folder_dialog: IFileOpenDialog =
@@ -1653,6 +1687,9 @@ fn file_open_dialog(
 
     unsafe {
         folder_dialog.SetOptions(dialog_options)?;
+        if let Some(extension) = extension {
+            set_file_extension(&folder_dialog, extension)?;
+        }
 
         if let Some(prompt) = options.prompt {
             let prompt: &str = &prompt;
@@ -1686,6 +1723,7 @@ fn file_open_dialog(
 fn file_save_dialog(
     directory: PathBuf,
     suggested_name: Option<String>,
+    extension: Option<&str>,
     window: Option<HWND>,
 ) -> Result<Option<PathBuf>> {
     let dialog: IFileSaveDialog = unsafe { CoCreateInstance(&FileSaveDialog, None, CLSCTX_ALL)? };
@@ -1717,10 +1755,14 @@ fn file_save_dialog(
     }
 
     unsafe {
-        dialog.SetFileTypes(&[Common::COMDLG_FILTERSPEC {
-            pszName: windows::core::w!("All files"),
-            pszSpec: windows::core::w!("*.*"),
-        }])?;
+        if let Some(extension) = extension {
+            set_file_extension(&dialog, extension)?;
+        } else {
+            dialog.SetFileTypes(&[Common::COMDLG_FILTERSPEC {
+                pszName: windows::core::w!("All files"),
+                pszSpec: windows::core::w!("*.*"),
+            }])?;
+        }
         if let Err(error) = dialog.Show(window) {
             if error.code() == HRESULT::from_win32(ERROR_CANCELLED.0) {
                 return Ok(None);

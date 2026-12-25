@@ -1,10 +1,4 @@
-use std::{
-    path::{Path, PathBuf},
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
-};
+use std::path::{Path, PathBuf};
 
 use tokio::{
     fs::{self, File},
@@ -17,13 +11,33 @@ use sha2::Digest;
 const CHUNK_SIZE: usize = 128 * 1024;
 const MAX_UPLOAD_SIZE: u64 = 5 * 1024 * 1024 * 1024;
 
-enum UploadItem {
+pub enum UploadItem {
     File {
         path: PathBuf,
         key: String,
         size: u64,
     },
     EmptyFolder(String),
+}
+
+impl UploadItem {
+    pub fn key(&self) -> &str {
+        match self {
+            Self::File { key, .. } | Self::EmptyFolder(key) => key,
+        }
+    }
+
+    pub fn size(&self) -> u64 {
+        match self {
+            Self::File { size, .. } => *size,
+            Self::EmptyFolder(_) => 0,
+        }
+    }
+}
+
+pub async fn prepare_upload(location: &Location, path: &Path) -> Result<Vec<UploadItem>, String> {
+    let key = format!("{}{}", location.prefix, upload_name(path)?);
+    upload_items(path, &key).await
 }
 
 fn upload_name(path: &Path) -> Result<&str, String> {
@@ -122,6 +136,25 @@ impl Storage {
             .await
     }
 
+    pub async fn upload_item(
+        &self,
+        bucket: &str,
+        item: &UploadItem,
+        overwrite: bool,
+        progress: impl Fn(u64) + Clone + Send + Sync + 'static,
+    ) -> Result<(), String> {
+        match item {
+            UploadItem::File { path, key, .. } => {
+                self.upload_file(bucket, key, path, overwrite, progress)
+                    .await
+            }
+            UploadItem::EmptyFolder(key) => match self.create_folder(bucket, key).await {
+                Err(error) if error == "s3.objectExists" => Ok(()),
+                result => result,
+            },
+        }
+    }
+
     pub(crate) async fn upload_to(
         &self,
         bucket: &str,
@@ -133,36 +166,22 @@ impl Storage {
         let items = upload_items(path, key).await?;
         let total = items
             .iter()
-            .map(|item| match item {
-                UploadItem::File { size, .. } => *size,
-                UploadItem::EmptyFolder(_) => 0,
-            })
+            .map(UploadItem::size)
             .fold(0u64, u64::saturating_add);
         progress(0, Some(total));
-        let sent = Arc::new(AtomicU64::new(0));
+        let mut sent = 0u64;
         let mut conflict = None;
         for item in items {
-            match item {
-                UploadItem::File { path, key, .. } => {
-                    let report = progress.clone();
-                    let sent = sent.clone();
-                    match self
-                        .upload_file(bucket, &key, &path, overwrite, move |bytes| {
-                            let previous = sent.fetch_add(bytes, Ordering::Relaxed);
-                            report(previous.saturating_add(bytes), Some(total));
-                        })
-                        .await
-                    {
-                        Ok(()) => {}
-                        Err(error) if error == "s3.objectExists" => conflict = Some(error),
-                        Err(error) => return Err(error),
-                    }
-                }
-                UploadItem::EmptyFolder(key) => match self.create_folder(bucket, &key).await {
-                    Ok(()) => {}
-                    Err(error) if error == "s3.objectExists" => {}
-                    Err(error) => return Err(error),
-                },
+            let report = progress.clone();
+            match self
+                .upload_item(bucket, &item, overwrite, move |bytes| {
+                    report(sent.saturating_add(bytes), Some(total));
+                })
+                .await
+            {
+                Ok(()) => sent = sent.saturating_add(item.size()),
+                Err(error) if error == "s3.objectExists" => conflict = Some(error),
+                Err(error) => return Err(error),
             }
         }
         conflict.map_or(Ok(()), Err)
@@ -196,7 +215,7 @@ impl Storage {
             .await
             .map_err(local_error)?;
         let hash = hex::encode(hasher.finalize());
-        let body = futures::stream::try_unfold(file.take(size), move |mut file| {
+        let body = futures::stream::try_unfold((file.take(size), 0u64), move |(mut file, sent)| {
             let progress = progress.clone();
             async move {
                 let mut chunk = vec![0; CHUNK_SIZE];
@@ -205,8 +224,9 @@ impl Storage {
                     return Ok::<_, std::io::Error>(None);
                 }
                 chunk.truncate(read);
-                progress(read as u64);
-                Ok(Some((chunk, file)))
+                let sent = sent + read as u64;
+                progress(sent);
+                Ok(Some((chunk, (file, sent))))
             }
         });
         let response = self

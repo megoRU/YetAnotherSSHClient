@@ -1,6 +1,7 @@
 use super::*;
 use crate::remote::{
-    browser::{RefreshIcon, RefreshRotation, Transfer, TransferStatus, folder_drop_style},
+    OverwritePrompt,
+    browser::{RefreshIcon, RefreshRotation, Transfer, folder_drop_style},
     connection_diagram, connection_spinner,
 };
 use gpui_base::{InteractiveElementExt as _, Scrollbar};
@@ -15,6 +16,8 @@ use yassh_gpui::{
     s3::{self, Entry, Kind, Location, Storage},
     sftp::transfer::Direction,
 };
+
+mod upload;
 
 struct Draft {
     name: Entity<InputState>,
@@ -53,6 +56,7 @@ pub struct S3Tab {
     status: &'static str,
     error: Option<String>,
     dialog: Option<Dialog>,
+    pub(super) overwrite: Option<OverwritePrompt>,
     menu: Option<EntryMenu>,
 }
 
@@ -228,6 +232,7 @@ impl Client {
                 status: "common.loading",
                 error: None,
                 dialog: None,
+                overwrite: None,
                 menu: None,
             },
         );
@@ -352,6 +357,7 @@ impl Client {
                     return;
                 }
                 state.pending = None;
+                state.overwrite = None;
                 if status == "common.loading" {
                     RefreshRotation::update(&mut state.refresh_rotation, false, cx);
                 }
@@ -624,35 +630,19 @@ impl Client {
                 .into_owned()
         });
         let transfer = Transfer::new(Direction::Upload, labels);
+        let cancelled = transfer.cancelled.clone();
+        let (show_prompt, prompts) = tokio::sync::mpsc::unbounded_channel();
+        let listing = (location == destination).then(|| state.entries.clone());
         state.transfers.push(transfer.clone());
         self.watch_transfer(tab, &transfer, cx);
         self.s3_request(
             tab,
             "sftp.uploading",
             async move {
-                let upload = async {
-                    let mut first_error = None;
-                    for (path, item) in paths.iter().zip(&transfer.items) {
-                        let progress = item.clone();
-                        match storage
-                            .upload_path(&destination, path, move |bytes, total| {
-                                progress.update_bytes(bytes, total);
-                            })
-                            .await
-                        {
-                            Ok(()) => item.finish(TransferStatus::Done),
-                            Err(error) => {
-                                item.finish(TransferStatus::Failed);
-                                first_error.get_or_insert(error);
-                            }
-                        }
-                    }
-                    first_error
-                };
                 let error = tokio::select! {
                     biased;
                     _ = wait_for_cancel(&transfer) => None,
-                    error = upload => error,
+                    error = upload::run(&storage, &destination, listing, paths, &transfer, show_prompt) => error,
                 };
                 transfer.finish(error.is_some());
                 let entries = storage.list(&location).await;
@@ -672,6 +662,7 @@ impl Client {
             w,
             cx,
         );
+        self.watch_upload_conflicts(tab, prompts, cancelled, w, cx);
     }
 
     fn s3_folder_dialog(&mut self, tab: usize, w: &mut Window, cx: &mut Context<Self>) {

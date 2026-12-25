@@ -46,12 +46,15 @@ impl Client {
         }
         self.settings_state.backup_busy = true;
         let runtime = self.runtime.clone();
-        let picker = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: false,
-            prompt: Some(self.t("settings.import").into()),
-        });
+        let picker = cx.prompt_for_paths_with_extension(
+            PathPromptOptions {
+                files: true,
+                directories: false,
+                multiple: false,
+                prompt: Some(self.t("settings.import").into()),
+            },
+            "json",
+        );
         cx.spawn_in(w, async move |view, cx| {
             let path = match picker.await {
                 Ok(Ok(Some(mut paths))) => paths.pop(),
@@ -71,6 +74,13 @@ impl Client {
                 });
                 return;
             };
+            if !is_json_path(&path) {
+                let _ = view.update_in(cx, |this, _, cx| {
+                    this.settings_state.backup_busy = false;
+                    this.notify_error("settings.import", "settings.selectJson", cx);
+                });
+                return;
+            }
             let prepared = runtime
                 .spawn(backup_restore::prepare_config_restore(path))
                 .await;

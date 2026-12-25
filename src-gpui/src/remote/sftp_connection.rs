@@ -249,7 +249,7 @@ impl Remote {
             Phase::Challenge(_, _) => self.secret.update(cx, |input, cx| input.focus(window, cx)),
             Phase::Ready(_) if !self.dir.path.is_empty() => match &self.browser.dialog {
                 Some(
-                    FileDialog::Overwrite { focus, .. }
+                    FileDialog::Overwrite(OverwritePrompt { focus, .. })
                     | FileDialog::Updates { focus, .. }
                     | FileDialog::Application { focus, .. },
                 ) => {
