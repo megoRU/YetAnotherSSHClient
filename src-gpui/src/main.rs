@@ -38,7 +38,7 @@ fn main() {
     if std::env::args_os().nth(1).is_some_and(|arg| arg == "mcp") {
         yassh_gpui::mcp::stdio::run_with_config(|| {
             let mut config = config::load_snapshot()?;
-            preferences::State::load().apply(&mut config);
+            preferences::State::load(&mut config, false).ok()?;
             preferences::State::apply_mcp_token(&mut config);
             Some(config)
         });
@@ -75,10 +75,16 @@ fn main() {
             })
             .detach();
             let mut config = config::load_snapshot();
-            let state = preferences::State::load();
+            let state = match config.as_mut().map(|c| preferences::State::load(c, true)).transpose() {
+                Ok(state) => state.unwrap_or_default(),
+                Err(error) => {
+                    yassh_gpui::logger::warn("Preferences", &error);
+                    config = None;
+                    preferences::State::default()
+                }
+            };
             let (bounds, display_id) = state.bounds(config.as_ref(), cx);
             if let Some(c) = config.as_mut() {
-                state.apply(c);
                 preferences::State::apply_mcp_token(c);
             }
             cx.open_window(

@@ -277,12 +277,8 @@ fn save(
             }
             written.push((slot, previous));
         }
-        match (std::fs::read(&path), original) {
-            (Ok(current), Some(original)) if current == original => {}
-            (Err(error), None) if error.kind() == std::io::ErrorKind::NotFound => {}
-            _ => return Err(CONFLICT),
-        }
-        config::write_atomic_sync(&path, &updated).map_err(|_| ERROR)
+        config::commit_profile(&path, original.as_deref(), &updated)
+            .map_err(|e| if e == CONFLICT { CONFLICT } else { ERROR })
     })();
     if let Err(error) = result {
         for (slot, previous) in written {

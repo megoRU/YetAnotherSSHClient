@@ -62,10 +62,14 @@ YetAnotherSSHClient is a lightweight and fast open-source SSH client designed fo
 
 ## ⚙️ Configuration
 
-| File | Windows | Linux / macOS |
-|---|---|---|
-| App preferences (theme, language, window size and position) | `%USERPROFILE%\.minissh_gpui.json` | `~/.minissh_gpui.json` |
-| Connection profiles and folders | `%USERPROFILE%\.minissh_config.json` | `~/.minissh_config.json` |
+App preferences, connection profiles and folders share one configuration file.
+
+- Windows — `%USERPROFILE%\.minissh_config.json`
+- Linux / macOS — `~/.minissh_config.json`
+
+On upgrade, the app automatically imports preferences from `.minissh_gpui.json`.
+These preferences take precedence over matching settings in the main file.
+The app removes the old file after verifying the saved configuration.
 
 ---
 

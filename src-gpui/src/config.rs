@@ -1,9 +1,7 @@
 //! Конфигурация приложения — порт `electron/src/config.ts`.
 //!
-//! Формат файла **не меняется**: `~/.minissh_config.json` читается и пишется
-//! теми же полями, что и Electron-версия. Это делает бэкапы взаимозаменяемыми
-//! между сборками и позволяет перейти на GPUI без потери серверов, паролей и
-//! ключей.
+//! Общий профиль `~/.minissh_config.json` совместим со старыми конфигами.
+//! Геометрия GPUI хранится в логических пикселях отдельно от физических координат Tauri.
 //!
 //! Важно: `favorites` объявлен последним полем `AppConfig` (правило проекта).
 
@@ -217,6 +215,15 @@ pub struct ServerCategory {
     pub collapsed: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct WindowGeometry {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub maximized: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[serde(default)]
@@ -258,6 +265,10 @@ pub struct AppConfig {
     pub width: u32,
     pub height: u32,
     pub maximized: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gpui_geometry: Option<WindowGeometry>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gpui_section: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_update_check: Option<i64>,
     pub enable_terminal_context_menu: bool,
@@ -342,6 +353,8 @@ pub fn default_config() -> AppConfig {
         width: 1277,
         height: 911,
         maximized: false,
+        gpui_geometry: None,
+        gpui_section: None,
         last_update_check: Some(0),
         enable_terminal_context_menu: false,
         terminal_scroll_sensitivity: 2,
@@ -653,7 +666,7 @@ fn normalize(config: &mut AppConfig) {
     if !["ask", "allow"].contains(&config.mcp_dangerous_command_mode.as_str()) {
         config.mcp_dangerous_command_mode = "ask".to_owned();
     }
-    if config.sftp_sound_volume <= 0.0 || config.sftp_sound_volume > 1.0 {
+    if config.sftp_sound_volume < 0.0 || config.sftp_sound_volume > 1.0 {
         config.sftp_sound_volume = 0.5;
     }
 }
@@ -759,6 +772,7 @@ pub fn save(config: &AppConfig) -> Result<(), String> {
         std::fs::create_dir_all(dir).map_err(|err| err.to_string())?;
     }
     let text = serde_json::to_string_pretty(&snapshot).map_err(|err| err.to_string())?;
+    let _guard = PROFILE_COMMIT.lock().map_err(|e| e.to_string())?;
     write_atomic_sync(&path, text.as_bytes())?;
     clear_verification();
     set_cache(owned);
@@ -778,13 +792,29 @@ fn temp_path(path: &std::path::Path) -> PathBuf {
     path.with_extension(format!("{}.{seq}.tmp", std::process::id()))
 }
 
+// Проверка исходного профиля и замена файла неделимы относительно других
+// записей каталога, настроек и фоновых задач этого процесса.
+static PROFILE_COMMIT: Mutex<()> = Mutex::new(());
+
+pub fn commit_profile(path: &std::path::Path, original: Option<&[u8]>, updated: &[u8]) -> Result<(), String> {
+    let _guard = PROFILE_COMMIT.lock().map_err(|e| e.to_string())?;
+    match (std::fs::read(path), original) {
+        (Ok(current), Some(bytes)) if current == bytes => {}
+        (Err(error), None) if error.kind() == std::io::ErrorKind::NotFound => {}
+        _ => return Err("gpui.catalogConflict".into()),
+    }
+    write_atomic_sync(path, updated)?;
+    clear_verification();
+    Ok(())
+}
+
 /// Синхронная атомарная запись: временный файл плюс `rename`.
 ///
 /// Раньше `save()` писал `std::fs::write(&path, …)`, то есть **обрезал
 /// настоящий файл и писал на его месте**. Параллельная запись из
 /// `save_async()` могла прийтись ровно на этот момент и оставить на диске
 /// усечённый JSON. Атомарная запись убирает окно, в котором файл неполон.
-pub fn write_atomic_sync(path: &PathBuf, contents: &[u8]) -> Result<(), String> {
+pub fn write_atomic_sync(path: &std::path::Path, contents: &[u8]) -> Result<(), String> {
     let temp = temp_path(path);
     if let Err(err) = write_private_sync(&temp, contents) {
         let _ = std::fs::remove_file(&temp);
@@ -903,6 +933,7 @@ fn read_existing_config(path: &PathBuf) -> Result<(), String> {
 }
 
 pub(crate) async fn write_atomic(path: &std::path::Path, contents: &str) -> Result<(), String> {
+    let original = file_stamp(path);
     if let Some(dir) = path.parent() {
         tokio::fs::create_dir_all(dir).await.map_err(|err| err.to_string())?;
     }
@@ -914,11 +945,16 @@ pub(crate) async fn write_atomic(path: &std::path::Path, contents: &str) -> Resu
         let _ = tokio::fs::remove_file(&temp).await;
         return Err(err.to_string());
     }
-    if let Err(err) = std::fs::rename(&temp, path) {
-        let _ = tokio::fs::remove_file(&temp).await;
-        return Err(err.to_string());
+    let _guard = PROFILE_COMMIT.lock().map_err(|e| e.to_string())?;
+    let result = if file_stamp(path) != original {
+        Err("gpui.catalogConflict".to_owned())
+    } else {
+        std::fs::rename(&temp, path).map_err(|err| err.to_string())
+    };
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp);
     }
-    Ok(())
+    result
 }
 
 /// Записывает файл, читаемый только владельцем.
