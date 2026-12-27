@@ -62,13 +62,10 @@ YetAnotherSSHClient is a lightweight and fast open-source SSH client designed fo
 
 ## ⚙️ Configuration
 
-Config file location:
-
-- Windows  
-  `C:\Users\<username>\.minissh_config.json`
-
-- Linux / macOS  
-  `~/.minissh_config.json`
+| File | Windows | Linux / macOS |
+|---|---|---|
+| App preferences (theme, language, window size and position) | `%USERPROFILE%\.minissh_gpui.json` | `~/.minissh_gpui.json` |
+| Connection profiles and folders | `%USERPROFILE%\.minissh_config.json` | `~/.minissh_config.json` |
 
 ---
 

@@ -203,7 +203,7 @@ impl State {
 
     pub(super) fn flush(&self) {
         if let Some(path) = Self::path()
-            && let Ok(bytes) = serde_json::to_vec(self)
+            && let Ok(bytes) = serde_json::to_vec_pretty(self)
             && let Err(error) = config::write_atomic_sync(&path, &bytes)
         {
             eprintln!("GPUI: {error}");
