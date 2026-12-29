@@ -216,12 +216,23 @@ pub struct ServerCategory {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct WindowDisplay {
+    pub uuid: [u8; 16],
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct WindowGeometry {
     pub x: f32,
     pub y: f32,
     pub width: f32,
     pub height: f32,
     pub maximized: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display: Option<WindowDisplay>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

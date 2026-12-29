@@ -1,5 +1,6 @@
 use super::*;
 mod menu;
+mod scroll;
 use config::ServerCategory;
 use gpui_base::{ElementExt as _, MotionReveal, Spring, spring};
 use std::borrow::Cow;
@@ -924,13 +925,7 @@ impl Client {
         div()
             .flex_1()
             .min_h_0()
-            .child(
-                div()
-                    .size_full()
-                    .overflow_y_scrollbar()
-                    .id("home")
-                    .child(content),
-            )
+            .child(scroll::server_list(content, window, cx))
             .on_children_prepainted({
                 let drag = self.home_state.server_drag.clone();
                 let drop_zones = drop_zones.clone();

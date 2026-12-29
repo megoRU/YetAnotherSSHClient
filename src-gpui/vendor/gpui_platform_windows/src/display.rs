@@ -100,22 +100,9 @@ impl WindowsDisplay {
         self.scale_factor
     }
 
-    /// Check if the center point of given bounds is inside this monitor
+    /// A restored window may be intentionally positioned across a display edge.
     pub fn check_given_bounds(&self, bounds: Bounds<Pixels>) -> bool {
-        let center = bounds.center();
-        let center = POINT {
-            x: (center.x.as_f32() * self.scale_factor) as i32,
-            y: (center.y.as_f32() * self.scale_factor) as i32,
-        };
-        let monitor = unsafe { MonitorFromPoint(center, MONITOR_DEFAULTTONULL) };
-        if monitor.is_invalid() {
-            false
-        } else {
-            let Some(display) = WindowsDisplay::new(Self::display_id_for_monitor(monitor)) else {
-                return false;
-            };
-            display.uuid == self.uuid
-        }
+        self.bounds.intersects(&bounds)
     }
 
     pub fn displays() -> Vec<Rc<dyn PlatformDisplay>> {

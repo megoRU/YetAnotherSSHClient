@@ -5,42 +5,8 @@ use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, path::PathBuf, time::Duration};
 use yassh_gpui::paths;
 
-#[cfg(all(debug_assertions, feature = "hot-reload"))]
-const HMR_WINDOW: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/target/hmr-window.json");
-
-fn capture_geometry(w: &Window) -> Option<Geometry> {
-    if w.is_fullscreen() {
-        return None;
-    }
-    // При сворачивании Windows перемещает окно в (-32000, -32000)
-    // в физических пикселях ещё до уведомления о смене видимости.
-    #[cfg(windows)]
-    if w.bounds().origin.y * w.scale_factor() < px(-30000.) {
-        return None;
-    }
-    let state = w.window_bounds();
-    let b = state.get_bounds();
-    if b.size.width < px(780.) || b.size.height < px(520.) {
-        return None;
-    }
-    Some(Geometry {
-        x: b.origin.x.into(),
-        y: b.origin.y.into(),
-        width: b.size.width.into(),
-        height: b.size.height.into(),
-        maximized: matches!(state, WindowBounds::Maximized(_)),
-    })
-}
-
-#[cfg(all(debug_assertions, feature = "hot-reload"))]
-pub(super) fn save_hmr_window(window: &Window) {
-    if let Some(geometry) = capture_geometry(window)
-        && let Ok(bytes) = serde_json::to_vec(&geometry)
-        && let Err(error) = config::write_atomic_sync(&PathBuf::from(HMR_WINDOW), &bytes)
-    {
-        eprintln!("[hmr] {error}");
-    }
-}
+mod geometry;
+pub(crate) use geometry::MIN_SIZE;
 
 // Белый список для переноса старых настроек и частичной записи профиля.
 macro_rules! preferences {
@@ -48,6 +14,8 @@ macro_rules! preferences {
         #[derive(Default, Serialize, Deserialize)]
         #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
         pub(super) struct State {
+            #[serde(skip)]
+            save_failed: bool,
             #[serde(rename = "gpuiGeometry", alias = "geometry", skip_serializing_if = "Option::is_none")]
             geometry: Option<Geometry>,
             #[serde(rename = "gpuiSection", alias = "section")]
@@ -149,77 +117,7 @@ impl State {
         config: Option<&AppConfig>,
         cx: &App,
     ) -> (WindowBounds, Option<DisplayId>) {
-        let saved = self.geometry;
-        #[cfg(all(debug_assertions, feature = "hot-reload"))]
-        let saved = std::fs::read(HMR_WINDOW)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<Geometry>(&bytes).ok())
-            .filter(|g| g.width >= 780. && g.height >= 520.)
-            .or(saved);
-        let saved = saved.or_else(|| {
-            let c = config?;
-            if !paths::config_path()?.is_file() {
-                return None;
-            }
-            // В Tauri используются физические пиксели.
-            #[cfg(windows)]
-            let scale =
-                unsafe { windows_sys::Win32::UI::HiDpi::GetDpiForSystem() }.max(96) as f32 / 96.;
-            #[cfg(not(windows))]
-            let scale = 1.;
-            Some(Geometry {
-                x: c.x as f32 / scale,
-                y: c.y as f32 / scale,
-                width: c.width as f32 / scale,
-                height: c.height as f32 / scale,
-                maximized: c.maximized,
-            })
-        });
-        let Some(g) = saved else {
-            return (
-                WindowBounds::centered(None, size(px(1120.), px(760.)), cx),
-                None,
-            );
-        };
-        let mut origin = point(px(g.x), px(g.y));
-        let mut dimensions = size(px(g.width.max(780.)), px(g.height.max(520.)));
-        let displays = cx.displays();
-        let center = Bounds::new(origin, dimensions).center();
-        let display = displays
-            .iter()
-            .find(|d| d.bounds().contains(&center))
-            .or_else(|| {
-                displays
-                    .iter()
-                    .find(|d| d.bounds().contains(&point(px(g.x + 64.), px(g.y + 20.))))
-            })
-            .cloned();
-        let missing = display.is_none();
-        let display = display.or_else(|| cx.primary_display());
-        if let Some(display) = &display {
-            let work = display.visible_bounds();
-            dimensions = dimensions.min(&work.size);
-            if missing {
-                origin = work.center() - (dimensions / 2.).into();
-            } else {
-                origin.x = origin.x.clamp(work.left(), work.right() - dimensions.width);
-                origin.y = origin
-                    .y
-                    .clamp(work.top(), work.bottom() - dimensions.height);
-            }
-        }
-        let bounds = Bounds::new(origin, dimensions);
-        let bounds = if g.maximized {
-            WindowBounds::Maximized(bounds)
-        } else {
-            WindowBounds::Windowed(bounds)
-        };
-        (bounds, display.map(|d| d.id()))
-    }
-
-    #[cfg(not(all(debug_assertions, feature = "hot-reload")))]
-    fn observe(&mut self, w: &Window) -> bool {
-        capture_geometry(w).is_some_and(|g| self.geometry.replace(g) != Some(g))
+        geometry::bounds(self.geometry, config, cx)
     }
 
     fn merge(
@@ -255,20 +153,31 @@ impl State {
     }
 
     fn persist(&self, path: &std::path::Path, migration: Option<&AppConfig>) -> Result<(), String> {
-        let original = match std::fs::read(path) {
-            Ok(bytes) => Some(bytes),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(e) => return Err(e.to_string()),
-        };
-        let updated = self.merge(original.as_deref(), migration)?;
-        config::commit_profile(path, original.as_deref(), &updated)?;
-        if migration.is_some() && std::fs::read(path).map_err(|e| e.to_string())? != updated {
-            return Err("Could not verify migrated preferences".into());
+        // После конфликта заново читаем профиль и накладываем изменения на свежую версию.
+        let mut retries = if migration.is_some() { 0 } else { 2 };
+        loop {
+            let original = match std::fs::read(path) {
+                Ok(bytes) => Some(bytes),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => return Err(e.to_string()),
+            };
+            let updated = self.merge(original.as_deref(), migration)?;
+            match config::commit_profile(path, original.as_deref(), &updated) {
+                Err(e) if e == "gpui.catalogConflict" && retries > 0 => {
+                    retries -= 1;
+                    continue;
+                }
+                result => result?,
+            }
+            if migration.is_some() && std::fs::read(path).map_err(|e| e.to_string())? != updated {
+                return Err("Could not verify migrated preferences".into());
+            }
+            return Ok(());
         }
-        Ok(())
     }
 
     pub(super) fn flush(&mut self) {
+        self.save_failed = true;
         let Some(path) = paths::config_path() else {
             return;
         };
@@ -287,58 +196,69 @@ impl State {
 
 impl Client {
     pub fn observe_preferences(window: &mut Window, cx: &mut Context<Self>) {
-        #[cfg(all(debug_assertions, feature = "hot-reload"))]
-        {
-            // Считываем итоговые границы после обработки событий перемещения и DPI.
-            let mut pending = None;
-            cx.observe_window_bounds(window, move |_, window, cx| {
-                let task = cx.spawn_in(window, async move |_, cx| {
-                    cx.background_executor()
-                        .timer(Duration::from_millis(100))
-                        .await;
-                    let _ = cx.update(|window, _| save_hmr_window(window));
-                });
-                drop(pending.replace(task));
-            })
-            .detach();
-            cx.observe_window_activation(window, |_, w, _| {
-                if !w.is_window_active() {
-                    save_hmr_window(w);
-                }
-            })
-            .detach();
-        }
-        #[cfg(not(all(debug_assertions, feature = "hot-reload")))]
-        cx.observe_window_bounds(window, |this, w, cx| {
-            if !this.config_error && this.preferences.observe(w) {
-                this.schedule_save(cx);
+        let mut screen = None;
+        cx.observe_window_bounds(window, move |this, window, cx| {
+            if this.config_error {
+                return;
+            }
+            // Сохраняем последний допустимый размер и при немедленном сворачивании.
+            if let Some(g) = geometry::capture(window, cx, &mut screen) {
+                this.preferences.geometry = Some(g);
+            } else {
+                return;
+            }
+            // После серии WM_MOVE/WM_SIZE уточняем границы и DPI перед записью.
+            this.save_task = Some(cx.spawn_in(window, async move |view, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(150))
+                    .await;
+                let _ = view.update_in(cx, |this, w, cx| this.flush_window(w, cx));
+            }));
+        })
+        .detach();
+        cx.observe_window_activation(window, |this, w, cx| {
+            if !w.is_window_active() {
+                this.flush_window(w, cx);
             }
         })
         .detach();
         let view = cx.weak_entity();
         window.on_window_should_close(cx, move |w, cx| {
-            view.update(cx, |this, _| {
+            view.update(cx, |this, cx| {
                 if !this.settings_state.can_close() {
                     return false;
                 }
-                let pending = this.save_task.take().is_some();
-                #[cfg(not(all(debug_assertions, feature = "hot-reload")))]
-                let pending = this.preferences.observe(w) || pending;
-                #[cfg(all(debug_assertions, feature = "hot-reload"))]
-                save_hmr_window(w);
-                if pending && !this.config_error {
-                    this.preferences.flush();
-                }
+                this.flush_window(w, cx);
                 true
             })
             .unwrap_or(true)
         });
         cx.on_release(|this, _| {
-            if this.save_task.is_some() {
+            if this.save_task.is_some() || this.preferences.save_failed {
                 this.preferences.flush();
             }
         })
         .detach();
+    }
+
+    pub(super) fn flush_window(&mut self, w: &Window, cx: &App) {
+        if self.config_error {
+            return;
+        }
+        if let Some(g) = geometry::capture(w, cx, &mut None) {
+            self.preferences.geometry = Some(g);
+        }
+        let changed = self.config.gpui_geometry != self.preferences.geometry;
+        if changed {
+            self.config.gpui_geometry = self.preferences.geometry;
+            config::update_runtime_config(|current| {
+                current.gpui_geometry = self.config.gpui_geometry
+            });
+        }
+        let pending = self.save_task.take().is_some();
+        if changed || pending || self.preferences.save_failed {
+            self.preferences.flush();
+        }
     }
 
     pub fn save_preferences(&mut self, cx: &mut Context<Self>) {

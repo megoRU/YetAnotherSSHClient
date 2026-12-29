@@ -135,7 +135,7 @@ impl Terminal {
             return;
         };
         self.focus.focus(window, cx);
-        self.history_motion.wheel = ScrollMotion::default();
+        self.stop_wheel();
         let (position, side) = geometry.cell_at(
             event.position,
             self.term.grid().display_offset(),
@@ -254,6 +254,7 @@ impl Terminal {
             return;
         }
         // Programs using mouse reporting or alternate scrolling expect whole steps.
+        self.stop_wheel();
         self.scroll_remainder += delta / height;
         let lines = self.scroll_remainder.trunc().clamp(-1000., 1000.) as i32;
         self.scroll_remainder -= lines as f32;

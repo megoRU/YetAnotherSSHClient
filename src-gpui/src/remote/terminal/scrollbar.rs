@@ -1,10 +1,11 @@
 use super::*;
+use crate::wheel_motion::WheelMotion;
 use gpui_base::{Scrollbar, ScrollbarHandle, ScrollbarMode};
 use std::time::Instant;
 
 #[derive(Default)]
 pub(super) struct HistoryMotion {
-    pub(super) wheel: ScrollMotion,
+    wheel: WheelMotion,
     // Alacritty stores whole rows. Only the displayed fraction is pixel-snapped.
     fraction: Pixels,
     pub(super) shift: Pixels,
@@ -51,6 +52,10 @@ impl Terminal {
         (current, height * grid.history_size() as f32)
     }
 
+    pub(super) fn stop_wheel(&mut self) {
+        self.history_motion.wheel.clear();
+    }
+
     pub(super) fn scroll_history(
         &mut self,
         height: Pixels,
@@ -60,7 +65,7 @@ impl Terminal {
     ) {
         let (current, range) = self.history_position(height);
         if direct {
-            self.history_motion.wheel = ScrollMotion::default();
+            self.stop_wheel();
             self.set_history_position((current - delta).clamp(-range, px(0.)), height, window);
         } else {
             self.history_motion
@@ -99,10 +104,10 @@ impl Terminal {
             .wheel
             .advance(current, range, Instant::now());
         self.set_history_position(next, height, window);
-        if self.history_motion.wheel.active() {
-            window.request_animation_frame();
-        } else {
+        if !self.history_motion.wheel.active() {
             self.update_link_hover(Some(window.mouse_position()), cx);
+        } else {
+            window.request_animation_frame();
         }
     }
 
@@ -110,7 +115,7 @@ impl Terminal {
         if let Some(position) = self.pending_scrollbar_offset.take()
             && let Some(geometry) = self.geometry
         {
-            self.history_motion.wheel = ScrollMotion::default();
+            self.stop_wheel();
             self.set_history_position(position, geometry.cell.height, window);
             self.hovered_link = None;
         }

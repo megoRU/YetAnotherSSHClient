@@ -19,6 +19,9 @@ mod pty;
 mod scrollbar;
 
 const RIGHT_PADDING: Pixels = px(14.);
+const SSH_MIN_VERTICAL_PADDING: Pixels = px(16.);
+const SSH_TOP_PADDING: Pixels = px(10.);
+const SSH_BOTTOM_PADDING: Pixels = px(14.);
 const KEY_CONTEXT: &str = "YasshTerminal";
 
 pub(crate) fn init_terminal_keys(cx: &mut App) {
@@ -58,6 +61,34 @@ struct Geometry {
 }
 
 impl Geometry {
+    fn fit_ssh_rows(
+        bounds: &mut Bounds<Pixels>,
+        cell_height: Pixels,
+        scale: f32,
+        bottom_padding: Pixels,
+    ) -> u16 {
+        // Число целых строк зависит только от общего минимального запаса.
+        // Изменение желаемых отступов не должно выталкивать строку из PTY.
+        let origin = (bounds.top() * scale).round();
+        let height = (bounds.bottom() * scale).round() - origin;
+        let row = (cell_height * scale).round().max(px(1.));
+        let available = (height - (SSH_MIN_VERTICAL_PADDING * scale).round()).max(px(0.));
+        let rows = ((available / row).floor() as u16).max(1);
+        let used = (row * f32::from(rows)).min(height);
+        // Если места мало, сжимаем оба отступа пропорционально. Остаток
+        // меньше строки распределяем поровну между краями.
+        let free = height - used;
+        let target = SSH_TOP_PADDING + bottom_padding;
+        let top = if free < target * scale {
+            free * (SSH_TOP_PADDING / target)
+        } else {
+            SSH_TOP_PADDING * scale + (free - target * scale) / 2.
+        };
+        bounds.origin.y = (origin + top.round()) / scale;
+        bounds.size.height = used / scale;
+        rows
+    }
+
     fn new(
         mut bounds: Bounds<Pixels>,
         cell: Size<Pixels>,
@@ -67,13 +98,13 @@ impl Geometry {
     ) -> Self {
         let grid = GridSize {
             cols: ((bounds.size.width / cell.width).floor() as u16).max(2),
-            rows: ((bounds.size.height / cell.height).floor() as u16).max(1),
+            rows: match source {
+                Source::Ssh => {
+                    Self::fit_ssh_rows(&mut bounds, cell.height, scale, SSH_BOTTOM_PADDING)
+                }
+                Source::Local => ((bounds.size.height / cell.height).floor() as u16).max(1),
+            },
         };
-        if source == Source::Ssh {
-            // Сетка начинается у верхнего отступа. Маска прокрутки и полоса
-            // прокрутки охватывают только целые строки.
-            bounds.size.height = (cell.height * f32::from(grid.rows)).min(bounds.size.height);
-        }
         bounds.origin = bounds.origin.map(|axis| (axis * scale).round() / scale);
         Self {
             bounds,
@@ -496,8 +527,7 @@ impl Render for Terminal {
             .bg(rgb(theme.background))
             .pl(px(15.))
             .pr(RIGHT_PADDING)
-            .pt(px(if local { 10. } else { 8. }))
-            .pb(px(if local { 20. } else { 8. }))
+            .when(local, |d| d.pt(px(10.)).pb(px(20.)))
             .overflow_hidden()
             .when(link_tooltip.is_some(), |div| div.cursor_pointer())
             .track_focus(&self.focus)
@@ -561,5 +591,52 @@ impl Render for Terminal {
             )
             .children(scrollbar)
             .children(link_tooltip)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Geometry, SSH_BOTTOM_PADDING, SSH_TOP_PADDING};
+    use gpui::{Bounds, point, px, size};
+
+    #[test]
+    fn ssh_padding_does_not_remove_a_row_when_space_is_tight() {
+        for padding in [8., 9., 12., 14.] {
+            let mut bounds = Bounds::new(point(px(0.), px(40.)), size(px(800.), px(516.)));
+            let rows = Geometry::fit_ssh_rows(&mut bounds, px(20.), 1., px(padding));
+            assert_eq!(rows, 25);
+            assert_eq!(bounds.size.height, px(500.));
+            assert!(bounds.top() > px(40.) && bounds.top() <= px(40.) + SSH_TOP_PADDING);
+        }
+    }
+
+    #[test]
+    fn ssh_does_not_jump_when_crossing_the_target_padding() {
+        let target = px(500.) + SSH_TOP_PADDING + SSH_BOTTOM_PADDING;
+        for height in [target - px(1.), target, target + px(1.)] {
+            let mut bounds = Bounds::new(point(px(0.), px(0.)), size(px(800.), height));
+            let rows = Geometry::fit_ssh_rows(&mut bounds, px(20.), 1., SSH_BOTTOM_PADDING);
+            assert_eq!(rows, 25);
+            let tolerance = (height - target).abs();
+            assert!((bounds.top() - SSH_TOP_PADDING).abs() <= tolerance);
+            assert!((height - bounds.bottom() - SSH_BOTTOM_PADDING).abs() <= tolerance);
+        }
+    }
+
+    #[test]
+    fn ssh_shares_unused_height_between_both_edges_at_fractional_dpi() {
+        for scale in [1., 1.25, 1.5, 1.75] {
+            for height in 490..540 {
+                let mut bounds =
+                    Bounds::new(point(px(0.), px(40.)), size(px(800.), px(height as f32)));
+                let bottom = (bounds.bottom() * scale).round();
+                let rows = Geometry::fit_ssh_rows(&mut bounds, px(20.), scale, SSH_BOTTOM_PADDING);
+                let above = (bounds.top() * scale).round() - px(40.) * scale;
+                let below = bottom - (bounds.bottom() * scale).round();
+                assert!(above > px(0.) && below >= above);
+                assert!(below - above <= (SSH_BOTTOM_PADDING - SSH_TOP_PADDING) * scale + px(1.));
+                assert_eq!(bounds.size.height, px(20.) * f32::from(rows));
+            }
+        }
     }
 }

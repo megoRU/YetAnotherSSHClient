@@ -22,6 +22,7 @@ mod shell;
 mod transfer_sound;
 mod ui;
 mod updater;
+mod wheel_motion;
 
 use gpui::{prelude::*, *};
 use gpui_component::{
@@ -92,7 +93,7 @@ fn main() {
                     window_bounds: Some(bounds),
                     app_id: Some("com.yash.client".into()),
                     display_id,
-                    window_min_size: Some(size(px(780.), px(520.))),
+                    window_min_size: Some(preferences::MIN_SIZE),
                     #[cfg(target_os = "macos")]
                     titlebar: Some(TitlebarOptions {
                         // GPUI takes the top inset of the 14 pt AppKit buttons.
@@ -109,8 +110,6 @@ fn main() {
                     ..gpui_component::TitleBar::window_options()
                 },
                 move |window, cx| {
-                    #[cfg(all(debug_assertions, feature = "hot-reload"))]
-                    hmr::init(cx, &handle, window.window_handle());
                     #[cfg(all(windows, debug_assertions, feature = "hot-reload"))]
                     hmr::set_window_icon(window);
                     window.set_window_title(concat!(
@@ -257,6 +256,8 @@ impl Client {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        #[cfg(all(debug_assertions, feature = "hot-reload"))]
+        hmr::init(cx, &runtime, window.window_handle(), cx.weak_entity());
         Self::observe_preferences(window, cx);
         #[cfg(target_os = "linux")]
         cx.observe_button_layout_changed(window, |_, _, cx| cx.notify())

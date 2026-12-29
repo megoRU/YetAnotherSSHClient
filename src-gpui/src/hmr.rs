@@ -80,12 +80,20 @@ enum Event {
     Patch(JumpTable),
 }
 
-pub(super) fn init(cx: &App, runtime: &Handle, window: AnyWindowHandle) {
+pub(super) fn init(
+    cx: &App,
+    runtime: &Handle,
+    window: AnyWindowHandle,
+    view: gpui::WeakEntity<crate::Client>,
+) {
     let save_window = move |cx: &mut App| {
-        let _ = window.update(cx, |_, w, _| crate::preferences::save_hmr_window(w));
+        let _ = window.update(cx, |_, w, cx| {
+            let _ = view.update(cx, |this, cx| this.flush_window(w, cx));
+        });
     };
+    let save_on_quit = save_window.clone();
     cx.on_app_quit(move |cx| {
-        save_window(cx);
+        save_on_quit(cx);
         std::future::ready(())
     })
     .detach();
