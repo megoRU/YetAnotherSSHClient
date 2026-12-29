@@ -476,6 +476,7 @@
     ("sftp.open", "Open"),
     ("sftp.openWith", "Open with..."),
     ("sftp.regularFileOnly", "Only regular files can be opened in an editor."),
+    ("sftp.incompleteDownload", "Only part of “{path}” was received. Try downloading it again."),
     ("sftp.directoryChanged", "The expected folder is no longer at “{path}”. Refresh the file list."),
     ("sftp.openWithSelectedApplication", "Selected application: {app}"),
     ("sftp.fileAssociationUnavailableTitle", "File association is unavailable"),

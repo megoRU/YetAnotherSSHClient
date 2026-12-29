@@ -467,6 +467,7 @@
     ("sftp.open", "Открыть"),
     ("sftp.openWith", "Открыть при помощи..."),
     ("sftp.regularFileOnly", "В редакторе можно открыть только обычный файл."),
+    ("sftp.incompleteDownload", "Получена только часть файла «{path}». Повторите скачивание."),
     ("sftp.directoryChanged", "По пути «{path}» больше нет ожидаемой папки. Обновите список файлов."),
     ("sftp.openWithSelectedApplication", "Выбрана программа: {app}"),
     ("sftp.fileAssociationUnavailableTitle", "Связь с программой недоступна"),

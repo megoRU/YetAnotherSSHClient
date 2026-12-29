@@ -23,8 +23,8 @@ fn ed25519_key() -> PrivateKey {
 ///
 /// 1024 бит — достаточно, чтобы проверить разбор DER, и достаточно быстро,
 /// чтобы не замедлять прогон тестов.
-fn rsa_key() -> rsa::RsaPrivateKey {
-    rsa::RsaPrivateKey::new(&mut rand::rng(), 1024).expect("генерация RSA-ключа")
+fn rsa_key() -> rsa::PrivateKey {
+    rsa::PrivateKey::new(&mut rand::rng(), 1024).expect("генерация RSA-ключа")
 }
 
 // ── Минимальный writer DER ───────────────────────────────────────────────────
@@ -104,7 +104,7 @@ fn pkcs8_ec_der() -> Vec<u8> {
 }
 
 /// `PrivateKeyInfo` (PKCS#8) с RSA-ключом: внутри — `RSAPrivateKey` (PKCS#1).
-fn pkcs8_rsa_der(key: &rsa::RsaPrivateKey) -> Vec<u8> {
+fn pkcs8_rsa_der(key: &rsa::PrivateKey) -> Vec<u8> {
     let pkcs1 = pkcs1_der(key);
     der_sequence(&[
         der_integer(&[0x00]),
@@ -117,12 +117,12 @@ fn pkcs8_rsa_der(key: &rsa::RsaPrivateKey) -> Vec<u8> {
 }
 
 /// `RSAPrivateKey` (PKCS#1) в виде PEM.
-fn pem_rsa_pkcs1(key: &rsa::RsaPrivateKey) -> String {
+fn pem_rsa_pkcs1(key: &rsa::PrivateKey) -> String {
     pem("RSA PRIVATE KEY", &pkcs1_der(key))
 }
 
 /// DER `RSAPrivateKey` (PKCS#1).
-fn pkcs1_der(key: &rsa::RsaPrivateKey) -> Vec<u8> {
+fn pkcs1_der(key: &rsa::PrivateKey) -> Vec<u8> {
     use rsa::pkcs1::EncodeRsaPrivateKey;
 
     key.to_pkcs1_der().expect("PKCS#1").as_bytes().to_vec()
@@ -308,7 +308,7 @@ fn pkcs8_и_pkcs1_дают_один_ключ() {
 fn компоненты_rsa_читаются_верно() {
     let der = pkcs1_der(&rsa_key());
     let numbers = read_pkcs1_numbers(&der).expect("разбор компонентов");
-    let bytes = |value: &russh::keys::ssh_key::Mpint| value.as_positive_bytes().expect("положительное").to_vec();
+    let bytes = |value: &russh::keys::ssh_key::Mpint| value.as_bytes().to_vec();
 
     // version, n, e, d, p, q, dp, dq, qinv — по RFC 8017.
     let rebuilt = der_sequence(&[

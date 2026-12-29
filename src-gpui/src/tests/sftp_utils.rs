@@ -44,6 +44,8 @@ fn строит_временный_путь() {
     assert_eq!(temp_remote_path("/srv/data/file.txt", "t1"), "/srv/data/.file.txt.uploading-t1");
     assert_eq!(temp_remote_path("/file.txt", "t2"), "/.file.txt.uploading-t2");
     assert_eq!(temp_remote_path("/", "t3"), "/.uploading-t3");
+    assert_eq!(temp_remote_path("file.txt", "t4"), ".file.txt.uploading-t4");
+    assert_eq!(temp_remote_path("папка//файл", "t5"), "папка/.файл.uploading-t5");
 }
 
 #[test]
@@ -84,16 +86,24 @@ fn временный_путь_уникален_для_каждой_переда
     assert!(first.ends_with(".uploading-t1"));
 }
 
-/// «Нет такого файла» приходит в разных форматах — все должны считаться
-/// одним и тем же состоянием, иначе удаление падает на первом же файле.
 #[test]
 fn распознаёт_отсутствие_файла() {
-    for text in ["No such file or directory", "ENOENT: no such file", "Status error: 2", "code: 2"] {
-        assert!(is_no_such_file(text), "не распознано: {text}");
-    }
-    for text in ["Permission denied", "Status error: 3", "connection reset", ""] {
-        assert!(!is_no_such_file(text), "лишняя ошибка принята за ENOENT: {text}");
-    }
+    let status = |status_code, message: &str| Error::Status(russh_sftp::protocol::Status {
+        id: 1,
+        status_code,
+        error_message: message.to_owned(),
+        language_tag: String::new(),
+    });
+    assert!(is_no_such_file(&status(StatusCode::NoSuchFile, "")));
+    assert!(!is_no_such_file(&status(StatusCode::PermissionDenied, "code: 20")));
+    assert!(!is_no_such_file(&status(StatusCode::Failure, "No such file")));
+    assert!(!is_no_such_file(&Error::IO("ENOENT".into())));
+}
+
+#[test]
+fn не_подменяет_невалидные_байты_имени() {
+    assert_eq!(remote_utf8("файл".into()).unwrap(), "файл");
+    assert!(remote_utf8(vec![0xff].into()).is_err());
 }
 
 /// Тип файла определяется по битам `st_mode`, а не по младшим девяти.

@@ -315,12 +315,12 @@ impl Handler for TestHandler {
         }
     }
 
-    async fn auth_publickey(&mut self, user: &str, key: &russh::keys::ssh_key::PublicKey) -> Result<Auth, Self::Error> {
+    async fn auth_publickey(&mut self, user: &str, key: russh::server::VerifiedPublicKey<'_>) -> Result<Auth, Self::Error> {
         self.record(|state| {
             state.users.push(user.to_owned());
             state
                 .public_keys
-                .push(key.fingerprint(russh::keys::ssh_key::HashAlg::Sha256).to_string());
+                .push(key.public_key.fingerprint(russh::keys::ssh_key::HashAlg::Sha256).to_string());
         });
         if self.options.accept_publickey {
             Ok(Auth::Accept)

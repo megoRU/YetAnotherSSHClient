@@ -114,21 +114,6 @@ pub(super) fn permission_mode(value: &str) -> Option<u32> {
     u32::from_str_radix(value, 8).ok()
 }
 
-struct DownloadTemp {
-    path: PathBuf,
-    directory: bool,
-}
-
-impl Drop for DownloadTemp {
-    fn drop(&mut self) {
-        if self.directory {
-            let _ = std::fs::remove_dir_all(&self.path);
-        } else {
-            let _ = std::fs::remove_file(&self.path);
-        }
-    }
-}
-
 impl Client {
     pub(super) fn drop_external_files(
         &mut self,
@@ -866,62 +851,43 @@ async fn download_item(
         Ok(())
     };
     check_destination()?;
-    let parent = file.path.parent().unwrap_or_else(|| Path::new("."));
-    let temporary_path = parent.join(format!(".yassh-{}.part", context.transfer_id));
-    if file.directory {
-        let metadata = sftp
-            .symlink_metadata(file.remote.clone())
-            .await
-            .map_err(|error| error.to_string())?;
-        if !utils::is_dir(&metadata) {
-            return Err(yassh_gpui::i18n::t(
-                "sftp.directoryChanged",
-                &[("path", &file.remote)],
-            ));
-        }
-        context.aggregate = Some(AggregateState::new(
-            &file.remote,
-            utils::remote_folder_size(sftp, &file.remote, 0).await,
-        ));
-    }
     if !context.active() {
         return Ok(false);
     }
-    if file.directory {
-        std::fs::create_dir(&temporary_path).map_err(|error| error.to_string())?;
-    } else {
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temporary_path)
-            .map_err(|error| error.to_string())?;
+    if !file.directory {
+        let result = transfer::get_file(context, sftp, &file.remote, &file.path, file.overwrite).await;
+        return match result {
+            Ok(_) => Ok(true),
+            Err(_) if !context.active() => Ok(false),
+            Err(error) => Err(error),
+        };
     }
-    let temporary = DownloadTemp {
-        path: temporary_path,
-        directory: file.directory,
-    };
-    if file.directory {
-        let result =
-            transfer::download_recursive(context, sftp, &file.remote, &temporary.path).await;
-        if !context.active() {
-            return Ok(false);
-        }
-        if result?.cancelled == Some(true) {
-            return Ok(false);
-        }
-    } else {
-        let path_on_disk = temporary
-            .path
-            .to_str()
-            .ok_or("errors.invalidRemoteFilename")?;
-        let result = transfer::get_file(context, sftp, &file.remote, path_on_disk).await;
-        if !context.active() {
-            return Ok(false);
-        }
-        result?;
+    let metadata = sftp
+        .symlink_metadata(file.remote.clone())
+        .await
+        .map_err(|error| error.to_string())?;
+    if !utils::is_dir(&metadata) {
+        return Err(yassh_gpui::i18n::t(
+            "sftp.directoryChanged",
+            &[("path", &file.remote)],
+        ));
+    }
+    context.aggregate = Some(AggregateState::new(
+        &file.remote,
+        utils::remote_folder_size(sftp, &file.remote, 0).await,
+    ));
+    if !context.active() {
+        return Ok(false);
+    }
+    let parent = file.path.parent().unwrap_or_else(|| Path::new("."));
+    let temporary = tempfile::tempdir_in(parent).map_err(|error| error.to_string())?;
+    let contents = temporary.path().join("download");
+    let result = transfer::download_recursive(context, sftp, &file.remote, &contents).await;
+    if !context.active() || result?.cancelled == Some(true) {
+        return Ok(false);
     }
     check_destination()?;
-    std::fs::rename(&temporary.path, file.path).map_err(|error| error.to_string())?;
+    std::fs::rename(contents, file.path).map_err(|error| error.to_string())?;
     Ok(true)
 }
 
@@ -938,7 +904,7 @@ async fn remote_path_exists(
 ) -> Result<bool, String> {
     match sftp.symlink_metadata(path.to_owned()).await {
         Ok(_) => Ok(true),
-        Err(error) if utils::is_no_such_file(&error.to_string()) => Ok(false),
+        Err(error) if utils::is_no_such_file(&error) => Ok(false),
         Err(error) => Err(error.to_string()),
     }
 }

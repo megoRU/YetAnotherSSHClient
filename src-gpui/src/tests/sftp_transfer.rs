@@ -1,6 +1,27 @@
 use super::*;
 use std::io::Write as _;
 
+#[test]
+fn скачивание_заменяет_файл_только_при_успехе_и_разрешении() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("file");
+    std::fs::write(&target, b"old").unwrap();
+    let stage = || {
+        let mut file = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
+        file.write_all(b"new").unwrap();
+        file.into_temp_path()
+    };
+    for (overwrite, active) in [(true, false), (false, true)] {
+        let temp = stage();
+        let path = temp.to_path_buf();
+        assert!(commit_download(temp, &target, overwrite, active).is_err());
+        assert_eq!(std::fs::read(&target).unwrap(), b"old");
+        assert!(!path.exists());
+    }
+    commit_download(stage(), &target, true, true).unwrap();
+    assert_eq!(std::fs::read(&target).unwrap(), b"new");
+}
+
 /// Направление передачи едет в UI и в ключ прогресса как есть.
 #[test]
 fn направление_передачи_строкой() {

@@ -603,7 +603,7 @@ async fn download_tree(
                 .await
                 .map_err(|error| error.to_string())?
             {
-                let name = entry.file_name();
+                let name = utils::remote_utf8(entry.file_name())?;
                 if name == "." || name == ".." {
                     continue;
                 }
@@ -623,7 +623,7 @@ async fn download_tree(
                     .await
                     .map_err(|error| error.to_string())?;
             }
-            bytes += transfer::get_file(context, sftp, &remote, &local.to_string_lossy()).await?;
+            bytes += transfer::get_file(context, sftp, &remote, &local, true).await?;
             count += 1;
         } else {
             return Err(failure(

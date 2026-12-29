@@ -489,7 +489,7 @@ fn read_pkcs1_numbers(der: &[u8]) -> Option<[Mpint; 8]> {
     let mut numbers: Vec<Mpint> = Vec::with_capacity(8);
     for _ in 0..8 {
         let element = der_next(cursor)?;
-        numbers.push(Mpint::from_positive_bytes(&der_positive_integer(&element)?));
+        numbers.push(Mpint::from_bytes(&der_positive_integer(&element)?).ok()?);
         cursor = element.rest;
     }
     numbers.try_into().ok()

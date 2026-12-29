@@ -212,7 +212,7 @@ impl DragSource {
                             .await
                             .map_err(|error| error.to_string())?
                         {
-                            let name = child.file_name();
+                            let name = utils::remote_utf8(child.file_name())?;
                             if matches!(name.as_str(), "." | "..") {
                                 continue;
                             }

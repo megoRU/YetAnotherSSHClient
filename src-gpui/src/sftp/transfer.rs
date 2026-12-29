@@ -224,48 +224,57 @@ fn is_local_link_rejection(error: &std::io::Error) -> bool {
     error.kind() == std::io::ErrorKind::InvalidInput
 }
 
-/// Скачивание одного файла с сервера.
+/// Публикуем файл только после полного скачивания. При отмене или ошибке
+/// исходный файл остаётся на месте и в интерфейсе, и в MCP.
 pub async fn get_file(
     context: &TransferContext,
     sftp: &SftpSession,
     remote_path: &str,
-    local_path: &str,
+    local_path: &Path,
+    overwrite: bool,
 ) -> Result<u64, String> {
     let metadata = sftp
         .metadata(remote_path.to_owned())
         .await
         .map_err(|err| err.to_string())?;
     let total = metadata.size.unwrap_or(0);
-    download_contents(context, sftp, remote_path, local_path, total, false).await
+    let parent = local_path.parent().ok_or("errors.invalidRemoteFilename")?;
+    let (file, temporary) = tempfile::NamedTempFile::new_in(parent)
+        .map_err(|err| err.to_string())?
+        .into_parts();
+    let file = tokio::fs::File::from_std(file);
+    let transferred = download_contents(context, sftp, remote_path, file, total).await?;
+    commit_download(temporary, local_path, overwrite, context.active())?;
+    Ok(transferred)
+}
+
+fn commit_download(
+    temporary: tempfile::TempPath,
+    local_path: &Path,
+    overwrite: bool,
+    active: bool,
+) -> Result<(), String> {
+    if !active {
+        return Err("Transfer cancelled".to_owned());
+    }
+    if overwrite {
+        temporary.persist(local_path).map_err(|err| err.error.to_string())
+    } else {
+        temporary.persist_noclobber(local_path).map_err(|err| local_creation_error(err.error))
+    }
 }
 
 async fn download_contents(
     context: &TransferContext,
     sftp: &SftpSession,
     remote_path: &str,
-    local_path: &str,
+    mut local: tokio::fs::File,
     total: u64,
-    create_new: bool,
 ) -> Result<u64, String> {
     let mut remote = sftp
         .open(remote_path.to_owned())
         .await
         .map_err(|err| err.to_string())?;
-    let mut local = if create_new {
-        // В новой папке Foo и foo могут оказаться одним локальным файлом.
-        tokio::fs::File::create_new(local_path)
-            .await
-            .map_err(local_creation_error)?
-    } else {
-        if let Some(parent) = Path::new(local_path).parent() {
-            tokio::fs::create_dir_all(parent)
-                .await
-                .map_err(|err| err.to_string())?;
-        }
-        tokio::fs::File::create(local_path)
-            .await
-            .map_err(|err| err.to_string())?
-    };
 
     let mut transferred = 0u64;
     let mut buffer = vec![0u8; CHUNK];
@@ -273,8 +282,6 @@ async fn download_contents(
 
     loop {
         if !context.active() {
-            // Частичный файл оставляем: как и в Electron-версии, отмена не
-            // удаляет уже скачанное (удаление делает вызывающий код).
             return Err("Transfer cancelled".to_owned());
         }
         let read = remote.read(&mut buffer).await.map_err(|err| err.to_string())?;
@@ -286,6 +293,10 @@ async fn download_contents(
         context.report(&mut reporter, remote_path, transferred, total, 0).await;
     }
 
+    // Если сервер не сообщил размер, total равен нулю. Растущие файлы допустимы.
+    if transferred < total {
+        return Err(crate::i18n::t("sftp.incompleteDownload", &[("path", remote_path)]));
+    }
     local.flush().await.map_err(|err| err.to_string())?;
     local.sync_all().await.map_err(|err| err.to_string())?;
     drop(local);
@@ -363,7 +374,7 @@ pub async fn upload_recursive(
 
     let existing_target = match sftp.metadata(normalized_remote.clone()).await {
         Ok(_) => true,
-        Err(err) if utils::is_no_such_file(&err.to_string()) => false,
+        Err(err) if utils::is_no_such_file(&err) => false,
         Err(err) => return Err(err.to_string()),
     };
     let upload_path = if existing_target {
@@ -407,7 +418,7 @@ fn local_creation_error(error: std::io::Error) -> String {
     }
 }
 
-/// Рекурсивное скачивание во временную папку, созданную вызывающим кодом.
+/// Рекурсивное скачивание в новую папку внутри временного каталога.
 pub async fn download_recursive(
     context: &TransferContext,
     sftp: &SftpSession,
@@ -436,16 +447,12 @@ async fn download_entry(
         ));
     }
 
+    if root && !utils::is_dir(&metadata) {
+        return Err(crate::i18n::t("sftp.directoryChanged", &[("path", &normalized_remote)]));
+    }
+
     if utils::is_dir(&metadata) {
-        if root {
-            tokio::fs::create_dir_all(local)
-                .await
-                .map_err(local_creation_error)?;
-        } else {
-            tokio::fs::create_dir(local)
-                .await
-                .map_err(local_creation_error)?;
-        }
+        tokio::fs::create_dir(local).await.map_err(local_creation_error)?;
 
         let entries = sftp
             .read_dir(normalized_remote.clone())
@@ -454,9 +461,8 @@ async fn download_entry(
         // Как при подсчёте размера и перетаскивании, не обходим вложенные ссылки.
         let mut names: Vec<String> = entries
             .filter(|entry| !utils::is_symlink(&entry.metadata()))
-            .map(|entry| entry.file_name())
-            .filter(|name| name != "." && name != "..")
-            .collect();
+            .map(|entry| utils::remote_utf8(entry.file_name()))
+            .collect::<Result<_, _>>()?;
         names.sort();
         for name in &names {
             utils::validate_local_filename(name)?;
@@ -517,7 +523,9 @@ async fn download_entry(
         .ok_or("errors.invalidRemoteFilename")?
         .to_owned();
     let total = metadata.size.unwrap_or(0);
-    match download_contents(context, sftp, &normalized_remote, &local_path, total, true).await {
+    // В новой папке Foo и foo могут оказаться одним локальным файлом.
+    let file = tokio::fs::File::create_new(local).await.map_err(local_creation_error)?;
+    match download_contents(context, sftp, &normalized_remote, file, total).await {
         Ok(size) => Ok(TransferOutcome {
             remote_path: normalized_remote,
             local_path: Some(local_path),
@@ -608,9 +616,9 @@ pub async fn download_and_watch(
     let dir = builder.tempdir().map_err(|err| err.to_string())?;
     let local_path = dir.path().join(filename);
 
-    let path = local_path.to_str().ok_or("errors.invalidRemoteFilename")?;
     let total = metadata.size.unwrap_or(0);
-    download_contents(context, sftp, remote_path, path, total, true).await?;
+    let file = tokio::fs::File::create_new(&local_path).await.map_err(local_creation_error)?;
+    download_contents(context, sftp, remote_path, file, total).await?;
 
     let changed = Arc::new(AtomicBool::new(false));
     Ok(WatchedFile {

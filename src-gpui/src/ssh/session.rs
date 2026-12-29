@@ -109,13 +109,12 @@ pub async fn connect(config: &SshConfig, session_auth: &SessionAuth) -> Result<C
     if config.s3.is_some() {
         return Err(SshError::Localized(crate::i18n::t("s3.sshOnly", &[])));
     }
-    let client_config = Arc::new(client::Config {
-        inactivity_timeout: Some(Duration::from_secs(60)),
-        keepalive_interval: Some(KEEPALIVE_INTERVAL),
-        keepalive_max: KEEPALIVE_MAX,
-        nodelay: true,
-        ..client::Config::default()
-    });
+    let mut client_config = client::Config::default();
+    client_config.inactivity_timeout = Some(Duration::from_secs(60));
+    client_config.keepalive_interval = Some(KEEPALIVE_INTERVAL);
+    client_config.keepalive_max = KEEPALIVE_MAX;
+    client_config.nodelay = true;
+    let client_config = Arc::new(client_config);
 
     // Отпечаток, сохранённый для этого сервера: при совпадении ключ принимается
     // молча, при расхождении — только после явного подтверждения пользователя.

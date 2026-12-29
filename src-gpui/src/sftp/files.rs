@@ -92,7 +92,7 @@ async fn read_entries(
     let mut result = Vec::new();
     let mut links = Vec::new();
     for entry in entries {
-        let filename = entry.file_name();
+        let Ok(filename) = entry.file_name().into_string() else { continue };
         if !utils::valid_remote_filename(&filename) {
             continue;
         }
@@ -139,7 +139,7 @@ fn longname(filename: &str, metadata: &russh_sftp::client::fs::Metadata) -> Stri
 }
 
 pub async fn realpath(sftp: &SftpSession, path: &str) -> Result<String, String> {
-    sftp.canonicalize(path.to_owned()).await.map_err(|err| err.to_string())
+    utils::remote_utf8(sftp.canonicalize(path).await.map_err(|err| err.to_string())?)
 }
 
 pub async fn mkdir(sftp: &SftpSession, path: &str) -> Result<(), String> {
@@ -250,11 +250,11 @@ async fn collect_tree(sftp: &SftpSession, root: &str) -> Result<TreeLevels, Stri
         };
 
         for entry in entries {
-            let filename = entry.file_name();
+            let filename = utils::remote_utf8(entry.file_name())?;
             if !utils::valid_remote_filename(&filename) {
                 return Err(i18n::t("errors.invalidRemoteFilename", &[]));
             }
-            let path = entry.path();
+            let path = utils::remote_utf8(entry.path())?;
             let is_dir = utils::is_dir(&entry.metadata());
             if is_dir {
                 directories.push(path.clone());

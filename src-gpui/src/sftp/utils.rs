@@ -8,7 +8,8 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use russh_sftp::client::SftpSession;
+use russh_sftp::client::{SftpSession, error::Error};
+use russh_sftp::protocol::{SftpString, StatusCode};
 
 use crate::logger;
 
@@ -47,12 +48,17 @@ pub async fn ensure_remote_directory(sftp: &SftpSession, path: &str) -> Result<b
     match sftp.metadata(normalized.clone()).await {
         Ok(metadata) if is_dir(&metadata) => Ok(false),
         Ok(_) => Err(format!("Remote path is not a directory: {normalized}")),
-        Err(err) if is_no_such_file(&err.to_string()) => {
+        Err(err) if is_no_such_file(&err) => {
             sftp.create_dir(normalized).await.map_err(|err| err.to_string())?;
             Ok(true)
         }
         Err(err) => Err(err.to_string()),
     }
+}
+
+/// Подстановка символа замены может направить операцию на другой файл.
+pub fn remote_utf8(value: SftpString) -> Result<String, String> {
+    value.into_string().map_err(|_| crate::i18n::t("errors.invalidRemoteFilename", &[]))
 }
 
 /// Один компонент удалённого POSIX-пути, без перехода к родителю.
@@ -96,25 +102,17 @@ pub fn validate_local_filename(name: &str) -> Result<&str, String> {
 /// сервера → `/.uploading-<transferId>`.
 pub fn temp_remote_path(remote_path: &str, transfer_id: &str) -> String {
     let normalized = normalize_remote_path(remote_path);
-    let mut parts: Vec<&str> = normalized.split('/').filter(|part| !part.is_empty()).collect();
-    if parts.is_empty() {
-        return normalize_remote_path(&format!("/.uploading-{transfer_id}"));
+    if normalized == "/" {
+        return format!("/.uploading-{transfer_id}");
     }
-    let filename = parts.pop().expect("checked non-empty");
-    let parent = if parts.is_empty() {
-        String::new()
-    } else {
-        format!("/{}", parts.join("/"))
-    };
-    normalize_remote_path(&format!("{parent}/.{filename}.uploading-{transfer_id}"))
+    let split = normalized.rfind('/').map_or(0, |index| index + 1);
+    let (parent, filename) = normalized.split_at(split);
+    format!("{parent}.{filename}.uploading-{transfer_id}")
 }
 
-/// Ошибка «нет такого файла» в разных форматах (код SFTP, errno, текст).
-pub fn is_no_such_file(error: &str) -> bool {
-    error.contains("No such file")
-        || error.contains("ENOENT")
-        || error.contains("Status error: 2")
-        || error.contains("code: 2")
+/// Текст сообщения произволен, статус передаётся отдельно.
+pub fn is_no_such_file(error: &Error) -> bool {
+    matches!(error, Error::Status(status) if status.status_code == StatusCode::NoSuchFile)
 }
 
 /// Рекурсивное удаление, ошибки пробрасываются.
@@ -123,45 +121,33 @@ pub async fn remove_remote_path_strict(sftp: &SftpSession, remote_path: &str) ->
 
     let metadata = match sftp.symlink_metadata(normalized.clone()).await {
         Ok(metadata) => metadata,
-        Err(err) => {
-            let text = err.to_string();
-            if is_no_such_file(&text) {
-                return Ok(());
-            }
-            return Err(text);
-        }
+        Err(err) if is_no_such_file(&err) => return Ok(()),
+        Err(err) => return Err(err.to_string()),
     };
 
     if is_dir(&metadata) {
         let entries = match sftp.read_dir(normalized.clone()).await {
             Ok(entries) => entries,
-            Err(err) => {
-                let text = err.to_string();
-                if is_no_such_file(&text) {
-                    return Ok(());
-                }
-                return Err(text);
-            }
+            Err(err) if is_no_such_file(&err) => return Ok(()),
+            Err(err) => return Err(err.to_string()),
         };
         for entry in entries {
-            let filename = entry.file_name();
+            let filename = remote_utf8(entry.file_name())?;
             if !valid_remote_filename(&filename) {
                 return Err(crate::i18n::t("errors.invalidRemoteFilename", &[]));
             }
             let item_path = normalize_remote_path(&format!("{normalized}/{filename}"));
             Box::pin(remove_remote_path_strict(sftp, &item_path)).await?;
         }
-        if let Err(err) = sftp.remove_dir(normalized).await {
-            let text = err.to_string();
-            if !is_no_such_file(&text) {
-                return Err(text);
-            }
+        if let Err(err) = sftp.remove_dir(normalized).await
+            && !is_no_such_file(&err)
+        {
+            return Err(err.to_string());
         }
-    } else if let Err(err) = sftp.remove_file(normalized).await {
-        let text = err.to_string();
-        if !is_no_such_file(&text) {
-            return Err(text);
-        }
+    } else if let Err(err) = sftp.remove_file(normalized).await
+        && !is_no_such_file(&err)
+    {
+        return Err(err.to_string());
     }
 
     Ok(())
@@ -191,7 +177,7 @@ pub fn is_symlink(metadata: &russh_sftp::client::fs::Metadata) -> bool {
 async fn merge_and_remove_remote_dir(sftp: &SftpSession, source_dir: &str, dest_dir: &str) -> Result<(), String> {
     let entries = sftp.read_dir(source_dir.to_owned()).await.map_err(|err| err.to_string())?;
     for entry in entries {
-        let filename = entry.file_name();
+        let filename = remote_utf8(entry.file_name())?;
         if !valid_remote_filename(&filename) {
             return Err(crate::i18n::t("errors.invalidRemoteFilename", &[]));
         }
@@ -413,7 +399,7 @@ pub async fn remote_folder_size(sftp: &SftpSession, remote_path: &str, depth: us
 
     let mut total = 0u64;
     for entry in entries {
-        let filename = entry.file_name();
+        let Ok(filename) = entry.file_name().into_string() else { continue };
         if !valid_remote_filename(&filename) {
             continue;
         }
@@ -422,7 +408,9 @@ pub async fn remote_folder_size(sftp: &SftpSession, remote_path: &str, depth: us
             continue;
         }
         if is_dir(&metadata) {
-            let size = Box::pin(remote_folder_size(sftp, &entry.path(), depth + 1)).await;
+            let path = entry.path();
+            let Ok(path) = path.to_str() else { continue };
+            let size = Box::pin(remote_folder_size(sftp, path, depth + 1)).await;
             total = total.saturating_add(size);
         } else {
             total = total.saturating_add(metadata.size.unwrap_or(0));
