@@ -129,8 +129,6 @@ fn main() {
             .detach_and_log_err(cx);
             cx.activate(true);
         });
-    #[cfg(windows)]
-    yassh_gpui::mcp::stdio::notify_app_exit();
     runtime.block_on(async {
         let _ = tokio::time::timeout(std::time::Duration::from_secs(2), backend.shutdown()).await;
     });

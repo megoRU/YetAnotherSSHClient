@@ -28,6 +28,17 @@ Var InstallLock
 Var ParentHandle
 Var Ready
 Var Backup
+Var McpStopEvent
+
+; Match src-gpui/src/mcp/stdio/windows.rs. Keep the manual-reset event
+; signalled until the old executable is gone, including for new bridges.
+!macro StopMcpBridges
+  System::Call 'kernel32::CreateEventW(p 0, i 1, i 0, w "Local\com.yash.client.mcp.install") p.r0'
+  StrCpy $McpStopEvent $0
+  ${If} $McpStopEvent != 0
+    System::Call 'kernel32::SetEvent(p $McpStopEvent)'
+  ${EndIf}
+!macroend
 
 !define BACKUP_SLOTS 32
 !macro CleanupBackups
@@ -113,6 +124,7 @@ replace:
   ${Next}
   Goto failed
 backup_ready:
+  !insertmacro StopMcpBridges
   StrCpy $3 100
 retry:
   System::Call 'kernel32::ReplaceFileW(w "$INSTDIR\${APP}", w "$INSTDIR\yassh.new.exe", w "$Backup", i 0, p 0, p 0) i.r0'
@@ -123,6 +135,10 @@ retry:
   IntOp $3 $3 - 1
   IntCmp $3 0 failed failed retry
 installed:
+  ${If} $McpStopEvent != ""
+  ${AndIf} $McpStopEvent != 0
+    System::Call 'kernel32::CloseHandle(p $McpStopEvent)'
+  ${EndIf}
   ClearErrors
   WriteUninstaller "$INSTDIR\uninstall.new.exe"
   IfErrors rollback
@@ -212,7 +228,16 @@ Section "Uninstall"
   ${If} $0 == ""
     SetRegView 32
   ${EndIf}
-  Delete "$INSTDIR\${APP}"
+  !insertmacro StopMcpBridges
+  ; A bridge may still be unwinding its runtime after the signal.
+  ${For} $3 1 40
+    ClearErrors
+    Delete "$INSTDIR\${APP}"
+    ${IfNot} ${Errors}
+      ${ExitFor}
+    ${EndIf}
+    Sleep 100
+  ${Next}
   !insertmacro CleanupBackups
   Delete "$INSTDIR\uninstall.exe"
   Delete "$SMPROGRAMS\YASSH Client.lnk"

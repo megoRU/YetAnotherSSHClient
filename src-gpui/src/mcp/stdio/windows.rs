@@ -1,25 +1,16 @@
-//! Агенты запускают отдельные процессы «yassh-client mcp» даже до старта GUI.
-//! Ручной сброс позволяет разбудить все мосты текущего профиля одним событием.
-//! После закрытия последнего дескриптора Windows удаляет событие.
+//! NSIS будит все мосты установленного клиента перед заменой или удалением exe.
+//! Имя события должно совпадать с StopMcpBridges в installer/windows.nsi.
 
-use std::hash::{DefaultHasher, Hash, Hasher};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::ptr;
 
 use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
-use windows_sys::Win32::System::Threading::{
-    CreateEventW, SetEvent, WaitForSingleObject, INFINITE,
-};
+use windows_sys::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
 
-fn exit_event() -> std::io::Result<OwnedHandle> {
-    let mut profile = DefaultHasher::new();
-    crate::paths::config_path().hash(&mut profile);
-    let name: Vec<u16> = format!(
-        "Local\\com.yash.client.mcp.exit.{:016x}\0",
-        profile.finish()
-    )
-    .encode_utf16()
-    .collect();
+fn install_event() -> std::io::Result<OwnedHandle> {
+    let name: Vec<u16> = "Local\\com.yash.client.mcp.install\0"
+        .encode_utf16()
+        .collect();
     // SAFETY: имя заканчивается нулём, дескриптор не наследуется дочерними процессами.
     let event = unsafe { CreateEventW(ptr::null(), 1, 0, name.as_ptr()) };
     if event.is_null() {
@@ -29,21 +20,11 @@ fn exit_event() -> std::io::Result<OwnedHandle> {
     Ok(unsafe { OwnedHandle::from_raw_handle(event) })
 }
 
-pub fn notify_app_exit() {
-    let result = exit_event().and_then(|event| {
-        // SAFETY: event жив до завершения вызова.
-        if unsafe { SetEvent(event.as_raw_handle()) } == 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        Ok(())
-    });
-    if let Err(error) = result {
-        crate::logger::warn("MCP", &format!("Failed to notify stdio bridges: {error}"));
-    }
-}
-
-pub(super) async fn wait_for_app_exit() {
-    if let Ok(event) = exit_event() {
+pub(super) async fn wait_for_install() {
+    // Установка не затрагивает мосты из каталога разработки.
+    if std::env::current_exe().is_ok_and(|exe| exe.with_file_name("uninstall.exe").is_file())
+        && let Ok(event) = install_event()
+    {
         let result = tokio::task::spawn_blocking(move || {
             // SAFETY: поток владеет дескриптором до конца ожидания.
             unsafe { WaitForSingleObject(event.as_raw_handle(), INFINITE) }

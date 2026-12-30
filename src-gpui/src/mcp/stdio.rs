@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::Mutex;
 use tokio::task::JoinSet;
-use tokio::time::{Instant, sleep};
+use tokio::time::{sleep, timeout};
 
 use super::{error_response, initialize_result, protocol_version, success_response, tools_list};
 use crate::config::AppConfig;
@@ -19,10 +19,10 @@ use crate::config::AppConfig;
 #[cfg(windows)]
 #[path = "stdio/windows.rs"]
 mod windows;
-#[cfg(windows)]
-pub use windows::notify_app_exit;
 
 const SESSION_HEADER: &str = "mcp-session-id";
+const CONNECT_TIMEOUT: Duration = Duration::from_millis(750);
+const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(2);
 const START_TIMEOUT: Duration = Duration::from_secs(20);
 const SERVER_UNAVAILABLE: &str =
     "Could not connect to YASSH Client. Open the app and check the MCP settings.";
@@ -92,9 +92,40 @@ impl Bridge {
         if let Some(session) = session {
             request = request.header(SESSION_HEADER, session);
         } else {
-            request = request.timeout(Duration::from_secs(2));
+            request = request.timeout(INITIALIZE_TIMEOUT);
         }
         request.send().await
+    }
+
+    async fn initialize_session(&self, settings: &Settings) -> Result<Response, &'static str> {
+        // Повторять по таймауту можно только initialize. У tools/call к этому
+        // моменту уже могли произойти изменения на удалённом сервере.
+        timeout(INITIALIZE_TIMEOUT + START_TIMEOUT, async {
+            let mut launched = false;
+            loop {
+                match self.post(settings, None, &self.initialize).await {
+                    Ok(response) => return Ok(response),
+                    Err(error) if error.is_connect() || error.is_timeout() => {}
+                    Err(error) => {
+                        eprintln!("MCP initialize failed: {}", error.without_url());
+                        return Err(SERVER_UNAVAILABLE);
+                    }
+                }
+                if !launched {
+                    launch_app().map_err(|error| {
+                        eprintln!("MCP could not start YASSH Client: {error}");
+                        SERVER_UNAVAILABLE
+                    })?;
+                    launched = true;
+                }
+                sleep(Duration::from_millis(250)).await;
+            }
+        })
+        .await
+        .map_err(|_| {
+            eprintln!("MCP timed out waiting for YASSH Client to start");
+            SERVER_UNAVAILABLE
+        })?
     }
 
     async fn session(
@@ -110,28 +141,23 @@ impl Bridge {
             return Ok(session.to_owned());
         }
         *cached = None;
-        let mut result = self.post(settings, None, &self.initialize).await;
-        if result.as_ref().is_err_and(reqwest::Error::is_connect) {
-            launch_app().map_err(|_| SERVER_UNAVAILABLE)?;
-            let deadline = Instant::now() + START_TIMEOUT;
-            while result.as_ref().is_err_and(reqwest::Error::is_connect)
-                && Instant::now() < deadline
-            {
-                sleep(Duration::from_millis(250)).await;
-                result = self.post(settings, None, &self.initialize).await;
-            }
-        }
-        let response = result.map_err(|_| SERVER_UNAVAILABLE)?;
+        let response = self.initialize_session(settings).await?;
         let session = response
             .headers()
             .get(SESSION_HEADER)
             .and_then(|value| value.to_str().ok())
             .filter(|_| response.status() == StatusCode::OK)
-            .ok_or(SERVER_UNAVAILABLE)?
+            .ok_or_else(|| {
+                eprintln!(
+                    "MCP initialize returned no usable session (HTTP {})",
+                    response.status()
+                );
+                SERVER_UNAVAILABLE
+            })?
             .to_owned();
         let initialized = json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });
-        let response = tokio::time::timeout(
-            Duration::from_secs(2),
+        let response = timeout(
+            INITIALIZE_TIMEOUT,
             self.post(settings, Some(&session), &initialized),
         )
         .await
@@ -205,12 +231,12 @@ fn run_bridge(load_config: Option<LoadConfig>) {
         .build()
         .expect("failed to start MCP runtime");
     runtime.block_on(async {
-        // GPUI supplies a config loader too. Its bridges must release the
-        // executable on GUI exit even if the agent keeps stdin open.
+        // Обычное закрытие окна не должно разрывать stdio открытых чатов.
+        // Установщику Windows нужно освободить exe даже при открытом stdin.
         #[cfg(windows)]
         tokio::select! {
             biased;
-            _ = windows::wait_for_app_exit() => {}
+            _ = windows::wait_for_install() => {}
             _ = serve(load_config) => {}
         }
         #[cfg(not(windows))]
@@ -225,7 +251,7 @@ async fn serve(load_config: Option<LoadConfig>) {
     let Ok(client) = Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(2))
+        .connect_timeout(CONNECT_TIMEOUT)
         .build()
     else {
         return;
