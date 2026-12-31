@@ -8,8 +8,7 @@ pub(crate) struct LocalTab {
 
 impl Client {
     pub(crate) fn open_local_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let tab = self.next_tab;
-        self.next_tab += 1;
+        let tab = self.allocate_tab();
         let client = cx.entity().downgrade();
         let history = self.config.terminal_scrollback;
         let terminal = cx.new(|cx| Terminal::new(client, Source::Local, history, cx));

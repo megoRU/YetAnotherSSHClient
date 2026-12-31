@@ -40,8 +40,7 @@ impl Client {
         }) {
             self.page = Page::Remote(tab);
         } else {
-            let tab = self.next_tab;
-            self.next_tab += 1;
+            let tab = self.allocate_tab();
             self.mcp_tabs.insert(
                 tab,
                 McpTab {

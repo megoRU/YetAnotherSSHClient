@@ -115,6 +115,8 @@
     ("window.restore", "Восстановить"),
     ("window.close", "Закрыть окно"),
     ("tabs.home", "Главная"),
+    ("tabs.scrollLeft", "Прокрутить вкладки влево"),
+    ("tabs.scrollRight", "Прокрутить вкладки вправо"),
     ("tabs.connection", "Подключение"),
     ("tabs.settings", "Настройки"),
     ("tabs.about", "О программе"),

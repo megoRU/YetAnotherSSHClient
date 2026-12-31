@@ -159,8 +159,7 @@ impl Client {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let tab = self.next_tab;
-        self.next_tab += 1;
+        let tab = self.allocate_tab();
         let form = self.new_s3_tab(tab, original, w, cx);
         self.s3_tabs.insert(tab, form);
         self.page = Page::Remote(tab);

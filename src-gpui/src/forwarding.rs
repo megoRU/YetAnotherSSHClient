@@ -179,8 +179,7 @@ impl Client {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let tab = self.next_tab;
-        self.next_tab += 1;
+        let tab = self.allocate_tab();
         let address = |cx: &mut Context<Self>, w: &mut Window| {
             cx.new(|cx| {
                 InputState::new(w, cx)

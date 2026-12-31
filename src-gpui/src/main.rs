@@ -169,6 +169,9 @@ struct Client {
     mcp_tabs: std::collections::BTreeMap<usize, mcp_tab::McpTab>,
     local_tabs: std::collections::BTreeMap<usize, remote::LocalTab>,
     next_tab: usize,
+    tab_order: Vec<usize>,
+    tab_drag: Option<shell::TabDrag>,
+    tab_strip: shell::TabStrip,
     home_state: home::HomeState,
     settings_page: usize,
     settings_state: settings::SettingsState,
@@ -326,6 +329,9 @@ impl Client {
             mcp_tabs: Default::default(),
             local_tabs: Default::default(),
             next_tab: 0,
+            tab_order: Vec::new(),
+            tab_drag: None,
+            tab_strip: Default::default(),
             home_state: Default::default(),
             settings_page,
             settings_state: settings::SettingsState::new(window, cx),
@@ -511,6 +517,7 @@ impl Render for Client {
 impl Client {
     #[cfg_attr(all(debug_assertions, feature = "hot-reload"), inline(never))]
     fn render_content(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        self.reveal_selected_tab(window);
         self.update_ssh_monitor(cx);
         self.services.backend.host.connected_servers(
             self.remotes

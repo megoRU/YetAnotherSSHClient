@@ -115,6 +115,8 @@
     ("window.restore", "Restore"),
     ("window.close", "Close window"),
     ("tabs.home", "Home"),
+    ("tabs.scrollLeft", "Scroll tabs left"),
+    ("tabs.scrollRight", "Scroll tabs right"),
     ("tabs.connection", "Connection"),
     ("tabs.settings", "Settings"),
     ("tabs.about", "About"),

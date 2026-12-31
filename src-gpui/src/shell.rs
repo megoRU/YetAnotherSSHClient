@@ -5,9 +5,203 @@ use std::{cell::Cell, rc::Rc};
 pub(super) const TITLE_BAR_HEIGHT: Pixels = px(52.);
 pub(super) const CONTROL_SIZE: Pixels = px(36.);
 pub(super) const CONTROL_RADIUS: Pixels = px(9.);
+const ARROW_WIDTH: Pixels = px(24.);
+const BAR_GAP: Pixels = px(8.);
+
+#[derive(Default)]
+pub(super) struct TabStrip {
+    scroll: ScrollHandle,
+    overflow: Rc<Cell<bool>>,
+    hovered: bool,
+    selection: Option<(usize, Pixels, bool)>,
+}
+
+fn wheel_hint(color: u32) -> impl IntoElement {
+    use std::{f32::consts::TAU, time::Duration};
+
+    let wheel = div().w(px(12.)).h(px(20.)).with_animation(
+        "tabs-wheel",
+        Animation::new(Duration::from_millis(2200)).repeat(),
+        move |wheel, phase| {
+            let turn = 0.85 * (phase * TAU).cos();
+            wheel.child(
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, (), window, _| {
+                        let tint = Hsla::from(rgb(color));
+                        let center = bounds.center();
+                        window.paint_quad(fill(bounds, tint.opacity(0.18)).corner_radii(px(5.)));
+                        // Project the ridges on the visible half of a rotating cylinder.
+                        for i in 0..14 {
+                            let angle = i as f32 * TAU / 14. + turn;
+                            let depth = angle.cos();
+                            if depth <= 0. {
+                                continue;
+                            }
+                            let width = px(6. + 2. * depth);
+                            let height = px(1.7 * depth);
+                            let origin =
+                                center + point(-width / 2., px(8.5 * angle.sin()) - height / 2.);
+                            let ridge = Bounds::new(origin, size(width, height));
+                            window.paint_quad(
+                                fill(ridge, tint.opacity(0.85 * depth)).corner_radii(height / 2.),
+                            );
+                        }
+                    },
+                )
+                .size_full(),
+            )
+        },
+    );
+    column()
+        .items_center()
+        .text_color(rgb(color))
+        .child(icon("chevron-up", 12.).opacity(0.65))
+        .child(wheel)
+        .child(icon("chevron-down", 12.).opacity(0.65))
+        .with_animation(
+            "tabs-wheel-appear",
+            Animation::new(Duration::from_millis(220)),
+            |hint, t| hint.opacity(t * t * (3. - 2. * t)),
+        )
+}
+
+pub(super) struct TabDrag {
+    tab: usize,
+    start_x: Pixels,
+    start_index: usize,
+    // Use the original slots so different tab widths cannot cause repeated swaps.
+    slots: Vec<Bounds<Pixels>>,
+    moving: bool,
+}
 
 impl Client {
-    pub fn title_bar(&self, window: &Window, cx: &Context<Self>) -> Div {
+    pub(super) fn reveal_selected_tab(&mut self, window: &Window) {
+        let Page::Remote(tab) = self.page else {
+            self.tab_strip.selection = None;
+            return;
+        };
+        let strip = &mut self.tab_strip;
+        let key = (tab, window.viewport_size().width, strip.overflow.get());
+        if strip.selection != Some(key)
+            && let Some(index) = self.tab_order.iter().position(|&id| id == tab)
+        {
+            strip.selection = Some(key);
+            strip.scroll.scroll_to_item(index);
+        }
+    }
+
+    fn tab_arrow(&self, right: bool, p: &ui::Palette, cx: &Context<Self>) -> Stateful<Div> {
+        let scroll = &self.tab_strip.scroll;
+        let (icon_name, label, enabled) = if right {
+            (
+                "chevron-right",
+                "tabs.scrollRight",
+                scroll.offset().x + scroll.max_offset().x > px(0.5),
+            )
+        } else {
+            (
+                "chevron-left",
+                "tabs.scrollLeft",
+                scroll.offset().x < px(-0.5),
+            )
+        };
+        let hover = p.hover;
+        let accent = p.accent;
+        center()
+            .id(label)
+            .role(Role::Button)
+            .aria_label(self.t(label))
+            .w(ARROW_WIDTH)
+            .h(CONTROL_SIZE)
+            .rounded(CONTROL_RADIUS)
+            .text_color(rgb(p.text))
+            .when(!enabled, |d| d.opacity(0.3))
+            .when(enabled, |d| {
+                d.focusable()
+                    .tab_stop(true)
+                    .focus_visible(move |d| d.border_2().border_color(rgb(accent)))
+                    .cursor_pointer()
+                    .hover(move |d| d.bg(rgb(hover)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let scroll = &this.tab_strip.scroll;
+                        let step = (scroll.bounds().size.width * 0.8).max(px(104.));
+                        let x = scroll.offset().x + if right { -step } else { step };
+                        scroll.set_offset(point(x.clamp(-scroll.max_offset().x, px(0.)), px(0.)));
+                        cx.notify();
+                    }))
+            })
+            .child(icon(icon_name, 18.))
+    }
+
+    pub(super) fn allocate_tab(&mut self) -> usize {
+        self.tab_drag = None;
+        let tab = self.next_tab;
+        self.next_tab += 1;
+        self.tab_order.push(tab);
+        tab
+    }
+
+    pub(super) fn remove_tab_from_order(&mut self, tab: usize) -> Page {
+        self.tab_drag = None;
+        let Some(index) = self.tab_order.iter().position(|&id| id == tab) else {
+            return Page::Home;
+        };
+        self.tab_order.remove(index);
+        self.tab_order
+            .get(index.saturating_sub(1))
+            .copied()
+            .map_or(Page::Home, Page::Remote)
+    }
+
+    fn drag_tab(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(drag) = &mut self.tab_drag else {
+            return;
+        };
+        if event.pressed_button != Some(MouseButton::Left) {
+            self.tab_drag = None;
+            cx.notify();
+            return;
+        }
+        let dx = event.position.x - drag.start_x;
+        if !drag.moving {
+            if dx.abs() < px(4.) {
+                return;
+            }
+            drag.moving = true;
+            cx.notify();
+        }
+        let source = drag.slots[drag.start_index];
+        let to = if dx > px(0.) {
+            drag.start_index
+                + drag.slots[drag.start_index + 1..]
+                    .iter()
+                    .take_while(|slot| slot.center().x <= source.right() + dx)
+                    .count()
+        } else {
+            drag.start_index
+                - drag.slots[..drag.start_index]
+                    .iter()
+                    .rev()
+                    .take_while(|slot| slot.center().x >= source.left() + dx)
+                    .count()
+        };
+        if let Some(from) = self.tab_order.iter().position(|&id| id == drag.tab)
+            && from != to
+        {
+            self.tab_order.remove(from);
+            self.tab_order.insert(to, drag.tab);
+            cx.notify();
+        }
+    }
+
+    fn end_tab_drag(&mut self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.tab_drag.take().is_some_and(|drag| drag.moving) {
+            cx.notify();
+        }
+    }
+
+    pub fn title_bar(&self, window: &Window, cx: &Context<Self>) -> Stateful<Div> {
         let p = if matches!(self.page, Page::Remote(tab) if self.local_tabs.contains_key(&tab)
             || self.remotes.get(&tab).is_some_and(Remote::is_ssh_tab))
         {
@@ -27,6 +221,7 @@ impl Client {
             cx.button_layout()
                 .unwrap_or_else(WindowButtonLayout::linux_default)
         });
+        let overflow = !welcome && !self.tab_order.is_empty() && self.tab_strip.overflow.get();
         let mut bar = row()
             .h(TITLE_BAR_HEIGHT)
             .flex_none()
@@ -35,7 +230,7 @@ impl Client {
             } else {
                 16.
             }))
-            .gap(px(8.))
+            .gap(BAR_GAP)
             .text_color(rgb(text))
             .bg(rgb(p.background).blend(rgb(surface).alpha(0.4)));
         #[cfg(target_os = "linux")]
@@ -44,36 +239,61 @@ impl Client {
         }
         let mut tab_count = 0;
         if !welcome {
-            let mut titles: Vec<_> = self
-                .remotes
-                .iter()
-                .map(|(&tab, remote)| (tab, remote.title(self, cx)))
-                .chain(
-                    self.forwards
-                        .iter()
-                        .map(|(&tab, forward)| (tab, forward.title(self))),
-                )
-                .chain(
-                    self.s3_tabs
-                        .iter()
-                        .map(|(&tab, s3)| (tab, s3.title(self, cx))),
-                )
-                .chain(self.mcp_tabs.iter().map(|(&tab, mcp)| (tab, mcp.title())))
-                .chain(
-                    self.local_tabs
-                        .keys()
-                        .map(|&tab| (tab, self.t("localTerminal.tabTitle"))),
-                )
-                .collect();
-            titles.sort_unstable_by_key(|(tab, _)| *tab);
-            tab_count = titles.len();
+            tab_count = self.tab_order.len();
+            let font_size = self.small_font(1.);
+            let accent = p.accent;
+            let scroll = self.tab_strip.scroll.clone();
+            let visible = self.tab_strip.overflow.clone();
+            let previous_offset = scroll.offset().x;
+            let previous_max = scroll.max_offset().x;
             let mut tabs = row()
+                .h(TITLE_BAR_HEIGHT)
+                .on_children_prepainted(move |_, window, _| {
+                    // Account for both arrow buttons and their gaps when the window grows.
+                    let reserved = if overflow {
+                        (ARROW_WIDTH + BAR_GAP) * 2.
+                    } else {
+                        px(0.)
+                    };
+                    let max = scroll.max_offset().x;
+                    let show = if overflow {
+                        max > reserved
+                    } else {
+                        max > px(1.)
+                    };
+                    visible.set(show);
+                    if show != overflow
+                        || max != previous_max
+                        || scroll.offset().x != previous_offset
+                    {
+                        window.on_next_frame(|window, _| window.refresh());
+                    }
+                })
                 .id("tabs")
+                .track_scroll(&self.tab_strip.scroll)
                 .role(Role::TabList)
                 .min_w_0()
                 .gap(px(8.))
-                .overflow_x_scroll();
-            for (tab, title) in titles {
+                .overflow_x_scroll()
+                .on_mouse_move(cx.listener(Self::drag_tab))
+                .on_mouse_up(MouseButton::Left, cx.listener(Self::end_tab_drag))
+                .on_mouse_up_out(MouseButton::Left, cx.listener(Self::end_tab_drag));
+            for (index, &tab) in self.tab_order.iter().enumerate() {
+                let title = if let Some(remote) = self.remotes.get(&tab) {
+                    remote.title(self, cx)
+                } else if let Some(forward) = self.forwards.get(&tab) {
+                    forward.title(self)
+                } else if let Some(s3) = self.s3_tabs.get(&tab) {
+                    s3.title(self, cx)
+                } else if let Some(mcp) = self.mcp_tabs.get(&tab) {
+                    mcp.title()
+                } else {
+                    self.t("localTerminal.tabTitle")
+                };
+                let moving = self
+                    .tab_drag
+                    .as_ref()
+                    .is_some_and(|d| d.tab == tab && d.moving);
                 let active = self.page == Page::Remote(tab);
                 let colored = active && self.config.active_tab_color_enabled;
                 let close_label = self.t("settings.closeTab").replace("{name}", &title);
@@ -85,17 +305,38 @@ impl Client {
                         .aria_label(title.clone())
                         .focusable()
                         .tab_stop(true)
+                        .border_2()
+                        .border_color(rgba(0))
                         .focus_visible(|d| {
-                            d.border_2()
-                                .border_color(rgb(if colored { 0xffffff } else { text }))
+                            d.border_color(rgb(if colored { 0xffffff } else { text }))
                         })
                         .h(CONTROL_SIZE)
                         .max_w(px(500.))
                         .min_w(px(104.))
                         .gap(px(8.))
-                        .px(px(12.))
+                        .pl(px(10.))
+                        .pr(px(6.))
                         .rounded(CONTROL_RADIUS)
-                        .text_size(px(self.small_font(1.)))
+                        .text_size(px(font_size))
+                        .when(moving, |d| d.border_color(rgb(accent)))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, event: &MouseDownEvent, _, _| {
+                                let scroll = &this.tab_strip.scroll;
+                                let slots: Vec<_> = (0..this.tab_order.len())
+                                    .filter_map(|i| scroll.bounds_for_item(i))
+                                    .collect();
+                                if slots.len() > 1 && slots.len() == this.tab_order.len() {
+                                    this.tab_drag = Some(TabDrag {
+                                        tab,
+                                        start_x: event.position.x,
+                                        start_index: index,
+                                        slots,
+                                        moving: false,
+                                    });
+                                }
+                            }),
+                        )
                         .cursor_pointer()
                         .text_color(rgb(if active { text } else { muted }))
                         .when(self.config.always_show_hover_on_inactive_tabs, |d| {
@@ -107,7 +348,11 @@ impl Client {
                             d.hover(move |d| d.bg(rgb(hover)).text_color(rgb(text)))
                         })
                         .on_click(cx.listener(move |this, _, w, cx| {
+                            if this.tab_drag.as_ref().is_some_and(|drag| drag.moving) {
+                                return;
+                            }
                             this.page = Page::Remote(tab);
+                            this.tab_strip.scroll.scroll_to_item(index);
                             this.focus_remote_tab(tab, w, cx);
                             cx.notify();
                         }))
@@ -131,7 +376,7 @@ impl Client {
                                 )
                             },
                         )
-                        .child(div().min_w_0().truncate().child(title))
+                        .child(div().flex_grow(1.).min_w_0().truncate().child(title))
                         .child(
                             center()
                                 .id(("close", tab))
@@ -151,6 +396,7 @@ impl Client {
                                 .opacity(0.6)
                                 .hover(|d| d.opacity(1.).bg(rgba(0xffffff20)))
                                 .child(icon("x", 16.))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     cx.stop_propagation();
                                     let active = this.page == Page::Remote(tab);
@@ -163,7 +409,31 @@ impl Client {
                 );
             }
             if tab_count > 0 {
-                bar = bar.child(ui::title_logo()).child(tabs.ml(px(8.)));
+                let add = center()
+                    .id("new-tab")
+                    .role(Role::Button)
+                    .aria_label(self.t("tabs.home"))
+                    .focusable()
+                    .tab_stop(true)
+                    .focus_visible(move |d| d.border_2().border_color(rgb(text)))
+                    .cursor_pointer()
+                    .size(CONTROL_SIZE)
+                    .rounded(CONTROL_RADIUS)
+                    .text_color(rgb(muted))
+                    .hover(move |d| d.bg(rgb(hover)).text_color(rgb(text)))
+                    .child(icon("tab-plus", 28.))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.page = Page::Home;
+                        cx.notify();
+                    }));
+                bar = bar
+                    .child(ui::title_logo())
+                    .when(overflow, |d| {
+                        d.child(self.tab_arrow(false, p, cx).ml(px(8.)))
+                    })
+                    .child(tabs.when(!overflow, |d| d.ml(px(8.))))
+                    .when(overflow, |d| d.child(self.tab_arrow(true, p, cx)))
+                    .child(add);
             }
         }
         bar = bar.child(
@@ -173,6 +443,9 @@ impl Client {
                 .h_full()
                 .gap(px(8.))
                 .window_control_area(WindowControlArea::Drag)
+                .when(overflow && self.tab_strip.hovered, |d| {
+                    d.justify_center().child(wheel_hint(muted))
+                })
                 .when(tab_count == 0, |d| {
                     d.child(ui::title_logo())
                         .child(
@@ -233,7 +506,12 @@ impl Client {
         if !welcome {
             let label_size = self.small_font(1.);
             // Сначала оставляем место вкладкам, затем показываем подписи кнопок.
-            let tab_space = px(140.) * tab_count as f32;
+            let tab_space = px(140.) * tab_count as f32
+                + if tab_count > 0 {
+                    CONTROL_SIZE + px(8.)
+                } else {
+                    px(0.)
+                };
             let narrow = tab_count > 0 && window.viewport_size().width < px(860.);
             let update_font = label_size.clamp(12., if narrow { 13. } else { 16. });
             let update = if self.page == Page::Home {
@@ -381,7 +659,27 @@ impl Client {
             }
             bar = bar.child(controls);
         }
-        bar
+        bar.id("title-bar")
+            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                this.tab_strip.hovered = *hovered;
+                if this.tab_strip.overflow.get() {
+                    cx.notify();
+                }
+            }))
+            .when(overflow, |bar| {
+                bar.on_scroll(cx.listener(|this, event: &ScrollEvent, _, cx| {
+                    let scroll = &this.tab_strip.scroll;
+                    // GPUI already maps vertical wheel input to horizontal scrolling inside the list.
+                    if scroll.bounds().contains(&event.position) {
+                        return;
+                    }
+                    let delta = event.delta.pixel_delta(px(24.));
+                    let dx = if delta.x == px(0.) { delta.y } else { delta.x };
+                    let x = (scroll.offset().x + dx).clamp(-scroll.max_offset().x, px(0.));
+                    scroll.set_offset(point(x, px(0.)));
+                    cx.notify();
+                }))
+            })
     }
 
     #[cfg(target_os = "linux")]

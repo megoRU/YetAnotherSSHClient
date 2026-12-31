@@ -123,6 +123,7 @@ impl Client {
     }
 
     pub fn close_remote(&mut self, tab: usize, cx: &mut Context<Self>) {
+        let adjacent = self.remove_tab_from_order(tab);
         self.inactive_forms.remove(&tab);
         if self.local_tabs.remove(&tab).is_some()
             || self.mcp_tabs.remove(&tab).is_some()
@@ -130,7 +131,7 @@ impl Client {
             || self.close_forwarding(tab)
         {
             if self.page == Page::Remote(tab) {
-                self.page = self.adjacent_remote_tab(tab);
+                self.page = adjacent;
             }
             cx.notify();
             return;
@@ -147,7 +148,7 @@ impl Client {
             });
         }
         if self.page == Page::Remote(tab) {
-            self.page = if remote.files { Page::Home } else { self.adjacent_remote_tab(tab) };
+            self.page = if remote.files { Page::Home } else { adjacent };
         }
         cx.notify();
     }
@@ -174,8 +175,7 @@ impl Client {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let tab = self.next_tab;
-        self.next_tab += 1;
+        let tab = self.allocate_tab();
         let server = saved.clone().unwrap_or_default();
         let auto_connect = saved.is_some() && !server.user_name().is_empty();
         let secret = input(String::new(), true, window, cx);

@@ -188,24 +188,6 @@ impl Client {
         }
     }
 
-    fn tab_ids(&self) -> impl Iterator<Item = usize> + Clone + '_ {
-        self.remotes
-            .keys()
-            .chain(self.s3_tabs.keys())
-            .chain(self.forwards.keys())
-            .chain(self.mcp_tabs.keys())
-            .chain(self.local_tabs.keys())
-            .copied()
-    }
-
-    pub(super) fn adjacent_remote_tab(&self, closed: usize) -> Page {
-        self.tab_ids()
-            .filter(|&id| id < closed)
-            .max()
-            .or_else(|| self.tab_ids().min())
-            .map_or(Page::Home, Page::Remote)
-    }
-
     // У S3 и MCP может не быть фокуса внутри содержимого. Обрабатываем команды
     // на уровне своего окна до передачи клавиши редактору или терминалу.
     pub(crate) fn install_tab_shortcuts(window: &Window, cx: &mut Context<Self>) {
@@ -281,22 +263,19 @@ impl Client {
         cx: &mut Context<Self>,
     ) {
         let Page::Remote(tab) = self.page else { return };
-        let target = if previous {
-            self.tab_ids()
-                .filter(|&id| id < tab)
-                .max()
-                .or_else(|| self.tab_ids().max())
-        } else {
-            self.tab_ids()
-                .filter(|&id| id > tab)
-                .min()
-                .or_else(|| self.tab_ids().min())
+        let Some(index) = self.tab_order.iter().position(|&id| id == tab) else {
+            return;
         };
-        if let Some(tab) = target {
-            self.page = Page::Remote(tab);
-            self.focus_remote_tab(tab, window, cx);
-            cx.notify();
-        }
+        let count = self.tab_order.len();
+        let next = if previous {
+            (index + count - 1) % count
+        } else {
+            (index + 1) % count
+        };
+        let tab = self.tab_order[next];
+        self.page = Page::Remote(tab);
+        self.focus_remote_tab(tab, window, cx);
+        cx.notify();
     }
 }
 
