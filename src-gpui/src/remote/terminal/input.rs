@@ -20,21 +20,6 @@ impl Terminal {
             modifiers.control && modifiers.shift
         };
         let sequence = match key.as_str() {
-            "tab" if ctrl && !modifiers.alt => {
-                let _ = self.client.update(cx, |client, cx| {
-                    client.cycle_terminal_tabs(modifiers.shift, window, cx)
-                });
-                None
-            }
-            "w" if ctrl && !modifiers.shift && !modifiers.alt && !self.is_alternate() => {
-                let _ = self.client.update(cx, |client, cx| {
-                    client.close_remote(self.tab, cx);
-                    if let Page::Remote(tab) = client.page {
-                        client.focus_remote_tab(tab, window, cx);
-                    }
-                });
-                None
-            }
             "c" if copy_paste => {
                 self.copy(cx);
                 None

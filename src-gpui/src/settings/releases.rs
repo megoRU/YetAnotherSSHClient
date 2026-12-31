@@ -101,6 +101,10 @@ impl Client {
         .detach();
     }
 
+    fn can_install_update(&self) -> bool {
+        self.settings_state.can_close() && !self.config_error
+    }
+
     fn update_action(&mut self, cx: &mut Context<Self>) {
         use ReleaseCheck::*;
         let state = &self.settings_state.release_check;
@@ -110,7 +114,7 @@ impl Client {
         }
         let error = match state {
             Available => "gpui.downloadFailed",
-            Ready(_) if self.settings_state.can_close() && !self.config_error => {
+            Ready(_) if self.can_install_update() => {
                 "gpui.installFailed"
             }
             _ => return,
@@ -193,7 +197,7 @@ impl Client {
         cx.notify();
     }
 
-    pub(super) fn release_status(&self) -> String {
+    pub(crate) fn release_status(&self) -> String {
         use ReleaseCheck::*;
         match &self.settings_state.release_check {
             Idle | NoUpdate => self.t("settings.latestVersionInstalled"),
@@ -211,6 +215,98 @@ impl Client {
             Installing => self.t("settings.installingUpdate"),
             Failed(key) => format!("{}: {}", self.t("common.error"), self.t(key)),
         }
+    }
+
+    pub(crate) fn title_bar_update(
+        &self,
+        font_size: f32,
+        cx: &Context<Self>,
+    ) -> Option<Stateful<Div>> {
+        use ReleaseCheck::*;
+        let state = &self.settings_state.release_check;
+        let (label, glyph) = match state {
+            Available => (self.t("settings.updateAvailable"), Some("download")),
+            Downloading(progress) => {
+                let text = self.t("settings.updateDownloading");
+                let label = match *progress {
+                    Progress::Downloading(done, Some(total)) if total > 0 => {
+                        let percent = (done.saturating_mul(100) / total).min(100);
+                        format!("{percent}% {text}")
+                    }
+                    Progress::Downloading(..) => text,
+                    // Файл уже скачан. До проверки подписи установку не предлагаем.
+                    Progress::Verifying => format!("100% {text}"),
+                };
+                (label, None)
+            }
+            Ready(_) | Installing => (self.t("settings.updateInstall"), Some("refresh-cw")),
+            Idle | Pending | NoUpdate | Failed(_) => return None,
+        };
+        let install = matches!(state, Ready(_) | Installing);
+        let enabled = matches!(state, Available)
+            || (matches!(state, Ready(_)) && self.can_install_update());
+        let highlighted = enabled || matches!(state, Installing);
+        let p = self.ui.palette();
+        let name = match state {
+            Available => format!("{label} · {}", self.t("settings.downloadUpdate")),
+            Ready(_) => self.t("settings.restartAndInstall"),
+            Installing | Downloading(Progress::Verifying) => self.release_status(),
+            _ => label.clone(),
+        };
+        let mut control = center()
+            .id(if install {
+                "title-install"
+            } else {
+                "title-update"
+            })
+            .role(if glyph.is_some() && !matches!(state, Installing) {
+                Role::Button
+            } else {
+                Role::Status
+            })
+            .aria_label(name)
+            .h(shell::CONTROL_SIZE)
+            .rounded(shell::CONTROL_RADIUS)
+            .gap(px(8.))
+            .px(px(12.))
+            .text_size(px(font_size))
+            .font_weight(FontWeight::SEMIBOLD)
+            .bg(rgb(p.surface))
+            .text_color(rgb(p.text));
+        if let Some(glyph) = glyph {
+            control = control
+                .child(icon(glyph, 18.))
+                .when(highlighted, |d| {
+                    d.bg(rgb(ui::UPDATE_MINT))
+                        .text_color(rgb(0x101116))
+                        .hover(|d| d.bg(rgb(0x9af6db)))
+                })
+                .when(enabled, |d| {
+                    d.cursor_pointer()
+                        .focusable()
+                        .tab_stop(true)
+                        .focus_visible(|d| d.border_2().border_color(rgb(0x101116)))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            // Не выполнять установку по запоздалому нажатию на скачивание.
+                            let current = &this.settings_state.release_check;
+                            if matches!((install, current), (false, Available) | (true, Ready(_))) {
+                                this.update_action(cx);
+                            }
+                        }))
+                })
+                .when(!highlighted, |d| d.text_color(rgb(p.muted)));
+        } else if cx.reduce_motion() {
+            control =
+                control.child(icon("loader-circle", 18.).text_color(rgb(p.update_indicator())));
+        } else {
+            control = control.child(remote::connection_spinner(
+                "title-update-progress",
+                18.,
+                p.update_indicator(),
+                850,
+            ));
+        }
+        Some(control.child(label))
     }
 
     pub(super) fn release_check_view(&self, cx: &Context<Self>) -> Div {
@@ -242,7 +338,7 @@ impl Client {
             Ready(_) => (
                 self.t("settings.restartAndInstall"),
                 None,
-                self.settings_state.can_close() && !self.config_error,
+                self.can_install_update(),
             ),
             Installing => (self.t("settings.installingUpdate"), None, false),
         };
@@ -288,7 +384,7 @@ impl Client {
                 .mt(px(16.))
                 .p(px(20.))
                 .w_full()
-                .text_size(px(self.font() * 0.92))
+                .text_size(px((self.font() * 0.92).max(10.)))
                 .line_height(relative(1.6))
                 .when(notes.is_none(), |d| {
                     d.text_color(rgb(self.ui.palette().muted))

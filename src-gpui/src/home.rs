@@ -11,9 +11,6 @@ use std::time::Duration;
 
 #[derive(Default)]
 pub struct HomeState {
-    add_hovered: bool,
-    header_add_menu: Option<Bounds<Pixels>>,
-    header_add_close: Option<Task<()>>,
     pub collapsed: HashSet<usize>,
     pub notice: Option<&'static str>,
     dialog: Option<CategoryDialog>,
@@ -245,7 +242,6 @@ impl Client {
         let p = self.ui.palette();
         let (accent, hover) = (p.accent, p.hover);
         let narrow = width <= 900.;
-        let add_anchor = Rc::new(Cell::new(None));
         let mut layouts = self
             .surface()
             .flex()
@@ -263,6 +259,15 @@ impl Client {
             layouts = layouts.child(
                 center()
                     .id(size)
+                    .role(Role::Button)
+                    .focusable()
+                    .tab_stop(true)
+                    .focus_visible(|d| d.border_1().border_color(rgb(p.text)))
+                    .aria_label(self.t(match layout {
+                        Layout::Standard => "settings.serverCardSizeStandard",
+                        Layout::Medium => "settings.serverCardSizeMedium",
+                        Layout::Compact => "settings.serverCardSizeCompact",
+                    }))
                     .rounded(px(6.))
                     .w(px(32.))
                     .h(px(30.))
@@ -306,30 +311,23 @@ impl Client {
             })
             .child(
                 self.button("new-category", icon("folder-plus", 18.), false)
+                    .role(Role::Button)
+                    .aria_label(self.t("home.newCategory"))
+                    .focusable()
+                    .tab_stop(true)
+                    .focus_visible(|d| d.border_1().border_color(rgb(p.text)))
                     .when(narrow, |d| d.px(px(10.)))
                     .when(!narrow, |d| d.child(self.t("home.category")))
                     .on_click(cx.listener(|this, _, w, cx| this.edit_category(None, false, w, cx))),
             )
             .child(
                 self.button("new", icon("plus", 18.), true)
+                    .role(Role::Button)
+                    .focusable()
+                    .tab_stop(true)
+                    .focus_visible(|d| d.border_2().border_color(rgb(0xffffff)))
                     .child(self.t("home.addServer"))
-                    .on_prepaint({
-                        let anchor = add_anchor.clone();
-                        move |bounds, _, _| anchor.set(Some(bounds))
-                    })
-                    .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                        if *hovered {
-                            this.home_state.header_add_close = None;
-                            this.home_state.header_add_menu = add_anchor.get();
-                            cx.notify();
-                        } else {
-                            this.schedule_header_add_close(cx);
-                        }
-                    }))
-                    .on_click(cx.listener(|this, _, w, cx| {
-                        this.home_state.header_add_menu = None;
-                        this.open_remote(None, false, w, cx);
-                    })),
+                    .on_click(cx.listener(|this, _, w, cx| this.open_remote(None, false, w, cx))),
             )
             .when(width <= 680., |d| {
                 d.child(self.search_box(window, cx).w_full())
@@ -380,63 +378,37 @@ impl Client {
         layout
             .base()
             .id("add-card")
-            .relative()
-            .group("add")
             .border_dashed()
             .border_color(rgba(p.border))
             .text_color(rgb(p.muted))
             .hover(move |d| d.bg(rgb(hover)).border_color(rgb(accent)))
-            .when(layout != Layout::Compact || !self.home_state.add_hovered, |card| card.child(
+            .group("add")
+            .role(Role::Button)
+            .focusable()
+            .tab_stop(true)
+            .focus_visible(|d| d.border_2().border_color(rgb(p.text)))
+            .items_center()
+            .justify_center()
+            .gap(px(10.))
+            .child(
                 center()
                     .size(px(circle))
                     .rounded_full()
                     .bg(rgb(hover))
                     .group_hover("add", move |d| d.bg(rgb(surface)).text_color(rgb(accent)))
                     .child(icon("plus", plus)),
-            ))
+            )
             .child(
                 div()
-                    .when(layout == Layout::Compact && self.home_state.add_hovered, |d| d.max_w(relative(0.52)).truncate())
+                    .min_w_0()
+                    .truncate()
                     .font_weight(FontWeight::MEDIUM)
                     .text_size(px(self.font() * scale))
                     .child(self.t("home.addServer")),
             )
-            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                this.home_state.add_hovered = *hovered;
-                cx.notify();
-            }))
-            .when(self.home_state.add_hovered, |card| {
-                card.child(
-                    row()
-                        .id("add-s3")
-                        .absolute()
-                        .bottom(px(7.))
-                        .right(px(8.))
-                        .when(layout == Layout::Standard, |d| d.left(px(8.)).justify_center())
-                        .gap(px(7.))
-                        .px(px(11.))
-                        .py(px(5.))
-                        .rounded(px(7.))
-                        .bg(rgb(accent))
-                        .text_color(rgb(0xffffff))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_size(px(self.font() - 1.))
-                        .cursor_pointer()
-                        .hover(move |d| d.bg(Hsla::from(rgb(accent)).blend(rgba(0xffffff25).into())))
-                        .child(icon("box", 16.))
-                        .child(self.t("s3.add"))
-                        .on_click(cx.listener(|this, _, w, cx| {
-                            cx.stop_propagation();
-                            this.home_state.add_hovered = false;
-                            this.open_s3(None, true, w, cx);
-                        })),
-                )
-            })
-            .on_click(cx.listener(|this, _, w, cx| {
-                this.home_state.add_hovered = false;
-                this.open_remote(None, false, w, cx);
-            }))
+            .on_click(cx.listener(|this, _, w, cx| this.open_remote(None, false, w, cx)))
     }
+
     fn server_card_body(
         &self,
         server: &config::SshConfig,
@@ -479,12 +451,13 @@ impl Client {
                     .child(name),
             );
         let mut host = row()
+            .text_size(px(self.small_font(0.)))
             .gap(px(7.))
             .min_w_0()
             .text_color(rgb(muted))
             .font_family("JetBrains Mono");
         if compact {
-            host = host.pt(px(4.)).line_height(relative(1.)).opacity(0.7);
+            host = host.pt(px(4.)).line_height(relative(1.));
             if server.s3.is_some() {
                 host = host.child(div().flex_none().child("S3"));
             }
@@ -493,7 +466,7 @@ impl Client {
                 div()
                     .min_w_0()
                     .truncate()
-                    .text_size(px(self.font() - 3.))
+                    .text_size(px(self.small_font(3.)))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(muted))
                     .rounded(px(4.))
@@ -545,11 +518,11 @@ impl Client {
         let standard = layout == Layout::Standard;
         let client = cx.entity().downgrade();
         let menu = self
-            .icon_button(("options", index), "ellipsis", 20.)
+            .icon_button(("options", index), "ellipsis", 20., self.t("home.serverActions"))
             .size(px(if standard { 28. } else { 36. }))
             .when(standard, |d| d.mr(px(-4.)))
             .text_color(rgb(muted))
-            .opacity(0.)
+            .opacity(0.85)
             .group_hover("server", |d| d.opacity(1.))
             .hover(move |d| d.bg(rgb(hover)).text_color(rgb(text)))
             .on_click(cx.listener(move |this, e: &ClickEvent, _, cx| {
@@ -662,7 +635,7 @@ impl Client {
                         .rounded(px(12.))
                         .bg(rgb(p.hover))
                         .text_color(rgb(p.muted))
-                        .text_size(px((self.font() - 2.).max(8.)))
+                        .text_size(px(self.small_font(2.)))
                         .child(count.to_string()),
                 )
                 .child(div().flex_1().mx(px(8.)).h(px(1.)).bg(rgba(p.border)))
@@ -690,7 +663,8 @@ impl Client {
         if category.is_some() {
             for (id, deleting) in [("pencil", false), ("trash-2", true)] {
                 header = header.child(
-                    self.icon_button((id, i), id, 15.)
+                    self.icon_button((id, i), id, 16.,
+                        self.t(if deleting { "home.deleteCategory" } else { "home.renameCategory" }))
                         .size(px(30.))
                         .text_color(rgb(p.muted))
                         .hover(move |d| {
@@ -759,10 +733,10 @@ impl Client {
         let target = drag.as_ref().and_then(|drag| drag.target.get());
         let height = px(match layout {
             Layout::Standard => {
-                208.0_f32.max(190. + 1.2 * self.font() + 1.5 * (self.font() - 3.))
+                208.0_f32.max(190. + 1.2 * self.font() + 1.5 * self.small_font(3.))
             }
             Layout::Medium => {
-                116.0_f32.max(62. + 2.7 * self.font() + 1.5 * (self.font() - 3.))
+                116.0_f32.max(62. + 2.7 * self.font() + 1.5 * self.small_font(3.))
             }
             Layout::Compact => 58.0_f32.max(26. + 2.2 * self.font()),
         });
@@ -1057,8 +1031,6 @@ impl Client {
     }
     pub fn dismiss_overlay(&mut self, cx: &mut Context<Self>) {
         self.dismiss_s3_dialog();
-        self.home_state.header_add_menu = None;
-        self.home_state.header_add_close = None;
         self.home_state.menu = None;
         self.home_state.forward_tab_menu = None;
         self.home_state.dialog = None;
@@ -1076,49 +1048,6 @@ impl Client {
             && let Some(menu) = self.forward_tab_menu(tab, position, cx)
         {
             return Some(menu);
-        }
-        if self.page == Page::Home && self.home_state.dialog.is_none()
-            && let Some(bounds) = self.home_state.header_add_menu
-        {
-            let p = self.ui.palette();
-            let button = Self::button_with_colors(
-                "header-add-s3",
-                icon("box", 18.).text_color(rgb(p.accent)),
-                rgb(p.surface),
-                rgb(p.text),
-                rgb(p.hover).into(),
-            )
-            .w(bounds.size.width)
-            .h(bounds.size.height)
-            .justify_start()
-            .px(px(14.))
-            .border_1()
-            .border_color(rgba(p.border))
-            .occlude()
-            .shadow_lg()
-            .child(self.t("s3.add"))
-            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                this.home_state.header_add_menu = None;
-                cx.notify();
-            }))
-            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                if *hovered {
-                    this.home_state.header_add_close = None;
-                } else {
-                    this.schedule_header_add_close(cx);
-                }
-            }))
-            .on_click(cx.listener(|this, _, w, cx| {
-                this.home_state.header_add_menu = None;
-                this.home_state.header_add_close = None;
-                this.open_s3(None, true, w, cx);
-            }));
-            return Some(anchored()
-                .position(bounds.bottom_left())
-                .offset(point(px(0.), px(4.)))
-                .snap_to_window_with_margin(px(8.))
-                .child(button)
-                .into_any_element());
         }
         let dialog = self.home_state.dialog.as_ref()?;
         let (name, duplicate) = self.category_name(dialog, cx);
@@ -1204,14 +1133,4 @@ impl Client {
         )
     }
 
-    fn schedule_header_add_close(&mut self, cx: &mut Context<Self>) {
-        self.home_state.header_add_close = Some(cx.spawn(async move |view, cx| {
-            cx.background_executor().timer(std::time::Duration::from_millis(220)).await;
-            let _ = view.update(cx, |this, cx| {
-                this.home_state.header_add_menu = None;
-                this.home_state.header_add_close = None;
-                cx.notify();
-            });
-        }));
-    }
 }

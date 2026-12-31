@@ -268,7 +268,7 @@ impl McpTab {
                                 .px(px(8.))
                                 .py(px(4.))
                                 .gap(px(5.))
-                                .text_size(px((c.font() - 2.).max(8.)))
+                                .text_size(px(c.small_font(2.)))
                                 .child(c.t(if copied {
                                     "common.copied"
                                 } else {
@@ -387,7 +387,7 @@ impl McpTab {
                             .child(
                                 div()
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_size(px((c.font() - 2.).max(8.)))
+                                    .text_size(px(c.small_font(2.)))
                                     .child(c.t("mcp.commandApprovalRequired")),
                             )
                             .child(

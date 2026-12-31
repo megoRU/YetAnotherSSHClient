@@ -355,7 +355,8 @@ impl Client {
             let step = |glyph: &'static str, delta: i16| {
                 let field = field.clone();
                 let hover = Hsla::from(rgb(p.hover)).blend(rgba((p.text << 8) | 24).into());
-                self.icon_button(SharedString::from(format!("{key}-{glyph}")), glyph, 12.)
+                self.icon_button(SharedString::from(format!("{key}-{glyph}")), glyph, 16.,
+                    self.t(if delta < 0 { "settings.decrease" } else { "settings.increase" }))
                     .size(px(32.))
                     .when(delta < 0, |d| d.rounded_r(px(0.)))
                     .when(delta > 0, |d| d.rounded_l(px(0.)))
@@ -449,7 +450,7 @@ impl Client {
                         .min_w(px(40.))
                         .text_right()
                         .font_weight(FontWeight::BOLD)
-                        .text_size(px(self.font() - 1.))
+                        .text_size(px(self.small_font(1.)))
                         .child(format!("{:.0}%", v * 100.)),
                 )
                 .into_any_element();
@@ -534,6 +535,9 @@ impl Client {
             sidebar = sidebar.child(
                 row()
                     .id((if active { "section-active" } else { "section" }, i))
+                    .focusable()
+                    .tab_stop(true)
+                    .focus_visible(|d| d.border_1().border_color(foreground))
                     .px(px(12.))
                     .py(px(7.))
                     .mb(px(2.))
@@ -542,7 +546,7 @@ impl Client {
                     .cursor_pointer()
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(foreground)
-                    .when(active, |d| d.bg(rgb(accent)))
+                    .when(active, |d| d.bg(rgb(p.primary)))
                     .when(!active, |d| d.hover(move |d| d.bg(rgb(hover))))
                     .child(icon(&s.icon, 18.).text_color(foreground))
                     .child(
@@ -566,7 +570,12 @@ impl Client {
                                     .ml_auto()
                                     .size(px(8.))
                                     .rounded_full()
-                                    .bg(rgb(if s.id == "about" { 0xefc55a } else { 0x2ea44f })),
+                                    .flex_none()
+                                    .bg(rgb(if s.id == "about" {
+                                        if active { 0xffffff } else { p.update_indicator() }
+                                    } else {
+                                        0x2ea44f
+                                    })),
                             )
                         },
                     )
@@ -596,7 +605,7 @@ impl Client {
             div()
                 .text_color(rgb(p.muted))
                 .line_height(relative(1.4))
-                .text_size(px(self.font() - 1.))
+                .text_size(px(self.small_font(1.)))
                 .child(s)
         };
         let mut panel = div()
@@ -660,7 +669,7 @@ impl Client {
                     .px(px(10.))
                     .py(px(4.))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_size(px(self.font() - 2.))
+                    .text_size(px(self.small_font(2.)))
                     .child(s.clone())
                     .into_any_element()
             } else {
@@ -741,7 +750,7 @@ impl Client {
                 )
                 .child(
                     hint(concat!("v", env!("CARGO_PKG_VERSION")).into())
-                        .text_size(px(self.font() * 0.95))
+                        .text_size(px((self.font() * 0.95).max(10.)))
                         .font_weight(FontWeight::MEDIUM),
                 );
             return div().flex().flex_1().min_h_0().child(sidebar).child(

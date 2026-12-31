@@ -3,6 +3,16 @@ use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 
+const KEY_CONTEXT: &str = "YasshNotification";
+
+pub(super) fn init(cx: &mut App) {
+    // Let the modal handle both directions of focus traversal before the root.
+    cx.bind_keys([
+        KeyBinding::new("tab", NoAction, Some(KEY_CONTEXT)),
+        KeyBinding::new("shift-tab", NoAction, Some(KEY_CONTEXT)),
+    ]);
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum NotificationKind {
     Error,
@@ -41,6 +51,7 @@ impl Toast {
 pub(super) struct Notifications {
     pending: VecDeque<Notification>,
     focus: FocusHandle,
+    confirm_focus: FocusHandle,
     previous_focus: Option<FocusHandle>,
     toast: Option<Toast>,
     toast_timer: Option<Task<()>>,
@@ -51,6 +62,7 @@ impl Notifications {
         Self {
             pending: VecDeque::new(),
             focus: cx.focus_handle(),
+            confirm_focus: cx.focus_handle(),
             previous_focus: None,
             toast: None,
             toast_timer: None,
@@ -120,12 +132,12 @@ impl Client {
                 let _ = sender.send(confirmed);
             }
         }
-        if !self.notifications.modal_open() {
-            if let Some(focus) = self.notifications.previous_focus.take() {
-                focus.focus(w, cx);
-            } else {
-                w.blur(cx);
-            }
+        if self.notifications.modal_open() {
+            self.notifications.focus.focus(w, cx);
+        } else if let Some(focus) = self.notifications.previous_focus.take() {
+            focus.focus(w, cx);
+        } else {
+            w.blur(cx);
         }
         cx.notify();
     }
@@ -137,7 +149,9 @@ impl Client {
     ) -> Option<Div> {
         let notification = self.notifications.pending.front()?;
         let focus = &self.notifications.focus;
-        if !focus.is_focused(w) {
+        let confirm = &self.notifications.confirm_focus;
+        let has_action = notification.action.is_some();
+        if !focus.is_focused(w) && !confirm.is_focused(w) {
             self.notifications.previous_focus = w.focused(cx);
             // Focus is transferred after rendering so input in an underlying tab cannot receive keys.
             let view = cx.weak_entity();
@@ -162,6 +176,9 @@ impl Client {
                 .gap(px(10.))
                 .child(
                     self.button("notification-cancel", self.t("common.cancel"), false)
+                        .role(Role::Button)
+                        .track_focus(focus)
+                        .focus(|d| d.border_2().border_color(rgb(p.text)))
                         .flex_1()
                         .h(px(46.))
                         .on_click(
@@ -176,6 +193,9 @@ impl Client {
                         rgb(0xffffff),
                         rgb(0xdc2626).into(),
                     )
+                    .role(Role::Button)
+                    .track_focus(confirm)
+                    .focus(|d| d.border_2().border_color(rgb(p.text)))
                     .flex_1()
                     .h(px(46.))
                     .on_click(cx.listener(|this, _, w, cx| this.close_notification(true, w, cx))),
@@ -183,6 +203,8 @@ impl Client {
         } else {
             row().child(
                 self.button("notification-ok", "OK", true)
+                    .role(Role::Button)
+                    .track_focus(focus)
                     .w_full()
                     .h(px(46.))
                     .on_click(cx.listener(|this, _, w, cx| this.close_notification(true, w, cx))),
@@ -194,19 +216,23 @@ impl Client {
                 .inset_0()
                 .occlude()
                 .bg(rgba(0x00000080))
-                .track_focus(focus)
-                .on_key_down(cx.listener(|this, event: &KeyDownEvent, w, cx| {
+                .key_context(KEY_CONTEXT)
+                .capture_key_down(cx.listener(move |this, event: &KeyDownEvent, w, cx| {
                     cx.stop_propagation();
-                    if event.keystroke.key == "escape" {
-                        this.close_notification(false, w, cx);
-                    } else if event.keystroke.key == "enter"
-                        && this
-                            .notifications
-                            .pending
-                            .front()
-                            .is_some_and(|entry| entry.action.is_none())
-                    {
-                        this.close_notification(true, w, cx);
+                    let confirm = this.notifications.confirm_focus.is_focused(w);
+                    match event.keystroke.key.as_str() {
+                        "escape" => this.close_notification(false, w, cx),
+                        "tab" if has_action && !confirm => {
+                            this.notifications.confirm_focus.focus(w, cx)
+                        }
+                        "tab" if has_action => this.notifications.focus.focus(w, cx),
+                        "enter" | "space"
+                            if !event.is_held
+                                && event.keystroke.modifiers == Modifiers::default() =>
+                        {
+                            this.close_notification(!has_action || confirm, w, cx);
+                        }
+                        _ => {}
                     }
                 }))
                 .on_mouse_down(
@@ -295,7 +321,7 @@ impl Client {
                                 .child(icon("circle-check", 20.).text_color(rgb(0x2ea44f)))
                                 .child(div().min_w_0().child(toast.message.clone()))
                                 .child(
-                                    self.icon_button("toast-close", "x", 16.)
+                                    self.icon_button("toast-close", "x", 16., self.t("common.close"))
                                         .flex_none()
                                         .rounded_full()
                                         .text_color(rgb(p.muted))

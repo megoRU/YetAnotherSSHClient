@@ -195,6 +195,10 @@ impl Browser {
         true
     }
 
+    pub(super) fn menu_open(&self) -> bool {
+        self.menu.is_some()
+    }
+
     pub(super) fn dismiss_menu(&mut self) {
         self.menu = None;
     }
@@ -525,8 +529,24 @@ impl Remote {
         let go =
             |path: String| cx.listener(move |this, _, w, cx| this.browse(tab, path.clone(), w, cx));
         let button = |id| {
+            let label = c.t(match id {
+                "home-dir" => "sftp.homeDir",
+                "bookmark" if active => "sftp.defaultDirectoryIsSet",
+                "bookmark" => "sftp.setDefaultDirectory",
+                "hidden" if self.browser.hidden => "sftp.hideHidden",
+                "hidden" => "sftp.showHidden",
+                _ => "sftp.refresh",
+            });
             center()
                 .id(id)
+                .role(Role::Button)
+                .aria_label(label.clone())
+                .when(matches!(id, "home-dir" | "refresh"), |d| {
+                    d.focusable().tab_stop(true).tooltip(move |window, cx| {
+                        gpui_component::tooltip::Tooltip::new(label.clone()).build(window, cx)
+                    })
+                })
+                .focus_visible(|d| d.border_2().border_color(rgb(p.text)))
                 .size(px(30.))
                 .rounded(px(9.))
                 .bg(rgb(p.hover))
@@ -1053,7 +1073,7 @@ impl Remote {
                     .px(px(12.))
                     .py(px(10.))
                     .max_w(px(width))
-                    .text_size(px(c.font() - 1.))
+                    .text_size(px(c.small_font(1.)))
                     .line_height(relative(1.4))
                     .shadow_lg()
                     .child(

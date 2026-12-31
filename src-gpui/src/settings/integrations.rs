@@ -83,7 +83,7 @@ impl McpClientFormat {
 impl Client {
     fn mcp_hint(&self, key: &str) -> Div {
         div()
-            .text_size(px(self.font() - 1.))
+            .text_size(px(self.small_font(1.)))
             .line_height(relative(1.4))
             .text_color(rgb(self.ui.palette().muted))
             .child(self.t(key))
@@ -315,7 +315,11 @@ impl Client {
             }))
             .when(preview.is_none(), |d| d.opacity(0.5).cursor_default())
             .when(preview.is_some(), |d| {
-                d.on_click(cx.listener(move |this, _, _, cx| this.copy_mcp_config(format, cx)))
+                d.role(Role::Button)
+                    .focusable()
+                    .tab_stop(true)
+                    .focus_visible(|d| d.border_2().border_color(rgb(p.text)))
+                    .on_click(cx.listener(move |this, _, _, cx| this.copy_mcp_config(format, cx)))
             });
 
         column()
@@ -340,7 +344,7 @@ impl Client {
                             .flex_1()
                             .py(px(4.))
                             .px(px(6.))
-                            .text_size(px(self.font() - 1.))
+                            .text_size(px(self.small_font(1.)))
                             .font_family(self.config.terminal_font_name.clone())
                             .children(preview),
                     )
@@ -355,8 +359,12 @@ impl Client {
                     .when(format == McpClientFormat::Http, |d| {
                         d.child(
                             self.button("mcp-reset-token", icon("key-round", 15.), false)
+                                .role(Role::Button)
+                                .focusable()
+                                .tab_stop(true)
+                                .focus_visible(|d| d.border_2().border_color(rgb(p.text)))
                                 .child(self.t("mcp.resetToken"))
-                                .on_click(cx.listener(|this, _, _, cx| this.reset_mcp_token(cx))),
+                                .on_click(cx.listener(|this, _, _, cx| this.confirm_mcp_reset(cx))),
                         )
                     }),
             )
@@ -391,6 +399,21 @@ impl Client {
         cx.notify();
     }
 
+    fn confirm_mcp_reset(&mut self, cx: &mut Context<Self>) {
+        let prompt = self.confirm_notification(
+            "mcp.resetConfirm",
+            self.t("mcp.resetWarning"),
+            "mcp.regenerate",
+            notifications::NotificationKind::Info,
+            cx,
+        );
+        cx.spawn(async move |client, cx| {
+            if prompt.await == Ok(true) {
+                let _ = client.update(cx, Self::reset_mcp_token);
+            }
+        }).detach();
+    }
+
     fn reset_mcp_token(&mut self, cx: &mut Context<Self>) {
         let token = mcp::new_token().and_then(|token| {
             preferences::State::store_mcp_token(&token)?;
@@ -406,7 +429,7 @@ impl Client {
             Err(_) => "gpui.mcpTokenSaveError",
         };
         if notice == "mcp.tokenRegenerated" {
-            self.notify_success(notice, cx);
+            self.notify_success("mcp.resetDone", cx);
         } else {
             self.notify_error("common.error", notice, cx);
         }

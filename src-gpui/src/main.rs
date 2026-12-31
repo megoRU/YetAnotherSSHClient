@@ -64,6 +64,7 @@ fn main() {
             cx.set_app_identity("com.yash.client", "YASSH Client");
             gpui_component::init(cx);
             remote::init_terminal_keys(cx);
+            notifications::init(cx);
             #[cfg(windows)]
             handle.spawn_blocking(updater::cleanup_packages);
             cx.text_system()
@@ -157,10 +158,12 @@ struct Client {
     ui: Resources,
     page: Page,
     title_bar_drag_pending: bool,
+    tab_shortcuts_blocked: bool,
     search: Entity<InputState>,
     sidebar_search: Entity<InputState>,
     remotes: std::collections::BTreeMap<usize, Remote>,
     s3_tabs: std::collections::BTreeMap<usize, s3_tab::S3Tab>,
+    inactive_forms: std::collections::BTreeMap<usize, remote::InactiveForm>,
     ssh_monitor: Option<remote::ActiveMonitor>,
     forwards: std::collections::BTreeMap<usize, forwarding::ForwardTab>,
     mcp_tabs: std::collections::BTreeMap<usize, mcp_tab::McpTab>,
@@ -257,6 +260,7 @@ impl Client {
         #[cfg(all(debug_assertions, feature = "hot-reload"))]
         hmr::init(cx, &runtime, window.window_handle(), cx.weak_entity());
         Self::observe_preferences(window, cx);
+        Self::install_tab_shortcuts(window, cx);
         #[cfg(target_os = "linux")]
         cx.observe_button_layout_changed(window, |_, _, cx| cx.notify())
             .detach();
@@ -306,6 +310,7 @@ impl Client {
             config: config.unwrap_or_default(),
             ui,
             title_bar_drag_pending: false,
+            tab_shortcuts_blocked: false,
             page: if welcome {
                 Page::Welcome(1)
             } else {
@@ -315,6 +320,7 @@ impl Client {
             sidebar_search,
             remotes: Default::default(),
             s3_tabs: Default::default(),
+            inactive_forms: Default::default(),
             ssh_monitor: None,
             forwards: Default::default(),
             mcp_tabs: Default::default(),
@@ -374,7 +380,7 @@ impl Client {
         theme.background = rgb(p.surface).into();
         theme.popover = rgb(p.surface).into();
         theme.popover_foreground = rgb(p.text).into();
-        theme.accent = rgb(p.accent).into();
+        theme.accent = rgb(p.primary).into();
         theme.tokens.accent = theme.accent.into();
         theme.accent_foreground = rgb(0xffffff).into();
         theme.muted_foreground = rgb(p.muted).into();
@@ -399,6 +405,10 @@ impl Client {
         self.config.ui_font_size.clamp(8, 24) as f32
     }
 
+    fn small_font(&self, offset: f32) -> f32 {
+        (self.font() - offset).max(10.)
+    }
+
     fn button(
         &self,
         id: impl Into<ElementId>,
@@ -407,13 +417,13 @@ impl Client {
     ) -> Stateful<Div> {
         let p = self.ui.palette();
         let (bg, fg) = if active {
-            (p.accent, 0xffffff)
+            (p.primary, 0xffffff)
         } else {
             (p.hover, p.text)
         };
         let hover = Hsla::from(rgb(bg)).blend(
             rgba(if active {
-                0xffffff18
+                0x00000020
             } else {
                 (p.text << 8) | 38
             })
@@ -464,9 +474,24 @@ impl Client {
             disabled: false,
         }
     }
-    fn icon_button(&self, id: impl Into<ElementId>, name: &str, size: f32) -> Stateful<Div> {
+    fn icon_button(
+        &self,
+        id: impl Into<ElementId>,
+        name: &str,
+        size: f32,
+        label: String,
+    ) -> Stateful<Div> {
+        let focus = rgb(self.ui.palette().text);
         center()
             .id(id)
+            .role(Role::Button)
+            .aria_label(label.clone())
+            .tooltip(move |window, cx| {
+                gpui_component::tooltip::Tooltip::new(label.clone()).build(window, cx)
+            })
+            .focusable()
+            .tab_stop(true)
+            .focus_visible(move |d| d.border_2().border_color(focus))
             .rounded(px(6.))
             .size(px(28.))
             .cursor_pointer()
@@ -494,6 +519,19 @@ impl Client {
                 .collect(),
         );
         let notification = self.notification_overlay(window, cx);
+        let home_overlay = self.home_overlay(cx);
+        let s3_overlay = self.s3_overlay(cx);
+        let file_dialog = self.file_dialog_overlay(cx);
+        let mcp_confirmation = self.mcp_confirmation(cx);
+        let vault = self.vault_unlock_overlay(cx);
+        let backup = self.backup_key_overlay(cx);
+        self.tab_shortcuts_blocked = notification.is_some()
+            || home_overlay.is_some()
+            || s3_overlay.is_some()
+            || file_dialog.is_some()
+            || mcp_confirmation.is_some()
+            || vault.is_some()
+            || backup.is_some();
         let p = self.ui.palette();
         let body = match self.page {
             Page::Welcome(step) => self.onboarding(step, cx),
@@ -515,12 +553,12 @@ impl Client {
             })
             .child(self.title_bar(window, cx))
             .child(body)
-            .children(self.home_overlay(cx))
-            .children(self.s3_overlay(cx))
-            .children(self.file_dialog_overlay(cx))
-            .children(self.mcp_confirmation(cx))
-            .children(self.vault_unlock_overlay(cx))
-            .children(self.backup_key_overlay(cx))
+            .children(home_overlay)
+            .children(s3_overlay)
+            .children(file_dialog)
+            .children(mcp_confirmation)
+            .children(vault)
+            .children(backup)
             .children(notification)
             .children(self.toast_overlay(window, cx))
     }

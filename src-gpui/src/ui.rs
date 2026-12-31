@@ -8,8 +8,22 @@ pub struct Palette {
     pub text: u32,
     pub muted: u32,
     pub accent: u32,
+    /// Заливка для белых подписей. Обычный accent используется для значков и обводки.
+    pub primary: u32,
     pub hover: u32,
     pub border: u32,
+}
+
+pub const UPDATE_MINT: u32 = 0x70e2c1;
+
+impl Palette {
+    pub fn update_indicator(&self) -> u32 {
+        if self.name.contains("Light") {
+            0x08745e
+        } else {
+            UPDATE_MINT
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -143,7 +157,7 @@ pub fn center() -> Div {
 pub fn column() -> Div {
     div().flex().flex_col()
 }
-pub fn os_icon(os: &str, size: f32) -> Img {
+pub fn os_icon(os: &str, size: f32) -> impl IntoElement {
     let os = os.to_lowercase();
     let name = [
         "ubuntu", "debian", "centos", "fedora", "alma", "rocky", "arch", "alpine",
@@ -151,11 +165,11 @@ pub fn os_icon(os: &str, size: f32) -> Img {
     .into_iter()
     .find(|name| os.contains(name))
     .unwrap_or("default");
-    Logo::Os(name).element(size)
+    LogoView(Logo::Os(name), size)
 }
 
-pub fn title_logo() -> Img {
-    Logo::App.element(20.)
+pub fn title_logo() -> impl IntoElement {
+    LogoView(Logo::App, 26.)
 }
 
 #[derive(Clone, Copy, Hash)]
@@ -164,13 +178,19 @@ enum Logo {
     Os(&'static str),
 }
 
-impl Logo {
-    fn element(self, logical_size: f32) -> Img {
+#[derive(IntoElement)]
+struct LogoView(Logo, f32);
+
+impl RenderOnce for LogoView {
+    fn render(self, window: &mut Window, _: &mut App) -> impl IntoElement {
+        // Растр и разметка должны совпасть до пикселя. При 125% 26 px дают 32×32.
+        let Self(logo, logical_size) = self;
+        let side = window.pixel_snap(px(logical_size));
+        let width = (f32::from(side) * window.scale_factor()).round().max(1.) as u32;
         img(move |window: &mut Window, cx: &mut App| {
-            let width = (logical_size * window.scale_factor()).round().max(1.) as u32;
-            window.use_asset::<AssetLogger<Logo>>(&(self, width), cx)
+            window.use_asset::<AssetLogger<Logo>>(&(logo, width), cx)
         })
-        .size(px(logical_size))
+        .size(side)
         .flex_none()
         .object_fit(ObjectFit::Contain)
     }
@@ -187,9 +207,10 @@ impl Asset for Logo {
         let renderer = cx.svg_renderer();
         let assets = cx.asset_source().clone();
         async move {
-            // Растеризуем SVG в двойном размере и подбираем PNG с запасом для сглаживания.
+            // Если есть PNG нужного размера, выводим его без повторной фильтрации.
             let path = match logo {
-                Self::App if width * 2 <= 48 => "app/48x48.png".to_owned(),
+                Self::App if width == 32 => "app/32x32.png".to_owned(),
+                Self::App if width == 48 || width * 2 <= 48 => "app/48x48.png".to_owned(),
                 Self::App => "app/128x128.png".to_owned(),
                 Self::Os(name) => format!("app/os/{name}.svg"),
             };
@@ -207,6 +228,9 @@ impl Asset for Logo {
             let dimensions = source.size(0);
             let w = dimensions.width.0 as u32;
             let h = dimensions.height.0 as u32;
+            if w == width && h == width {
+                return Ok(source);
+            }
             let mut pixels = source
                 .as_bytes(0)
                 .filter(|_| w > 0 && h > 0)
@@ -225,7 +249,7 @@ impl Asset for Logo {
                 &pixels,
                 width,
                 height,
-                image::imageops::FilterType::Triangle,
+                image::imageops::FilterType::Lanczos3,
             );
             for image::Rgba(pixel) in output.pixels_mut() {
                 swap_rgba_pa_to_bgra(pixel);

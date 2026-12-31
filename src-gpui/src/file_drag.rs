@@ -2,10 +2,13 @@ use super::*;
 use std::{path::Path, sync::Arc};
 
 const MAX_ROWS: usize = 8;
+const ICON_SIDE: Pixels = px(20.);
 
 pub fn install(window: &mut Window, owner: WeakEntity<Client>) {
-    window.set_external_file_drag_preview(move |paths, _, cx| {
-        cx.new(|cx| FileDragPreview::new(paths, owner.clone(), cx))
+    window.set_external_file_drag_preview(move |paths, window, cx| {
+        let side = window.pixel_snap(ICON_SIDE);
+        let pixels = (f32::from(side) * window.scale_factor()).round().max(1.) as u32;
+        cx.new(|cx| FileDragPreview::new(paths, owner.clone(), pixels, cx))
             .into()
     });
 }
@@ -24,7 +27,12 @@ struct FileDragPreview {
 }
 
 impl FileDragPreview {
-    fn new(paths: &ExternalPaths, owner: WeakEntity<Client>, cx: &mut Context<Self>) -> Self {
+    fn new(
+        paths: &ExternalPaths,
+        owner: WeakEntity<Client>,
+        icon_pixels: u32,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let visible = paths.paths().iter().take(MAX_ROWS);
         let items = visible
             .clone()
@@ -43,7 +51,7 @@ impl FileDragPreview {
         let metadata = cx.background_spawn(async move {
             paths_to_read
                 .iter()
-                .map(|path| (path.is_dir(), system_icon(path)))
+                .map(|path| (path.is_dir(), system_icon(path, icon_pixels)))
                 .collect::<Vec<_>>()
         });
         let task = cx.spawn(async move |preview, cx| {
@@ -66,13 +74,14 @@ impl FileDragPreview {
 }
 
 impl Render for FileDragPreview {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(owner) = self.owner.upgrade() else {
             return div();
         };
         let client = owner.read(cx);
         let palette = client.ui.palette();
         let enabled = client.accepts_external_file_drop();
+        let side = window.pixel_snap(ICON_SIDE);
         column()
             .w(px(280.))
             .px(px(8.))
@@ -92,10 +101,10 @@ impl Render for FileDragPreview {
                     .child(
                         div()
                             .relative()
-                            .size(px(20.))
+                            .size(side)
                             .flex_none()
                             .child(match &item.icon {
-                                Some(image) => img(image.clone()).size(px(20.)).into_any_element(),
+                                Some(image) => img(image.clone()).size(side).into_any_element(),
                                 None if item.directory => icon("folder", 20.)
                                     .text_color(rgb(0xf59e0b))
                                     .into_any_element(),
@@ -127,12 +136,12 @@ impl Render for FileDragPreview {
 }
 
 #[cfg(not(windows))]
-fn system_icon(_: &Path) -> Option<Arc<RenderImage>> {
+fn system_icon(_: &Path, _: u32) -> Option<Arc<RenderImage>> {
     None
 }
 
 #[cfg(windows)]
-fn system_icon(path: &Path) -> Option<Arc<RenderImage>> {
+fn system_icon(path: &Path, pixels_per_side: u32) -> Option<Arc<RenderImage>> {
     use std::{mem::size_of, os::windows::ffi::OsStrExt, ptr, slice};
     use windows_sys::Win32::{
         Graphics::Gdi::{
@@ -215,6 +224,16 @@ fn system_icon(path: &Path) -> Option<Arc<RenderImage>> {
         DeleteDC(dc);
         DestroyIcon(info.hIcon);
         let image = image::RgbaImage::from_raw(SIDE as u32, SIDE as u32, pixels?)?;
+        let image = if pixels_per_side == SIDE as u32 {
+            image
+        } else {
+            image::imageops::resize(
+                &image,
+                pixels_per_side,
+                pixels_per_side,
+                image::imageops::FilterType::Lanczos3,
+            )
+        };
         Some(Arc::new(RenderImage::new([image::Frame::new(image)])))
     }
 }

@@ -8,6 +8,7 @@ pub(super) mod browser;
 mod auth_dialog;
 use auth_dialog::{AuthDialog, AuthKind};
 mod connection;
+pub(super) use connection::InactiveForm;
 mod file_actions;
 pub(crate) use file_actions::{OverwritePrompt, UploadQuestion, ask_overwrite};
 mod local_tab;
@@ -122,6 +123,7 @@ impl Client {
     }
 
     pub fn close_remote(&mut self, tab: usize, cx: &mut Context<Self>) {
+        self.inactive_forms.remove(&tab);
         if self.local_tabs.remove(&tab).is_some()
             || self.mcp_tabs.remove(&tab).is_some()
             || self.close_s3(tab)
@@ -178,7 +180,7 @@ impl Client {
         let auto_connect = saved.is_some() && !server.user_name().is_empty();
         let secret = input(String::new(), true, window, cx);
         cx.subscribe_in(&secret, window, move |this, _, event, window, cx| {
-            if this.page != Page::Remote(tab) {
+            if this.page != Page::Remote(tab) || !this.remotes.contains_key(&tab) {
                 return;
             }
             if matches!(event, InputEvent::PressEnter { .. }) {
@@ -520,6 +522,7 @@ impl Client {
                     }
                     return;
                 }
+                this.inactive_forms.remove(&tab);
                 r.forwarding_auth = Arc::new(forwarding_auth);
                 let browse = r.files;
                 let update_profile = r.saved.is_none() && r.draft.favorite;

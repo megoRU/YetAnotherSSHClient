@@ -294,7 +294,7 @@ impl Client {
             text: rgb(p.text),
             border: rgba(p.border),
             hover: rgb(p.hover),
-            accent: rgb(p.accent),
+            accent: rgb(p.primary),
             font: px(self.font()),
         }
     }

@@ -156,7 +156,7 @@ impl Terminal {
         background.r *= 0.94;
         background.g *= 0.94;
         background.b *= 0.94;
-        let font_size = px(c.font() - 2.);
+        let font_size = px(c.small_font(2.));
         let family = c.config.ui_font_name.clone();
         let click = c.t("terminal.linkClick");
         let hint = c.t("terminal.linkOpenHint");

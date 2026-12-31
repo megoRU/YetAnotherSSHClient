@@ -78,6 +78,10 @@ impl ForwardTab {
         format!("{}: {name}", client.t("forward.title"))
     }
 
+    pub(crate) fn confirming_fingerprint(&self) -> bool {
+        matches!(self.phase, Phase::Fingerprint(_))
+    }
+
     pub fn focus_confirmation(&self, w: &mut Window, cx: &mut App) {
         if matches!(self.phase, Phase::Fingerprint(_)) {
             self.confirm_focus.focus(w, cx);

@@ -12,7 +12,7 @@ impl Client {
         self.next_tab += 1;
         let client = cx.entity().downgrade();
         let history = self.config.terminal_scrollback;
-        let terminal = cx.new(|cx| Terminal::new(client, tab, Source::Local, history, cx));
+        let terminal = cx.new(|cx| Terminal::new(client, Source::Local, history, cx));
         cx.subscribe_in(
             &terminal,
             window,
@@ -65,6 +65,10 @@ impl Client {
 }
 
 impl LocalTab {
+    pub(super) fn is_alternate(&self, cx: &App) -> bool {
+        self.exit.is_none() && self.terminal.read(cx).is_alternate()
+    }
+
     pub(super) fn focus(&self, window: &mut Window, cx: &mut App) {
         self.terminal.read(cx).focus_handle().focus(window, cx);
     }

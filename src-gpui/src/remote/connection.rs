@@ -26,7 +26,178 @@ impl Draft {
     }
 }
 
+// Only the visible form belongs to the session maps and contributes a tab.
+pub(crate) enum InactiveForm {
+    Ssh(Box<Remote>),
+    S3(Box<crate::s3_tab::S3Tab>),
+}
+
+impl Remote {
+    fn can_switch_protocol(&self) -> bool {
+        self.saved.is_none()
+            && self.draft.original.is_none()
+            && !self.files
+            && self.pending.is_none()
+            && self.terminal.is_none()
+            && matches!(self.phase, Phase::Form)
+    }
+}
+
 impl Client {
+    fn switch_protocol(&mut self, tab: usize, to_s3: bool, w: &mut Window, cx: &mut Context<Self>) {
+        if self.page != Page::Remote(tab) {
+            return;
+        }
+        if to_s3 {
+            if !self
+                .remotes
+                .get(&tab)
+                .is_some_and(Remote::can_switch_protocol)
+            {
+                return;
+            }
+            let ssh = self.remotes.remove(&tab).unwrap();
+            ssh.secret
+                .update(cx, |field, cx| field.set_masked(true, w, cx));
+            let s3 = match self
+                .inactive_forms
+                .insert(tab, InactiveForm::Ssh(Box::new(ssh)))
+            {
+                Some(InactiveForm::S3(form)) => *form,
+                _ => self.new_s3_tab(tab, None, w, cx),
+            };
+            self.s3_tabs.insert(tab, s3);
+        } else {
+            if !self
+                .s3_tabs
+                .get(&tab)
+                .is_some_and(|s3| s3.can_switch_protocol())
+            {
+                return;
+            }
+            let Some(InactiveForm::Ssh(ssh)) = self.inactive_forms.remove(&tab) else {
+                return;
+            };
+            let s3 = self.s3_tabs.remove(&tab).unwrap();
+            s3.mask_secret(w, cx);
+            self.inactive_forms
+                .insert(tab, InactiveForm::S3(Box::new(s3)));
+            self.remotes.insert(tab, *ssh);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn connection_header(
+        &self,
+        tab: usize,
+        switchable: bool,
+        cx: &Context<Self>,
+    ) -> Div {
+        let p = self.ui.palette();
+        let s3 = self.s3_tabs.contains_key(&tab);
+        let title = if s3 && !switchable {
+            "s3.connectionTitle"
+        } else {
+            "connection.title"
+        };
+        let subtitle = match (switchable, s3) {
+            (true, true) => "connection.s3Hint",
+            (true, false) => "connection.sshHint",
+            (false, true) => "s3.subtitle",
+            (false, false) => "connection.subtitle",
+        };
+        row()
+            .gap(px(14.))
+            .mb(px(20.))
+            .child(
+                center()
+                    .size(px(50.))
+                    .rounded(px(12.))
+                    .bg(rgb(p.primary))
+                    .text_color(rgb(0xffffff))
+                    .child(icon(if s3 { "box" } else { "server" }, 28.)),
+            )
+            .child(
+                column()
+                    .flex_1()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_size(px(self.font() * 1.5))
+                            .child(self.t(title)),
+                    )
+                    .child(div().text_color(rgb(p.muted)).child(self.t(subtitle))),
+            )
+            .when(switchable, |d| {
+                let mut selector = row()
+                    .id(("connection-protocol", tab))
+                    .role(Role::TabList)
+                    .aria_label(self.t("connection.protocol"))
+                    .flex_none()
+                    .rounded(px(11.))
+                    .p(px(3.))
+                    .bg(rgb(p.surface))
+                    .gap(px(2.));
+                for (id, label, to_s3) in
+                    [("protocol-ssh", "SSH", false), ("protocol-s3", "S3", true)]
+                {
+                    let selected = s3 == to_s3;
+                    selector = selector.child(
+                        center()
+                            .id(id)
+                            .role(Role::Tab)
+                            .aria_label(label)
+                            .aria_selected(selected)
+                            .focusable()
+                            .tab_stop(true)
+                            .focus_visible(|d| {
+                                d.border_2().border_color(rgb(if selected {
+                                    0xffffff
+                                } else {
+                                    p.text
+                                }))
+                            })
+                            .w(px((self.font() * 3.5).max(58.)))
+                            .h(px((self.font() * 1.5 + 10.).max(34.)))
+                            .rounded(px(8.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_size(px(self.font().max(12.)))
+                            .when(selected, |d| d.bg(rgb(p.primary)).text_color(rgb(0xffffff)))
+                            .when(!selected, |d| {
+                                d.cursor_pointer()
+                                    .text_color(rgb(p.muted))
+                                    .hover(move |d| d.bg(rgb(p.hover)).text_color(rgb(p.text)))
+                            })
+                            .child(label)
+                            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, w, cx| {
+                                if event.keystroke.modifiers.modified() {
+                                    return;
+                                }
+                                let target = match event.keystroke.key.as_str() {
+                                    "left" => false,
+                                    "right" => true,
+                                    _ => return,
+                                };
+                                if target != to_s3 {
+                                    if target {
+                                        w.focus_next(cx);
+                                    } else {
+                                        w.focus_prev(cx);
+                                    }
+                                }
+                                this.switch_protocol(tab, target, w, cx);
+                                cx.stop_propagation();
+                            }))
+                            .on_click(cx.listener(move |this, _, w, cx| {
+                                this.switch_protocol(tab, to_s3, w, cx)
+                            })),
+                    );
+                }
+                d.child(selector)
+            })
+    }
+
     pub fn edit_favorite(&mut self, index: usize, w: &mut Window, cx: &mut Context<Self>) {
         self.edit_connection(self.config.favorites[index].clone(), w, cx);
     }
@@ -166,7 +337,8 @@ impl Remote {
                     .child(c.text_input(&self.secret, padding).pr(px(40.)).disabled(busy)),
             )
             .child(
-                c.icon_button("show-secret", if masked { "eye" } else { "eye-off" }, 18.)
+                c.icon_button("show-secret", if masked { "eye" } else { "eye-off" }, 18.,
+                    c.t(if masked { "connection.showSecret" } else { "connection.hideSecret" }))
                     .absolute()
                     .right(px(5.))
                     .opacity(0.5)
@@ -192,7 +364,7 @@ impl Remote {
             div()
                 .text_color(rgb(p.muted))
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_size(px(c.font() - 2.))
+                .text_size(px(c.small_font(2.)))
                 .mb(px(10.))
                 .child(c.t(key).to_uppercase())
         };
@@ -360,7 +532,7 @@ impl Remote {
                         .child(label("connection.saveToFavorites"))
                         .child(
                             div()
-                                .text_size(px(c.font() - 1.))
+                                .text_size(px(c.small_font(1.)))
                                 .text_color(rgb(p.muted))
                                 .child(c.t("connection.saveToFavoritesDesc")),
                         ),
@@ -387,7 +559,7 @@ impl Remote {
                 .child(div().font_weight(FontWeight::SEMIBOLD).child(c.t(title)))
                 .child(
                     div()
-                        .text_size(px(c.font() - 1.))
+                        .text_size(px(c.small_font(1.)))
                         .text_color(rgb(muted))
                         .child(c.t(hint)),
                 )
@@ -397,7 +569,7 @@ impl Remote {
                 div()
                     .mb(px(10.))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_size(px(c.font() - 2.))
+                    .text_size(px(c.small_font(2.)))
                     .text_color(rgb(muted))
                     .child(c.t("connection.advanced").to_uppercase()),
             )
@@ -428,7 +600,11 @@ impl Remote {
         let tab = self.tab;
         let p = c.ui.palette();
         let accent = p.accent;
-        let mut tabs = row().gap(px(8.)).mb(px(15.));
+        let mut tabs = row()
+            .id(("ssh-sections", tab))
+            .role(Role::TabList)
+            .gap(px(8.))
+            .mb(px(15.));
         for (advanced, label) in [
             (false, "connection.sectionConnection"),
             (true, "connection.sectionAdvanced"),
@@ -436,6 +612,11 @@ impl Remote {
             tabs = tabs.child(
                 c.surface()
                     .id(label)
+                    .role(Role::Tab)
+                    .aria_selected(self.draft.advanced == advanced)
+                    .focusable()
+                    .tab_stop(true)
+                    .focus_visible(|d| d.border_2().border_color(rgb(p.text)))
                     .flex_1()
                     .text_center()
                     .min_h(px(22. + c.font() * 1.5))
@@ -447,7 +628,7 @@ impl Remote {
                     .when(self.draft.advanced == advanced, |d| {
                         d.border_color(rgb(accent))
                             .bg(rgba((accent << 8) | 38))
-                            .text_color(rgb(accent))
+                            .text_color(rgb(p.text))
                     })
                     .child(c.t(label))
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -467,6 +648,9 @@ impl Remote {
             && (!self.draft.key || self.draft.key_path.is_some() || self.existing_key(cx));
         let actions = row().mt(px(25.)).gap(px(15.)).child(
             c.button("save-profile", icon("save", 20.), false)
+                .role(Role::Button)
+                .when(valid, |d| d.focusable().tab_stop(true)
+                    .focus_visible(|d| d.border_2().border_color(rgb(p.text))))
                 .flex_1()
                 .h(px(28. + c.font() * 1.5))
                 .child(c.t("common.save"))
@@ -494,6 +678,9 @@ impl Remote {
         );
         let actions = actions.child(
             c.button("ssh", icon("play", 20.), true)
+                .role(Role::Button)
+                .when(valid, |d| d.focusable().tab_stop(true)
+                    .focus_visible(|d| d.border_2().border_color(rgb(0xffffff))))
                 .flex_1()
                 .child(c.t("connection.connect"))
                 .h(px(28. + c.font() * 1.5))
@@ -511,30 +698,7 @@ impl Remote {
             .p(px(
                 (f32::from(window.viewport_size().width) * 0.03).clamp(16., 36.)
             ))
-            .child(
-                row()
-                    .gap(px(15.))
-                    .mb(px(20.))
-                    .child(
-                        center()
-                            .size(px(50.))
-                            .rounded(px(12.))
-                            .bg(rgb(accent))
-                            .text_color(rgb(0xffffff))
-                            .child(icon("server", 28.)),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .child(
-                                div()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_size(px(c.font() * 1.5))
-                                    .child(c.t("connection.title")),
-                            )
-                            .child(div().opacity(0.7).child(c.t("connection.subtitle"))),
-                    ),
-            )
+            .child(c.connection_header(tab, self.can_switch_protocol(), cx))
             .child(tabs)
             .child(
                 c.surface()

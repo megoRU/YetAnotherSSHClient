@@ -177,7 +177,7 @@ fn server_details(c: &Client, server: &SshConfig, compact: bool) -> Div {
                 .child(
                     div()
                         .truncate()
-                        .text_size(px(if compact { c.font() - 1. } else { c.font() }))
+                        .text_size(px(if compact { c.small_font(1.) } else { c.font() }))
                         .text_color(rgb(p.muted))
                         .child(if compact && server.user.is_empty() {
                             address
@@ -505,7 +505,7 @@ impl Remote {
                 .px(px(12.))
                 .py(px(10.))
                 .min_w_0()
-                .text_size(px(c.font() - 1.))
+                .text_size(px(c.small_font(1.)))
                 .child(TextView::markdown(id, value.to_owned()).selectable(true))
         };
         let fingerprint_row = |key, value, border| {
@@ -513,7 +513,7 @@ impl Remote {
                 .gap(px(4.))
                 .child(
                     div()
-                        .text_size(px(c.font() - 1.))
+                        .text_size(px(c.small_font(1.)))
                         .text_color(rgb(p.muted))
                         .child(c.t(key)),
                 )
@@ -564,15 +564,15 @@ impl Remote {
                                 .px(px(12.))
                                 .py(px(10.))
                                 .rounded(px(10.))
-                                .bg(rgb(0xef4444))
+                                .bg(rgb(0xdc2626))
                                 .text_color(rgb(0xffffff))
-                                .text_size(px(c.font() - 1.))
+                                .text_size(px(c.small_font(1.)))
                                 .child(c.t("terminal.fingerprintChangedWarning")),
                         )
                         .child(
                             div()
                                 .text_color(rgb(p.muted))
-                                .text_size(px(c.font() - 1.))
+                                .text_size(px(c.small_font(1.)))
                                 .child(c.t("terminal.fingerprintChangedDesc")),
                         )
                         .child(fingerprint_row(

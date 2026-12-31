@@ -1,7 +1,7 @@
 use super::super::file_actions::permission_mode;
 use super::*;
 use gpui_base::{Checkbox, CheckboxState};
-use gpui_component::{Sizable, spinner::Spinner, tooltip::Tooltip};
+use gpui_component::{Sizable, spinner::Spinner};
 
 impl Client {
     pub(crate) fn file_dialog_overlay(&self, cx: &Context<Self>) -> Option<Div> {
@@ -195,7 +195,7 @@ impl Remote {
                     .px(px(15.))
                     .gap(px(10.))
                     .rounded(px(8.))
-                    .text_size(px(c.font() - 1.))
+                    .text_size(px(c.small_font(1.)))
                     .font_weight(FontWeight::SEMIBOLD)
                     .when(key == "common.delete", |d| d.text_color(rgb(0xef4444)))
                     .child(icon(glyph, 14.))
@@ -760,12 +760,12 @@ impl Client {
                     "close-sftp-dialog",
                     "x",
                     if confirmation { 18. } else { 20. },
+                    close,
                 )
                 .text_color(rgb(p.muted))
                 .hover(move |d| d.bg(rgb(p.hover)))
                 .when(confirmation, |d| {
                     d.hover(move |d| d.bg(rgb(p.hover)).text_color(rgb(p.text)))
-                        .tooltip(move |w, cx| Tooltip::new(close.clone()).build(w, cx))
                 })
                 .on_click(cx.listener(move |this, _, w, cx| {
                     this.dismiss_file_dialog(tab, w, cx);

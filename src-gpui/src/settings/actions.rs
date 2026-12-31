@@ -9,7 +9,7 @@ impl Client {
                     .justify_between()
                     .child(
                         div()
-                            .text_size(px(self.font() - 1.))
+                            .text_size(px(self.small_font(1.)))
                             .opacity(0.9)
                             .child(label.clone()),
                     )
@@ -204,12 +204,12 @@ impl Client {
             .child(steps)
             .child(
                 div()
-                    .text_size(px(self.font() - 1.))
+                    .text_size(px(self.small_font(1.)))
                     .child(self.t("openAiTunnel.setupCredentials")),
             )
             .child(
                 div()
-                    .text_size(px(self.font() - 1.))
+                    .text_size(px(self.small_font(1.)))
                     .child(self.t("openAiTunnel.chatGptAuth")),
             )
     }
@@ -221,7 +221,7 @@ impl Client {
         let hint = |key| {
             div()
                 .text_color(rgb(p.muted))
-                .text_size(px(self.font() - 1.))
+                .text_size(px(self.small_font(1.)))
                 .child(self.t(key))
         };
         let Some(status) = services.tunnel_status.as_ref() else {

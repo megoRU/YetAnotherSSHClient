@@ -162,7 +162,7 @@ impl Client {
                         ))
                         .child(
                             div()
-                                .text_size(px(self.font() - 2.))
+                                .text_size(px(self.small_font(2.)))
                                 .opacity(0.6)
                                 .child(self.t("onboarding.previewLabel")),
                         )

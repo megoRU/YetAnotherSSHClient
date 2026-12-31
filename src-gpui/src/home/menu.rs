@@ -80,7 +80,7 @@ impl Client {
                     .gap(px(10.))
                     .mb(px(2.))
                     .rounded(px(8.))
-                    .text_size(px(self.font() - 1.))
+                    .text_size(px(self.small_font(1.)))
                     .font_weight(FontWeight::MEDIUM)
                     .child(icon(glyph, 14.))
                     .child(self.t(label))
@@ -215,7 +215,17 @@ impl Client {
         } else {
             server.name.clone()
         };
-        let logo = if server.s3.is_some() {
+        let s3 = server.s3.as_ref();
+        let details = if let Some(storage) = s3 {
+            if storage.bucket.is_empty() {
+                format!("S3 · {}", server.host)
+            } else {
+                format!("S3 · {} / {}", server.host, storage.bucket)
+            }
+        } else {
+            format!("SSH {}", server.user)
+        };
+        let logo = if s3.is_some() {
             icon("box", 28.).text_color(rgb(p.accent)).into_any_element()
         } else if let Some(os) = server.os_pretty_name.as_deref().filter(|s| !s.is_empty()) {
             os_icon(os, 28.).into_any_element()
@@ -243,10 +253,10 @@ impl Client {
                         div()
                             .text_size(px(self.font() * 1.2))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child(self.t("modals.deleteServerTitle")),
+                            .child(self.t(if s3.is_some() { "s3.deleteProfileTitle" } else { "modals.deleteServerTitle" })),
                     )
                     .child(
-                        self.icon_button("close-delete", "x", 18.)
+                        self.icon_button("close-delete", "x", 18., self.t("common.close"))
                             .text_color(rgb(p.muted))
                             .on_click(cx.listener(|this, _, _, cx| this.dismiss_overlay(cx))),
                     ),
@@ -254,8 +264,8 @@ impl Client {
             .child(
                 div()
                     .text_color(rgb(p.muted))
-                    .text_size(px(self.font() * 0.95))
-                    .child(self.t("modals.deleteServerConfirm")),
+                    .text_size(px((self.font() * 0.95).max(10.)))
+                    .child(self.t(if s3.is_some() { "s3.deleteProfileHint" } else { "modals.deleteServerConfirm" })),
             )
             .child(
                 self.surface()
@@ -279,8 +289,8 @@ impl Client {
                             .child(
                                 div()
                                     .text_color(rgb(p.muted))
-                                    .text_size(px(self.font() * 0.8))
-                                    .child(format!("SSH {}", server.user)),
+                                    .text_size(px((self.font() * 0.8).max(10.)))
+                                    .truncate().child(details),
                             ),
                     ),
             )

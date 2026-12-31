@@ -186,7 +186,7 @@ impl Render for ServerMonitor {
             .border_color(rgba(p.border))
             .bg(rgb(p.background))
             .text_color(rgb(p.muted))
-            .text_size(px(12.));
+            .text_size(px(c.small_font(2.)));
         let Some(current) = &self.current else {
             return bar.child(metric("activity").child(c.t(if self.unavailable {
                 "terminal.monitorError"

@@ -38,7 +38,7 @@ impl Client {
         let client = cx.entity().downgrade();
         let history = self.config.terminal_scrollback;
         let terminal =
-            cx.new(|cx| terminal::Terminal::new(client, tab, terminal::Source::Ssh, history, cx));
+            cx.new(|cx| terminal::Terminal::new(client, terminal::Source::Ssh, history, cx));
         cx.subscribe_in(
             &terminal,
             window,
@@ -206,7 +206,75 @@ impl Client {
             .map_or(Page::Home, Page::Remote)
     }
 
-    pub(super) fn cycle_terminal_tabs(
+    // У S3 и MCP может не быть фокуса внутри содержимого. Обрабатываем команды
+    // на уровне своего окна до передачи клавиши редактору или терминалу.
+    pub(crate) fn install_tab_shortcuts(window: &Window, cx: &mut Context<Self>) {
+        let client = cx.weak_entity();
+        let id = window.window_handle().window_id();
+        cx.intercept_keystrokes(move |event, window, cx| {
+            let stroke = &event.keystroke;
+            let mods = stroke.modifiers;
+            let close = stroke.key == "w"
+                && !mods.shift
+                && if cfg!(target_os = "macos") {
+                    mods.platform && !mods.control
+                } else {
+                    mods.control && !mods.platform
+                };
+            let cycle = stroke.key == "tab" && mods.control && !mods.platform;
+            if !(cycle || close) || mods.alt || window.window_handle().window_id() != id {
+                return;
+            }
+            if event.context_stack.iter().any(|context| {
+                context.contains("PopupMenu")
+                    || context.contains("Select")
+                    || (close && context.contains("Input"))
+            }) {
+                return;
+            }
+            let _ = client.update(cx, |this, cx| {
+                let Page::Remote(tab) = this.page else { return };
+                let remote = this.remotes.get(&tab);
+                if this.tab_shortcuts_blocked
+                    || this.notifications.modal_open()
+                    || this
+                        .forwards
+                        .get(&tab)
+                        .is_some_and(|f| f.confirming_fingerprint())
+                    || remote.is_some_and(|r| {
+                        r.browser.menu_open()
+                            || r.auth_kind().is_some()
+                            || matches!(r.phase, Phase::Fingerprint(_))
+                    })
+                {
+                    return;
+                }
+                if close {
+                    if this
+                        .local_tabs
+                        .get(&tab)
+                        .is_some_and(|local| local.is_alternate(cx))
+                        || remote
+                            .and_then(|r| r.terminal.as_ref())
+                            .is_some_and(|term| term.read(cx).is_alternate())
+                    {
+                        return;
+                    }
+                    this.close_remote(tab, cx);
+                    if let Page::Remote(next) = this.page {
+                        this.focus_remote_tab(next, window, cx);
+                    }
+                } else {
+                    this.cycle_terminal_tabs(mods.shift, window, cx);
+                }
+                window.prevent_default();
+                cx.stop_propagation();
+            });
+        })
+        .detach();
+    }
+
+    fn cycle_terminal_tabs(
         &mut self,
         previous: bool,
         window: &mut Window,

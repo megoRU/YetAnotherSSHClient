@@ -1,5 +1,4 @@
 use super::*;
-use gpui_component::tooltip::Tooltip;
 use std::sync::{
     Mutex,
     atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -330,7 +329,7 @@ impl Client {
                             c.button("clear-sftp-tasks", c.t("sftp.clear"), false)
                                 .h(px(26.))
                                 .px(px(10.))
-                                .text_size(px(c.font() - 3.))
+                                .text_size(px(c.small_font(3.)))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     if let Some(transfers) = this.transfers_mut(tab) {
                                         transfers.retain_mut(|group| {
@@ -405,7 +404,7 @@ impl Client {
                         div()
                             .truncate()
                             .font_weight(FontWeight::BOLD)
-                            .text_size(px(c.font() - 1.))
+                            .text_size(px(c.small_font(1.)))
                             .child(title),
                     )
                     .child(self.transfer_action(tab, group, None, cx)),
@@ -500,14 +499,14 @@ impl Client {
                             .min_w_0()
                             .truncate()
                             .font_weight(FontWeight::BOLD)
-                            .text_size(px(c.font() - 1.))
+                            .text_size(px(c.small_font(1.)))
                             .child(item.label.clone()),
                     )
                     .child(
                         div()
                             .flex_none()
                             .text_color(rgb(badge_color))
-                            .text_size(px(c.font() - 3.))
+                            .text_size(px(c.small_font(3.)))
                             .font_weight(FontWeight::BOLD)
                             .child(mark),
                     )
@@ -535,7 +534,7 @@ impl Client {
                 row()
                     .justify_between()
                     .gap(px(5.))
-                    .text_size(px(c.font() - 3.))
+                    .text_size(px(c.small_font(3.)))
                     .text_color(rgb(p.muted))
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(
@@ -558,28 +557,24 @@ impl Client {
         let group_id = group.id.clone();
         let item_id = item.map(|item| item.id.clone());
         let cancel = item.map_or_else(|| group.active(), TransferItem::active);
-        let title = c.t("common.cancel");
+        let title = c.t(if !cancel {
+            "sftp.dismissTransfer"
+        } else if item.is_none() {
+            "sftp.cancelGroup"
+        } else {
+            "sftp.cancelItem"
+        });
         let p = c.ui.palette();
-        let foreground = rgb(p.text);
-        let tooltip_bg = Hsla::from(rgb(p.background)).blend(rgba(0x00000040).into());
         let disabled = cancel && group.cancelled.load(Ordering::Relaxed);
         c.icon_button(
             SharedString::from(item_id.clone().unwrap_or_else(|| group_id.clone())),
             "x",
             14.,
+            title,
         )
-        .size(px(18.))
+        .size(px(26.))
         .flex_none()
         .text_color(rgb(p.muted))
-        .when(cancel, |d| {
-            d.tooltip(move |w, cx| {
-                Tooltip::new(title.clone())
-                    .bg(tooltip_bg)
-                    .text_color(foreground)
-                    .rounded(px(6.))
-                    .build(w, cx)
-            })
-        })
         .when(disabled, |d| d.cursor_default().opacity(0.35))
         .when(!disabled, |d| {
             d.hover(move |d| d.bg(rgb(p.hover)).text_color(rgb(p.text)))

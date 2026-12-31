@@ -159,7 +159,6 @@ pub(super) enum Source {
 
 pub(super) struct Terminal {
     client: WeakEntity<Client>,
-    tab: usize,
     source: Source,
     focus: FocusHandle,
     geometry: Option<Geometry>,
@@ -187,7 +186,6 @@ impl EventEmitter<Status> for Terminal {}
 impl Terminal {
     pub fn new(
         client: WeakEntity<Client>,
-        tab: usize,
         source: Source,
         history: u32,
         cx: &mut Context<Self>,
@@ -208,7 +206,6 @@ impl Terminal {
         );
         Self {
             client,
-            tab,
             source,
             focus: cx.focus_handle(),
             geometry: None,

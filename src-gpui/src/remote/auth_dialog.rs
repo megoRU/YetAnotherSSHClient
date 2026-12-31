@@ -271,7 +271,7 @@ impl Remote {
                 form = form.child(
                     div()
                         .text_color(rgb(p.muted))
-                        .text_size(px(c.font() * 0.9))
+                        .text_size(px((c.font() * 0.9).max(10.)))
                         .whitespace_normal()
                         .child(text.clone()),
                 );
@@ -287,8 +287,8 @@ impl Remote {
                     .px(px(12.))
                     .py(px(10.))
                     .rounded(px(10.))
-                    .text_size(px(c.font() * 0.9))
-                    .bg(rgb(0xef4444))
+                    .text_size(px((c.font() * 0.9).max(10.)))
+                    .bg(rgb(0xdc2626))
                     .text_color(rgb(0xffffff))
                     .child(hint),
             );
@@ -300,7 +300,7 @@ impl Remote {
             .gap(px(6.))
             .child(
                 div()
-                    .text_size(px(c.font() * 0.93))
+                    .text_size(px((c.font() * 0.93).max(10.)))
                     .child(if dialog.key_tab {
                         c.t("terminal.authPrivateKey")
                     } else {
@@ -386,9 +386,9 @@ impl Remote {
                     .px(px(12.))
                     .rounded(px(8.))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_size(px(c.font() - 1.))
+                    .text_size(px(c.small_font(1.)))
                     .text_color(rgb(p.muted))
-                    .when(active, |d| d.bg(rgb(p.accent)).text_color(rgb(0xffffff)))
+                    .when(active, |d| d.bg(rgb(p.primary)).text_color(rgb(0xffffff)))
                     .when(key_tab, |d| d.child(icon("key-round", 15.)))
                     .child(c.t(label))
                     .when(!busy && !active, |d| {

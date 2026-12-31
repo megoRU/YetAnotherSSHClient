@@ -17,6 +17,7 @@ fn main() {
     for (dir, prefix, extension) in [
         ("assets/icons", "", ".svg"),
         ("../public/icons/os", "os/", ".svg"),
+        ("../public/icons", "", "32x32.png"),
         ("../public/icons", "", "48x48.png"),
         ("../public/icons", "", "128x128.png"),
     ] {

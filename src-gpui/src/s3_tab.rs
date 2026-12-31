@@ -161,6 +161,22 @@ impl Client {
     ) {
         let tab = self.next_tab;
         self.next_tab += 1;
+        let form = self.new_s3_tab(tab, original, w, cx);
+        self.s3_tabs.insert(tab, form);
+        self.page = Page::Remote(tab);
+        if !edit {
+            self.connect_s3(tab, w, cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn new_s3_tab(
+        &self,
+        tab: usize,
+        original: Option<SshConfig>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> S3Tab {
         let settings = original.as_ref().and_then(|server| server.s3.as_ref());
         let draft = Draft {
             name: input(
@@ -244,32 +260,24 @@ impl Client {
         draft
             .secret
             .update(cx, |field, cx| field.set_placeholder(placeholder, w, cx));
-        self.s3_tabs.insert(
-            tab,
-            S3Tab {
-                draft,
-                original,
-                storage: None,
-                location: Location::default(),
-                listing: Rc::default(),
-                selected: None,
-                scroll: UniformListScrollHandle::new(),
-                show_connection: false,
-                pending: None,
-                refresh_rotation: None,
-                transfers: Vec::new(),
-                status: "common.loading",
-                error: None,
-                dialog: None,
-                overwrite: None,
-                menu: None,
-            },
-        );
-        self.page = Page::Remote(tab);
-        if !edit {
-            self.connect_s3(tab, w, cx);
+        S3Tab {
+            draft,
+            original,
+            storage: None,
+            location: Location::default(),
+            listing: Rc::default(),
+            selected: None,
+            scroll: UniformListScrollHandle::new(),
+            show_connection: false,
+            pending: None,
+            refresh_rotation: None,
+            transfers: Vec::new(),
+            status: "common.loading",
+            error: None,
+            dialog: None,
+            overwrite: None,
+            menu: None,
         }
-        cx.notify();
     }
 
     pub(super) fn close_s3(&mut self, tab: usize) -> bool {
@@ -452,6 +460,7 @@ impl Client {
                     );
                     return;
                 }
+                this.inactive_forms.remove(&tab);
                 state.original = saved;
                 state.storage = Some(storage);
                 state.location = location;
@@ -930,6 +939,19 @@ impl S3Tab {
         self.original.as_ref().filter(|profile| profile.id.is_some())
     }
 
+    pub(super) fn can_switch_protocol(&self) -> bool {
+        self.original.is_none()
+            && self.storage.is_none()
+            && self.pending.is_none()
+            && !self.show_connection
+    }
+
+    pub(super) fn mask_secret(&self, w: &mut Window, cx: &mut App) {
+        self.draft
+            .secret
+            .update(cx, |field, cx| field.set_masked(true, w, cx));
+    }
+
     pub fn title(&self, c: &Client, cx: &App) -> String {
         let name = self.draft.name.read(cx).value();
         if name.trim().is_empty() {
@@ -1041,7 +1063,7 @@ impl S3Tab {
                                 .child(
                                     div()
                                         .truncate()
-                                        .text_size(px(c.font() - 1.))
+                                        .text_size(px(c.small_font(1.)))
                                         .text_color(rgb(p.muted))
                                         .child(format!("S3 {}", endpoint.trim())),
                                 ),
@@ -1082,7 +1104,7 @@ impl S3Tab {
         let heading = |key| {
             div()
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_size(px(c.font() - 2.))
+                .text_size(px(c.small_font(2.)))
                 .text_color(rgb(p.muted))
                 .mb(px(10.))
                 .child(c.t(key).to_uppercase())
@@ -1159,7 +1181,7 @@ impl S3Tab {
                             )
                             .child(
                                 div()
-                                    .text_size(px(c.font() - 1.))
+                                    .text_size(px(c.small_font(1.)))
                                     .text_color(rgb(p.muted))
                                     .child(c.t("s3.pathStyleHint")),
                             ),
@@ -1199,6 +1221,7 @@ impl S3Tab {
                                     "s3-secret-toggle",
                                     if masked { "eye" } else { "eye-off" },
                                     18.,
+                                    c.t(if masked { "connection.showSecret" } else { "connection.hideSecret" }),
                                 )
                                 .absolute()
                                 .right(px(5.))
@@ -1234,7 +1257,7 @@ impl S3Tab {
                                 )
                                 .child(
                                     div()
-                                        .text_size(px(c.font() - 1.))
+                                        .text_size(px(c.small_font(1.)))
                                         .text_color(rgb(p.muted))
                                         .child(c.t("gpui.favoriteCredentials")),
                                 ),
@@ -1261,31 +1284,7 @@ impl S3Tab {
             .p(px(
                 (f32::from(w.viewport_size().width) * 0.03).clamp(16., 36.)
             ))
-            .child(
-                row()
-                    .gap(px(15.))
-                    .mb(px(20.))
-                    .child(
-                        center()
-                            .size(px(50.))
-                            .rounded(px(12.))
-                            .bg(rgb(p.accent))
-                            .text_color(rgb(0xffffff))
-                            .child(icon("box", 28.)),
-                    )
-                    .child(
-                        column()
-                            .flex_1()
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_size(px(c.font() * 1.5))
-                                    .child(c.t("s3.connectionTitle")),
-                            )
-                            .child(div().text_color(rgb(p.muted)).child(c.t("s3.subtitle"))),
-                    ),
-            )
+            .child(c.connection_header(tab, self.can_switch_protocol(), cx))
             .child(c.surface().rounded(px(12.)).p(px(15.)).child(general))
             .when_some(self.error.as_ref(), |d, error| {
                 d.child(
@@ -1301,12 +1300,18 @@ impl S3Tab {
                     .gap(px(15.))
                     .child(
                         c.button("s3-save", icon("save", 20.), false)
+                            .role(Role::Button)
                             .flex_1()
                             .h(px(28. + c.font() * 1.5))
                             .child(c.t("common.save"))
                             .when(!can_save, |d| d.opacity(0.5).cursor_default())
                             .when(can_save, |d| {
-                                d.on_click(cx.listener(move |this, _, _, cx| this.save_s3(tab, cx)))
+                                d.focusable()
+                                    .tab_stop(true)
+                                    .focus_visible(|d| d.border_2().border_color(rgb(p.text)))
+                                    .on_click(
+                                        cx.listener(move |this, _, _, cx| this.save_s3(tab, cx)),
+                                    )
                             }),
                     )
                     .child(
@@ -1323,10 +1328,14 @@ impl S3Tab {
                             "connection.connect"
                         }))
                         .when(!can_connect, |d| d.opacity(0.5).cursor_default())
+                        .role(Role::Button)
                         .when(can_connect, |d| {
-                            d.on_click(
-                                cx.listener(move |this, _, w, cx| this.connect_s3(tab, w, cx)),
-                            )
+                            d.focusable()
+                                .tab_stop(true)
+                                .focus_visible(|d| d.border_2().border_color(rgb(0xffffff)))
+                                .on_click(
+                                    cx.listener(move |this, _, w, cx| this.connect_s3(tab, w, cx)),
+                                )
                         }),
                     ),
             );
@@ -1334,7 +1343,7 @@ impl S3Tab {
             div()
                 .size_full()
                 .overflow_y_scrollbar()
-                .id(("s3-form", tab))
+                .id(("connection", tab))
                 .child(form),
         )
     }
@@ -1349,16 +1358,6 @@ impl S3Tab {
             .selected
             .and_then(|index| self.listing.entries.get(index))
             .filter(|entry| entry.kind != Kind::Bucket);
-        let action = |id, glyph, label| {
-            c.button(id, icon(glyph, 16.), false)
-                .h(px(32.))
-                .child(c.t(label))
-        };
-        let entry_action = |id, glyph, label| {
-            action(id, glyph, label).when(!editable || entry.is_none(), |d| {
-                d.opacity(0.45).cursor_default()
-            })
-        };
         let location = self.location.clone();
         let fixed_bucket = !self.draft.bucket.read(cx).value().trim().is_empty();
         let parent = if !location.prefix.is_empty() {
@@ -1377,14 +1376,14 @@ impl S3Tab {
         } else {
             None
         };
-        let mut toolbar = row()
+        let toolbar = row()
             .h(px(54.))
             .gap(px(8.))
             .px(px(12.))
             .border_b_1()
             .border_color(rgba(border))
             .child(
-                c.icon_button("s3-back", "arrow-up", 18.0)
+                c.icon_button("s3-back", "arrow-up", 18., c.t("sftp.parentDir"))
                     .when(!editable || parent.is_none(), |d| {
                         d.opacity(0.4).cursor_default()
                     })
@@ -1397,6 +1396,14 @@ impl S3Tab {
             .child(
                 center()
                     .id("s3-refresh")
+                    .role(Role::Button)
+                    .aria_label(c.t("sftp.refresh"))
+                    .tooltip({
+                        let label = c.t("sftp.refresh");
+                        move |window, cx| gpui_component::tooltip::Tooltip::new(label.clone()).build(window, cx)
+                    })
+                    .when(editable, |d| d.focusable().tab_stop(true)
+                        .focus_visible(|d| d.border_2().border_color(rgb(p.text))))
                     .rounded(px(6.))
                     .size(px(28.))
                     .cursor_pointer()
@@ -1484,48 +1491,106 @@ impl S3Tab {
                     ));
             }
         }
-        toolbar = toolbar
-            .child(
-                action("s3-new-folder", "folder-plus", "sftp.newFolder")
-                    .when(!editable || !in_bucket, |d| {
-                        d.opacity(0.45).cursor_default()
-                    })
-                    .when(editable && in_bucket, |d| {
-                        d.on_click(
-                            cx.listener(move |this, _, w, cx| this.s3_folder_dialog(tab, w, cx)),
-                        )
-                    }),
-            )
-            .child(
-                action("s3-upload", "upload", "sftp.upload")
-                    .when(!editable || !in_bucket, |d| {
-                        d.opacity(0.45).cursor_default()
-                    })
-                    .when(editable && in_bucket, |d| {
-                        d.on_click(
-                            cx.listener(move |this, _, w, cx| this.pick_s3_upload(tab, w, cx)),
-                        )
-                    }),
-            )
-            .child(
-                entry_action("s3-download", "download", "sftp.download")
-                    .when_some(entry.cloned().filter(|_| editable), |d, entry| {
-                        d.on_click(cx.listener(move |this, _, w, cx| {
-                            this.pick_s3_download(tab, entry.clone(), w, cx)
-                        }))
-                    }),
-            )
-            .child(
-                entry_action("s3-delete", "trash-2", "common.delete")
-                    .text_color(rgb(0xef4444))
-                    .when_some(entry.cloned().filter(|_| editable), |d, entry| {
-                        d.on_click(cx.listener(move |this, _, _, cx| {
-                            this.s3_tabs.get_mut(&tab).unwrap().dialog =
-                                Some(Dialog::Delete(entry.clone()));
-                            cx.notify();
-                        }))
-                    }),
-            );
+        let actions = [
+            ("s3-new-folder", "folder-plus", "sftp.newFolder", in_bucket),
+            ("s3-upload", "upload", "sftp.upload", in_bucket),
+            ("s3-download", "download", "sftp.download", entry.is_some()),
+            ("s3-delete", "trash-2", "common.delete", entry.is_some()),
+        ];
+        let entry = entry.cloned();
+        let listing = Rc::downgrade(&self.listing);
+        let selected = self.selected;
+        let client = cx.weak_entity();
+        let run = move |id: &'static str, w: &mut Window, cx: &mut App| {
+            let _ = client.update(cx, |this, cx| {
+                if this.page != Page::Remote(tab) {
+                    return;
+                }
+                let Some(state) = this.s3_tabs.get_mut(&tab) else {
+                    return;
+                };
+                if state.pending.is_some()
+                    || state.dialog.is_some()
+                    || state.menu.is_some()
+                    || state.selected != selected
+                    || !listing.ptr_eq(&Rc::downgrade(&state.listing))
+                {
+                    return;
+                }
+                match (id, &entry) {
+                    ("s3-new-folder", _) => this.s3_folder_dialog(tab, w, cx),
+                    ("s3-upload", _) => this.pick_s3_upload(tab, w, cx),
+                    ("s3-download", Some(entry)) => {
+                        this.pick_s3_download(tab, entry.clone(), w, cx)
+                    }
+                    ("s3-delete", Some(entry)) => {
+                        state.dialog = Some(Dialog::Delete(entry.clone()));
+                        cx.notify();
+                    }
+                    _ => {}
+                }
+            });
+        };
+        let buttons = actions.map(|(id, glyph, key, enabled)| {
+            let run = run.clone();
+            c.button(id, icon(glyph, 16.), false)
+                .role(Role::Button)
+                .h(px(32.))
+                .child(c.t(key))
+                .when(id == "s3-delete", |d| d.text_color(rgb(0xef4444)))
+                .when(!editable || !enabled, |d| d.opacity(0.45).cursor_default())
+                .when(editable && enabled, |d| {
+                    d.focusable()
+                        .tab_stop(true)
+                        .focus_visible(|d| d.border_1().border_color(rgb(p.text)))
+                        .on_click(move |_, w, cx| run(id, w, cx))
+                })
+        });
+        let labels = actions.map(|(_, _, key, _)| c.t(key));
+        let menu = gpui_component::button::Button::new("s3-more")
+            .icon(icon("ellipsis", 18.))
+            .accessibility_label(c.t("s3.actions"))
+            .tooltip(c.t("s3.actions"))
+            .tab_stop(true)
+            .size(px(32.));
+        let upload = c
+            .icon_button("s3-upload-compact", "upload", 18., c.t("sftp.upload"))
+            .when(!editable || !in_bucket, |d| {
+                d.opacity(0.45).cursor_default()
+            })
+            .when(editable && in_bucket, |d| {
+                let run = run.clone();
+                d.on_click(move |_, w, cx| run("s3-upload", w, cx))
+            });
+        let threshold = px(440. + 25. * c.font());
+        let toolbar = container_query(move |size, _, _| {
+            use gpui_component::menu::{DropdownMenu, PopupMenuItem};
+            if size.width >= threshold {
+                toolbar.children(buttons)
+            } else {
+                toolbar.child(upload).child(menu.dropdown_menu_with_anchor(
+                    Anchor::TopRight,
+                    move |mut menu, _, _| {
+                        for ((id, glyph, _, enabled), label) in actions.iter().copied().zip(&labels)
+                        {
+                            if id == "s3-upload" {
+                                continue;
+                            }
+                            let run = run.clone();
+                            menu = menu.item(
+                                PopupMenuItem::new(label.clone())
+                                    .icon(icon(glyph, 16.))
+                                    .disabled(!editable || !enabled)
+                                    .on_click(move |_, w, cx| run(id, w, cx)),
+                            );
+                        }
+                        menu
+                    },
+                ))
+            }
+        })
+        .h(px(54.))
+        .flex_none();
         let cell = |width: f32| {
             div()
                 .min_w_0()

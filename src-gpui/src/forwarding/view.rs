@@ -40,7 +40,7 @@ impl ForwardTab {
             .child(
                 div()
                     .mb(px(10.))
-                    .text_size(px(client.font() - 1.))
+                    .text_size(px(client.small_font(1.)))
                     .text_color(rgb(p.muted))
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(title.to_uppercase()),
@@ -88,9 +88,9 @@ impl ForwardTab {
             Client::button_with_colors(
                 "forward-toggle",
                 caption,
-                rgb(0xef4444),
+                rgb(0xdc2626),
                 rgb(0xffffff),
-                rgb(0xef4444).into(),
+                rgb(0xb91c1c).into(),
             )
         } else {
             client.button("forward-toggle", caption, true)
@@ -158,7 +158,7 @@ impl ForwardTab {
                                             .border_color(rgba(0xef444459))
                                             .bg(rgba(0xff00001a))
                                             .text_color(rgb(0xef4444))
-                                            .text_size(px(client.font() - 1.))
+                                            .text_size(px(client.small_font(1.)))
                                             .child(format!(
                                                 "{}: {}",
                                                 client.t("forward.error"),
@@ -186,7 +186,7 @@ impl ForwardTab {
         }?
         .to_string();
         let p = client.ui.palette();
-        let size = px(client.font() * 0.92);
+        let size = px((client.font() * 0.92).max(10.));
         Some(
             row()
                 .id("forward-open-url")
@@ -242,7 +242,7 @@ impl ForwardTab {
             .previous
             .as_ref()
             .filter(|&value| value != &fingerprint.value);
-        let secondary = px(client.font() * 0.9);
+        let secondary = px((client.font() * 0.9).max(10.));
         let fingerprint_value = |id: &'static str, value: &str| {
             div()
                 .px(px(12.))
@@ -325,6 +325,9 @@ impl ForwardTab {
             }))
             .child(
                 column()
+                    .id(("forward-fingerprint", tab))
+                    .max_h(relative(0.96))
+                    .overflow_y_scrollbar()
                     .w(px(520.))
                     .max_w(relative(0.9))
                     .px(px(24.))
@@ -335,7 +338,11 @@ impl ForwardTab {
                         div()
                             .text_size(px(client.font() * 1.2))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child(client.t("terminal.fingerprintChangedTitle")),
+                            .child(client.t(if previous.is_some() {
+                                "terminal.fingerprintChangedTitle"
+                            } else {
+                                "terminal.fingerprintTitle"
+                            })),
                     )
                     .child(server)
                     .when_some(previous, |panel, previous| {
@@ -345,7 +352,7 @@ impl ForwardTab {
                                     .px(px(12.))
                                     .py(px(10.))
                                     .rounded(px(10.))
-                                    .bg(rgb(0xef4444))
+                                    .bg(rgb(0xdc2626))
                                     .text_color(rgb(0xffffff))
                                     .text_size(secondary)
                                     .child(client.t("terminal.fingerprintChangedWarning")),
@@ -396,7 +403,7 @@ impl ForwardTab {
                                         .border_color(rgba(p.border))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .child(icon("shield-check", 16.).text_color(rgb(p.accent)))
-                                        .child(client.t("terminal.fingerprintTitle")),
+                                        .child(client.t("terminal.fingerprintValue")),
                                 )
                                 .child(fingerprint_value(
                                     "forward-fingerprint-value",
