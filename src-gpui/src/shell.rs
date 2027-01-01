@@ -3,10 +3,25 @@ use gpui_component::ElementExt;
 use std::{cell::Cell, rc::Rc};
 
 pub(super) const TITLE_BAR_HEIGHT: Pixels = px(52.);
-pub(super) const CONTROL_SIZE: Pixels = px(36.);
-pub(super) const CONTROL_RADIUS: Pixels = px(9.);
+const CONTROL_SIZE: Pixels = px(36.);
+const CONTROL_RADIUS: Pixels = px(9.);
 const ARROW_WIDTH: Pixels = px(24.);
 const BAR_GAP: Pixels = px(8.);
+
+// Все действия справа в заголовке переключаются между двумя размерами вместе.
+pub(super) fn title_action(id: &'static str, label_size: Option<f32>) -> (Stateful<Div>, f32) {
+    let button = center().id(id).h(CONTROL_SIZE).rounded(CONTROL_RADIUS);
+    if let Some(size) = label_size {
+        let button = button
+            .gap(px(8.))
+            .px(px(12.))
+            .text_size(px(size))
+            .font_weight(FontWeight::SEMIBOLD);
+        (button, 20.)
+    } else {
+        (button.w(CONTROL_SIZE), 22.)
+    }
+}
 
 #[derive(Default)]
 pub(super) struct TabStrip {
@@ -512,24 +527,20 @@ impl Client {
                 } else {
                     px(0.)
                 };
-            let narrow = tab_count > 0 && window.viewport_size().width < px(860.);
-            let update_font = label_size.clamp(12., if narrow { 13. } else { 16. });
+            let spare = window.viewport_size().width - tab_space - px(440. + 24. * label_size);
+            // Резервируем место под самый длинный статус, чтобы подписи не прыгали при загрузке.
+            let update_labels = spare >= px(60. + 17. * label_size);
             let update = if self.page == Page::Home {
-                self.title_bar_update(update_font, cx)
+                self.title_bar_update(update_labels.then_some(label_size), cx)
             } else {
                 None
             };
             let show_dot = update.is_none() && self.settings_state.has_available_update();
-            // Резервируем место под самый длинный статус, чтобы подписи не прыгали при загрузке.
-            let update_space = if update.is_some() {
-                px(60. + 17. * update_font)
-            } else if show_dot {
-                px(16.)
+            let labels = if update.is_some() {
+                update_labels
             } else {
-                px(0.)
+                spare >= px(if show_dot { 16. } else { 0. })
             };
-            let navigation_space = px(440. + 24. * label_size) + update_space;
-            let labels = window.viewport_size().width >= navigation_space + tab_space;
             let mut actions =
                 row()
                     .flex_none()
@@ -555,27 +566,18 @@ impl Client {
                     label.clone()
                 };
                 let active = page == Some(self.page);
-                let button = center()
-                    .id(id)
+                let (button, icon_size) = title_action(id, labels.then_some(label_size));
+                let button = button
                     .role(Role::Button)
                     .aria_label(title)
                     .focusable()
                     .tab_stop(true)
                     .focus_visible(|d| d.border_2().border_color(rgb(text)))
                     .cursor_pointer()
-                    .h(CONTROL_SIZE)
-                    .rounded(CONTROL_RADIUS)
-                    .gap(px(8.))
                     .bg(rgb(if active { hover } else { surface }))
                     .hover(move |d| d.bg(rgb(hover)))
-                    .child(icon(id, if labels { 20. } else { 22. }))
-                    .when(labels, |d| {
-                        d.px(px(12.))
-                            .text_size(px(label_size))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(label)
-                    })
-                    .when(!labels, |d| d.w(CONTROL_SIZE))
+                    .child(icon(id, icon_size))
+                    .when(labels, |d| d.child(label))
                     .when(indicator, |d| {
                         let dot = div()
                             .flex_none()

@@ -219,27 +219,30 @@ impl Client {
 
     pub(crate) fn title_bar_update(
         &self,
-        font_size: f32,
+        label_size: Option<f32>,
         cx: &Context<Self>,
     ) -> Option<Stateful<Div>> {
         use ReleaseCheck::*;
         let state = &self.settings_state.release_check;
-        let (label, glyph) = match state {
-            Available => (self.t("settings.updateAvailable"), Some("download")),
+        let (label, glyph, percent) = match state {
+            Available => (self.t("settings.updateAvailable"), Some("update-download"), None),
             Downloading(progress) => {
                 let text = self.t("settings.updateDownloading");
-                let label = match *progress {
+                let percent = match *progress {
                     Progress::Downloading(done, Some(total)) if total > 0 => {
-                        let percent = (done.saturating_mul(100) / total).min(100);
-                        format!("{percent}% {text}")
+                        Some((done.saturating_mul(100) / total).min(100))
                     }
-                    Progress::Downloading(..) => text,
+                    Progress::Downloading(..) => None,
                     // Файл уже скачан. До проверки подписи установку не предлагаем.
-                    Progress::Verifying => format!("100% {text}"),
+                    Progress::Verifying => Some(100),
                 };
-                (label, None)
+                let label = match percent {
+                    Some(value) => format!("{value}% {text}"),
+                    None => text,
+                };
+                (label, None, percent)
             }
-            Ready(_) | Installing => (self.t("settings.updateInstall"), Some("refresh-cw")),
+            Ready(_) | Installing => (self.t("settings.updateInstall"), Some("refresh-cw"), None),
             Idle | Pending | NoUpdate | Failed(_) => return None,
         };
         let install = matches!(state, Ready(_) | Installing);
@@ -253,29 +256,25 @@ impl Client {
             Installing | Downloading(Progress::Verifying) => self.release_status(),
             _ => label.clone(),
         };
-        let mut control = center()
-            .id(if install {
-                "title-install"
-            } else {
-                "title-update"
-            })
+        let id = if install { "title-install" } else { "title-update" };
+        let (control, icon_size) = shell::title_action(id, label_size);
+        let mut control = control
             .role(if glyph.is_some() && !matches!(state, Installing) {
                 Role::Button
             } else {
                 Role::Status
             })
-            .aria_label(name)
-            .h(shell::CONTROL_SIZE)
-            .rounded(shell::CONTROL_RADIUS)
-            .gap(px(8.))
-            .px(px(12.))
-            .text_size(px(font_size))
-            .font_weight(FontWeight::SEMIBOLD)
+            .aria_label(name.clone())
+            .when(label_size.is_none(), |d| {
+                d.tooltip(move |window, cx| {
+                    gpui_component::tooltip::Tooltip::new(name.clone()).build(window, cx)
+                })
+            })
             .bg(rgb(p.surface))
             .text_color(rgb(p.text));
         if let Some(glyph) = glyph {
             control = control
-                .child(icon(glyph, 18.))
+                .child(icon(glyph, icon_size))
                 .when(highlighted, |d| {
                     d.bg(rgb(ui::UPDATE_MINT))
                         .text_color(rgb(0x101116))
@@ -295,18 +294,24 @@ impl Client {
                         }))
                 })
                 .when(!highlighted, |d| d.text_color(rgb(p.muted)));
+        } else if let (None, Some(percent)) = (label_size, percent) {
+            control = control
+                .text_size(px(11.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(format!("{percent}%"));
         } else if cx.reduce_motion() {
-            control =
-                control.child(icon("loader-circle", 18.).text_color(rgb(p.update_indicator())));
+            control = control.child(
+                icon("loader-circle", icon_size).text_color(rgb(p.update_indicator())),
+            );
         } else {
             control = control.child(remote::connection_spinner(
                 "title-update-progress",
-                18.,
+                icon_size,
                 p.update_indicator(),
                 850,
             ));
         }
-        Some(control.child(label))
+        Some(control.when(label_size.is_some(), |d| d.child(label)))
     }
 
     pub(super) fn release_check_view(&self, cx: &Context<Self>) -> Div {
