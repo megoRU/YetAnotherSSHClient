@@ -246,9 +246,13 @@ impl Remote {
             && let Some(server) = config.favorites.iter_mut().find(|s| catalog::same_server(s, original))
         {
             if item.category_id == original.category_id { item.category_id.clone_from(&server.category_id); }
-            if item.fingerprint == original.fingerprint
-                && item.host == server.host && item.effective_port() == server.effective_port()
-            { item.fingerprint.clone_from(&server.fingerprint); }
+            if item.host == server.host && item.effective_port() == server.effective_port() {
+                if item.fingerprint == original.fingerprint {
+                    item.fingerprint.clone_from(&server.fingerprint);
+                }
+                // ОС могла определиться, пока форма редактирования была открыта.
+                item.os_pretty_name.clone_from(&server.os_pretty_name);
+            }
             *server = item;
         } else if original.is_none() {
             config.favorites.push(item);
@@ -274,6 +278,7 @@ impl Remote {
             let path = d.directory.read(cx).value().trim().to_owned();
             SshConfig {
                 name: d.name.read(cx).value().trim().into(),
+                os_pretty_name: self.unsaved_os.clone(),
                 category_id: (!d.category.is_empty()).then(|| d.category.clone()),
                 sftp_default_directory: (!path.is_empty()).then_some(path),
                 auth_type: Some(if d.key { "key" } else { "password" }.into()),
@@ -290,16 +295,21 @@ impl Remote {
             .parse()
             .unwrap_or_default();
         server.user = self.user.read(cx).value().trim().into();
-        // Не переносим авторизацию или доверие к хосту на другой адрес.
-        if self.saved.is_none()
-            && let Some(old) = &d.original
-            && self.same_endpoint(cx)
-        {
+        if self.saved.is_none() && let Some(old) = &d.original {
+            if server.os_pretty_name.is_none()
+                && server.host == old.host && server.effective_port() == old.effective_port()
+            {
+                server.os_pretty_name.clone_from(&old.os_pretty_name);
+            }
+            // Смена пользователя сохраняет иконку, но не авторизацию и доверие.
+            if !self.same_endpoint(cx) {
+                return server;
+            }
             server.fingerprint = old.fingerprint.clone();
-            server.os_pretty_name = old.os_pretty_name.clone();
             if old.auth_type_is_key() == d.key && d.key_path.is_none() {
                 return SshConfig {
                     name: server.name,
+                    os_pretty_name: server.os_pretty_name,
                     category_id: server.category_id,
                     sftp_default_directory: server.sftp_default_directory,
                     ..old.clone()

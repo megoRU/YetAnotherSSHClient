@@ -56,6 +56,9 @@ impl Client {
                         }
                     }
                     terminal::Status::Ready => {
+                        if remote.needs_server_os() {
+                            this.detect_server_os(tab, None, cx);
+                        }
                         if this.page == Page::Remote(tab) {
                             this.focus_remote_tab(tab, window, cx);
                         }

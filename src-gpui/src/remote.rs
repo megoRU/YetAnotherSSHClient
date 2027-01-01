@@ -13,6 +13,7 @@ mod file_actions;
 pub(crate) use file_actions::{OverwritePrompt, UploadQuestion, ask_overwrite};
 mod local_tab;
 mod monitor;
+mod server_os;
 mod sftp_connection;
 mod ssh_tab;
 mod terminal;
@@ -48,6 +49,7 @@ pub struct Remote {
     tab: usize,
     pending: Option<tokio::task::AbortHandle>,
     saved: Option<SshConfig>,
+    unsaved_os: Option<String>,
     draft: connection::Draft,
     host: Entity<InputState>,
     port: Entity<InputState>,
@@ -225,6 +227,7 @@ impl Client {
                 tab,
                 pending: None,
                 saved,
+                unsaved_os: None,
                 files,
                 phase: Phase::Form,
                 approved_fingerprint: None,
@@ -625,6 +628,7 @@ impl Client {
             r.browser.focus_list(window, cx);
         }
         r.browser.set_directory_loading(true, cx);
+        let detect_os = r.dir.path.is_empty() && r.needs_server_os();
         let conn = conn.clone();
         self.request(
             tab,
@@ -642,15 +646,16 @@ impl Client {
                             yassh_gpui::i18n::t("errors.readdirError", &[("message", &message)])
                         })?;
                     let entries = files::readdir_for_browser(&sftp, &path).await?;
-                    Ok(Directory {
+                    let dir = Directory {
                         path,
                         entries: entries.into(),
-                    })
+                    };
+                    Ok((dir, detect_os.then_some(sftp)))
                 })
                 .await
                 .map_err(|_| "common.tcpTimeout".to_owned())?
             },
-            move |this, dir, window, cx| {
+            move |this, (dir, sftp), window, cx| {
                 let remote = this.remotes.get_mut(&tab).unwrap();
                 let opened = remote.dir.path.is_empty();
                 if remote.dir.path != dir.path {
@@ -663,6 +668,9 @@ impl Client {
                 if opened && let Phase::Ready(connection) = &remote.phase {
                     let connection = connection.clone();
                     this.watch_sftp_connection(tab, connection, window, cx);
+                }
+                if let Some(sftp) = sftp {
+                    this.detect_server_os(tab, Some(sftp), cx);
                 }
             },
             window,
