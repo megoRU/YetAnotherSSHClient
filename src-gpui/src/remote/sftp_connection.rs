@@ -1,6 +1,24 @@
 use super::*;
 use super::file_actions::FileDialog;
 use gpui_component::text::TextView;
+use russh_sftp::{client::error::Error as SftpError, protocol::StatusCode};
+
+impl RequestError {
+    pub(super) fn sftp(key: &str, error: SftpError) -> Self {
+        let reconnect = match &error {
+            SftpError::Status(status) => matches!(
+                status.status_code,
+                StatusCode::ConnectionLost | StatusCode::NoConnection
+            ),
+            SftpError::IO(_) | SftpError::Timeout | SftpError::UnexpectedBehavior(_) => true,
+            _ => false,
+        };
+        Self {
+            message: yassh_gpui::i18n::t(key, &[("message", &error.to_string())]),
+            reconnect,
+        }
+    }
+}
 
 impl Client {
     pub(super) fn retry_sftp(&mut self, tab: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -10,7 +28,7 @@ impl Client {
         if remote.pending.is_some() {
             return;
         }
-        remote.sftp_reconnect = None;
+        remote.reconnect_at = None;
         if let Phase::Ready(connection) = &remote.phase {
             if !connection.is_closed() {
                 let path = remote
@@ -42,6 +60,7 @@ impl Client {
         {
             if !catalog::same_server(saved, server) || saved.auth_type != server.auth_type {
                 remote.approved_fingerprint = None;
+                remote.forwarding_auth = Arc::default();
                 remote.auth_dialog = AuthDialog::default();
                 remote
                     .secret
@@ -80,12 +99,18 @@ impl Client {
                         return false;
                     }
                     if !connection.is_closed() {
-                        this.collect_editor_changes(tab, window, cx);
+                        if !remote.dir.path.is_empty() {
+                            this.collect_editor_changes(tab, window, cx);
+                        }
                         return true;
                     }
                     if !remote.files {
                         return false;
                     }
+                    // После отмены таймера на экране ошибки не возобновляем попытки.
+                    let reconnect = !remote.dir.path.is_empty()
+                        || remote.pending.is_some()
+                        || remote.reconnect_at.is_some();
                     if let Some(request) = remote.pending.take() {
                         request.abort();
                     }
@@ -95,42 +120,14 @@ impl Client {
                     remote.browser.editors.clear();
                     remote.browser.dismiss_menu();
                     remote.browser.set_directory_loading(false, cx);
-                    remote.error = Some("sftp.connectionClosed".into());
-                    this.schedule_sftp_reconnect(tab, window, cx);
+                    if reconnect {
+                        remote.error = Some("sftp.connectionClosed".into());
+                        this.schedule_reconnect(tab, window, cx);
+                    }
                     cx.notify();
                     false
                 });
                 if !matches!(watching, Ok(true)) {
-                    break;
-                }
-            }
-        })
-        .detach();
-    }
-
-    fn schedule_sftp_reconnect(&mut self, tab: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let deadline = cx.background_executor().now() + Duration::from_secs(5);
-        self.remotes.get_mut(&tab).unwrap().sftp_reconnect = Some(deadline);
-        cx.spawn_in(window, async move |this, cx| {
-            loop {
-                cx.background_executor().timer(Duration::from_secs(1)).await;
-                let waiting = this.update_in(cx, |this, window, cx| {
-                    if this
-                        .remotes
-                        .get(&tab)
-                        .and_then(|remote| remote.sftp_reconnect)
-                        != Some(deadline)
-                    {
-                        return false;
-                    }
-                    if cx.background_executor().now() >= deadline {
-                        this.connect(tab, window, cx);
-                        return false;
-                    }
-                    cx.notify();
-                    true
-                });
-                if !matches!(waiting, Ok(true)) {
                     break;
                 }
             }
@@ -418,7 +415,7 @@ impl Remote {
         let p = c.ui.palette();
         let tab = self.tab;
         let closed = self.error.as_deref() == Some("sftp.connectionClosed");
-        let countdown = self.sftp_reconnect.map(|deadline| {
+        let countdown = self.reconnect_at.map(|deadline| {
             deadline
                 .saturating_duration_since(cx.background_executor().now())
                 .as_secs_f64()
@@ -474,7 +471,7 @@ impl Remote {
                         .h(px(44.))
                         .px(px(22.))
                         .on_click(cx.listener(move |this, _, w, cx| {
-                            this.remotes.get_mut(&tab).unwrap().sftp_reconnect = None;
+                            this.remotes.get_mut(&tab).unwrap().reconnect_at = None;
                             this.edit_connection(edited.clone(), w, cx);
                         })),
                 )
@@ -644,5 +641,26 @@ impl Remote {
                             ),
                     ),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{RequestError, SftpError, StatusCode};
+
+    #[test]
+    fn повтор_при_потере_связи_но_не_при_ошибке_пути_или_прав() {
+        let retry = |error| RequestError::sftp("errors.readdirError", error).reconnect;
+        let status = |status_code| SftpError::Status(russh_sftp::protocol::Status {
+            id: 1,
+            status_code,
+            error_message: String::new(),
+            language_tag: String::new(),
+        });
+        assert!(retry(SftpError::Timeout));
+        assert!(retry(status(StatusCode::ConnectionLost)));
+        assert!(retry(status(StatusCode::NoConnection)));
+        assert!(!retry(status(StatusCode::NoSuchFile)));
+        assert!(!retry(status(StatusCode::PermissionDenied)));
     }
 }

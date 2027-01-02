@@ -63,7 +63,7 @@ pub struct WindowsWindowState {
     pub pending_surrogate: Cell<Option<u16>>,
     pub last_reported_modifiers: Cell<Option<Modifiers>>,
     pub last_reported_capslock: Cell<Option<Capslock>>,
-    pub hovered: Cell<bool>,
+    pub mouse_tracking: Cell<Option<TRACKMOUSEEVENT_FLAGS>>,
     pub last_visibility: Cell<Option<WindowVisibility>>,
     pub direct_manipulation: DirectManipulationHandler,
 
@@ -155,7 +155,6 @@ impl WindowsWindowState {
         let pending_surrogate = None;
         let last_reported_modifiers = None;
         let last_reported_capslock = None;
-        let hovered = false;
         let click_state = ClickState::new();
         let nc_button_pressed = None;
         let fullscreen = None;
@@ -181,7 +180,7 @@ impl WindowsWindowState {
             pending_surrogate: Cell::new(pending_surrogate),
             last_reported_modifiers: Cell::new(last_reported_modifiers),
             last_reported_capslock: Cell::new(last_reported_capslock),
-            hovered: Cell::new(hovered),
+            mouse_tracking: Cell::new(None),
             last_visibility: Cell::new(None),
             renderer: RefCell::new(renderer),
             force_render_pending: Cell::new(false),
@@ -924,7 +923,7 @@ impl PlatformWindow for WindowsWindow {
     }
 
     fn is_hovered(&self) -> bool {
-        self.state.hovered.get()
+        self.state.mouse_tracking.get().is_some()
     }
 
     fn background_appearance(&self) -> WindowBackgroundAppearance {

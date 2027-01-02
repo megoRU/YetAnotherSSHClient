@@ -9586,7 +9586,7 @@ dependencies = [
 
 [[package]]
 name = "yassh-gpui"
-version = "5.1.8"
+version = "5.1.9"
 dependencies = [
  "aead",
  "aes-gcm",

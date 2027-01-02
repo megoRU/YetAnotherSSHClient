@@ -471,7 +471,9 @@ impl Client {
                     .map_err(|_| "errors.sftpClientNotFound".to_owned())?;
                 let sftp = std::sync::Arc::new(sftp);
                 let result = operation(sftp.clone()).await;
-                let entries = files::readdir_for_browser(&sftp, &parent).await;
+                let entries = files::readdir_for_browser(&sftp, &parent)
+                    .await
+                    .map_err(files::readdir_error);
                 Ok((parent, result, entries))
             },
             move |this, (parent, result, entries), w, cx| {
@@ -696,7 +698,7 @@ impl Client {
                     complete_item(item, result, &mut first_error);
                 }
                 group.finish(false);
-                first_error.map_or(Ok(()), Err)
+                first_error.map_or(Ok(()), |error| Err(error.into()))
             },
             |_, (), _, _| {},
             w,

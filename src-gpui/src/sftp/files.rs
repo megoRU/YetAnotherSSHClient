@@ -67,10 +67,14 @@ const LINK_CONCURRENCY: usize = 16;
 
 /// MCP группирует записи по собственному типу, браузер — по типу цели ссылки.
 pub async fn readdir(sftp: &SftpSession, path: &str) -> Result<Vec<FileEntry>, String> {
-    read_entries(sftp, path, false).await
+    read_entries(sftp, path, false).await.map_err(readdir_error)
 }
 
-pub async fn readdir_for_browser(sftp: &SftpSession, path: &str) -> Result<Vec<FileEntry>, String> {
+pub fn readdir_error(error: Error) -> String {
+    i18n::t("errors.readdirError", &[("message", &error.to_string())])
+}
+
+pub async fn readdir_for_browser(sftp: &SftpSession, path: &str) -> Result<Vec<FileEntry>, Error> {
     read_entries(sftp, path, true).await
 }
 
@@ -78,16 +82,8 @@ async fn read_entries(
     sftp: &SftpSession,
     path: &str,
     group_link_targets: bool,
-) -> Result<Vec<FileEntry>, String> {
-    let entries = match sftp.read_dir(path.to_owned()).await {
-        Ok(entries) => entries,
-        Err(err) => {
-            return Err(i18n::t(
-                "errors.readdirError",
-                &[("message", &err.to_string())],
-            ));
-        }
-    };
+) -> Result<Vec<FileEntry>, Error> {
+    let entries = sftp.read_dir(path.to_owned()).await?;
 
     let mut result = Vec::new();
     let mut links = Vec::new();

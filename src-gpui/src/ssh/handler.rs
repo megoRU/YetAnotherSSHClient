@@ -139,6 +139,9 @@ pub enum SshError {
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
 
+    #[error("{}", crate::i18n::t("common.tcpTimeout", &[]))]
+    ConnectTimeout,
+
     #[error("Приватный ключ: {0}")]
     PrivateKey(#[from] crate::keys::PrivateKeyError),
 
@@ -156,6 +159,26 @@ pub enum SshError {
 }
 
 impl SshError {
+    pub fn is_connection_error(&self) -> bool {
+        use russh::Error;
+        matches!(
+            self,
+            Self::ConnectTimeout
+                | Self::Io(_)
+                | Self::Rus(
+                    Error::IO(_)
+                        | Error::Disconnect
+                        | Error::HUP
+                        | Error::ConnectionTimeout
+                        | Error::KeepaliveTimeout
+                        | Error::InactivityTimeout
+                        | Error::Elapsed(_)
+                        | Error::SendError
+                        | Error::RecvError
+                )
+        )
+    }
+
     /// Текст или маркер локализации для UI.
     pub fn localized(&self) -> String {
         match self {

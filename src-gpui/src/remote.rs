@@ -39,6 +39,40 @@ enum Phase {
     Ready(Connection),
 }
 
+struct RequestError {
+    message: String,
+    reconnect: bool,
+}
+
+impl From<String> for RequestError {
+    fn from(message: String) -> Self {
+        Self { message, reconnect: false }
+    }
+}
+
+impl From<SshError> for RequestError {
+    fn from(error: SshError) -> Self {
+        let reconnect = error.is_connection_error();
+        let message = match error {
+            SshError::ConnectTimeout => "common.tcpTimeout".into(),
+            SshError::AuthRejected => "terminal.authFailed".into(),
+            SshError::PrivateKey(e)
+                if matches!(e.failure, yassh_gpui::keys::PrivateKeyFailure::Passphrase) =>
+            {
+                "errors.keyPassphraseRequired".into()
+            }
+            SshError::PrivateKey(e) => e.localized(),
+            SshError::VaultLocked => "errors.vaultLocked".into(),
+            SshError::Localized(message) => message,
+            SshError::Io(error) => {
+                yassh_gpui::i18n::t("errors.socketError", &[("message", &error.to_string())])
+            }
+            _ => "common.networkError".into(),
+        };
+        Self { message, reconnect }
+    }
+}
+
 #[derive(Default)]
 struct Directory {
     path: String,
@@ -60,14 +94,13 @@ pub struct Remote {
     terminal: Option<Entity<terminal::Terminal>>,
     monitoring: bool,
     ssh_connect_requested: bool,
-    ssh_reconnect: Option<Instant>,
+    reconnect_at: Option<Instant>,
     phase: Phase,
     approved_fingerprint: Option<String>,
     fingerprint_focus: FocusHandle,
     error: Option<String>,
     files: bool,
     sftp_started: bool,
-    sftp_reconnect: Option<Instant>,
     dir: Directory,
     browser: browser::Browser,
 }
@@ -233,14 +266,13 @@ impl Client {
                 approved_fingerprint: None,
                 fingerprint_focus: cx.focus_handle(),
                 sftp_started: false,
-                sftp_reconnect: None,
                 dir: Directory::default(),
                 browser: browser::Browser::new(cx),
                 error: None,
                 terminal: None,
                 monitoring: false,
                 ssh_connect_requested: false,
-                ssh_reconnect: None,
+                reconnect_at: None,
                 draft,
                 host,
                 port,
@@ -259,11 +291,46 @@ impl Client {
         }
     }
 
+    fn schedule_reconnect(&mut self, tab: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let deadline = cx.background_executor().now() + Duration::from_secs(5);
+        self.remotes.get_mut(&tab).unwrap().reconnect_at = Some(deadline);
+        cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                let waiting = this.update_in(cx, |this, window, cx| {
+                    let Some(remote) = this.remotes.get_mut(&tab) else {
+                        return false;
+                    };
+                    if remote.reconnect_at != Some(deadline) {
+                        return false;
+                    }
+                    if cx.background_executor().now() < deadline {
+                        cx.notify();
+                        return true;
+                    }
+                    remote.reconnect_at = None;
+                    if !remote.files {
+                        this.restart_ssh(tab, window, cx);
+                    } else if matches!(remote.phase, Phase::Ready(_)) {
+                        this.retry_sftp(tab, window, cx);
+                    } else {
+                        this.connect(tab, window, cx);
+                    }
+                    false
+                });
+                if !matches!(waiting, Ok(true)) {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
     // Не применяем результат после закрытия вкладки или начала другого запроса.
     fn request<T: Send + 'static>(
         &mut self,
         tab: usize,
-        job: impl Future<Output = Result<T, String>> + Send + 'static,
+        job: impl Future<Output = Result<T, RequestError>> + Send + 'static,
         finish: impl FnOnce(&mut Self, T, &mut Window, &mut Context<Self>) + 'static,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -274,13 +341,16 @@ impl Client {
         if remote.pending.is_some() {
             return;
         }
+        remote.reconnect_at = None;
         remote.error = None;
         let task = self.runtime.spawn(job);
         let id = task.id();
         remote.pending = Some(task.abort_handle());
         cx.notify();
         cx.spawn_in(window, async move |this, cx| {
-            let result = task.await.unwrap_or_else(|_| Err("common.error".into()));
+            let result = task
+                .await
+                .unwrap_or_else(|_| Err("common.error".to_owned().into()));
             let _ = this.update_in(cx, |this, window, cx| {
                 let Some(remote) = this.remotes.get_mut(&tab) else {
                     return;
@@ -292,7 +362,7 @@ impl Client {
                 remote.browser.set_directory_loading(false, cx);
                 match result {
                     Ok(value) => finish(this, value, window, cx),
-                    Err(key) => {
+                    Err(RequestError { message: key, reconnect }) => {
                         let submitted = remote.auth_dialog.submitting.take().is_some();
                         let auth_error = matches!(key.as_str(), "terminal.authFailed" | "errors.keyPassphraseRequired");
                         if auth_error {
@@ -314,7 +384,10 @@ impl Client {
                                 }
                             });
                         }
-                        if remote.files && matches!(remote.phase, Phase::Ready(_)) {
+                        if reconnect && remote.dir.path.is_empty() {
+                            remote.error = Some(key);
+                            this.schedule_reconnect(tab, window, cx);
+                        } else if remote.files && matches!(remote.phase, Phase::Ready(_)) {
                             if remote.dir.path.is_empty() {
                                 remote.error = Some(key.clone());
                             }
@@ -332,15 +405,13 @@ impl Client {
 
     fn connect(&mut self, tab: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(remote) = self.remotes.get_mut(&tab) else { return };
-        if !remote.files {
-            remote.ssh_reconnect = None;
-            if remote.terminal.as_ref().is_none_or(|terminal| !terminal.read(cx).is_fitted()) {
-                remote.ssh_connect_requested = true;
-                remote.error = None;
-                self.prepare_ssh_terminal(tab, window, cx);
-                cx.notify();
-                return;
-            }
+        remote.reconnect_at = None;
+        if !remote.files && remote.terminal.as_ref().is_none_or(|terminal| !terminal.read(cx).is_fitted()) {
+            remote.ssh_connect_requested = true;
+            remote.error = None;
+            self.prepare_ssh_terminal(tab, window, cx);
+            cx.notify();
+            return;
         }
         self.connect_remote(tab, false, window, cx);
     }
@@ -367,7 +438,6 @@ impl Client {
         {
             return;
         }
-        r.sftp_reconnect = None;
         let mut server = r.profile(cx);
         let kind = r.auth_kind();
         let submit_key = r.auth_dialog.key_tab && kind.is_some();
@@ -444,7 +514,7 @@ impl Client {
             }
         }
         r.auth_dialog.begin(kind);
-        let auth = if !r.files && r.auth_dialog.selected_key.is_none()
+        let auth = if r.auth_dialog.selected_key.is_none()
             && entered.password.is_none() && entered.key_passphrase.is_none()
         {
             (*r.forwarding_auth).clone()
@@ -477,22 +547,8 @@ impl Client {
             };
             tokio::time::timeout(Duration::from_secs(45), handshake)
                 .await
-                .map_err(|_| "common.tcpTimeout".to_owned())?
-                .map_err(|e| match e {
-                    SshError::AuthRejected => "terminal.authFailed".into(),
-                    SshError::PrivateKey(e)
-                        if matches!(e.failure, yassh_gpui::keys::PrivateKeyFailure::Passphrase) =>
-                    {
-                        "errors.keyPassphraseRequired".into()
-                    }
-                    SshError::PrivateKey(e) => e.localized(),
-                    SshError::VaultLocked => "errors.vaultLocked".into(),
-                    SshError::Localized(message) => message,
-                    SshError::Io(error) => {
-                        yassh_gpui::i18n::t("errors.socketError", &[("message", &error.to_string())])
-                    }
-                    _ => "common.networkError".into(),
-                })
+                .unwrap_or(Err(SshError::ConnectTimeout))
+                .map_err(RequestError::from)
         };
         self.request(
             tab,
@@ -527,7 +583,10 @@ impl Client {
                 }
                 this.inactive_forms.remove(&tab);
                 r.forwarding_auth = Arc::new(forwarding_auth);
-                let browse = r.files;
+                let sftp_connection = match &r.phase {
+                    Phase::Ready(conn) if r.files => Some(conn.clone()),
+                    _ => None,
+                };
                 let update_profile = r.saved.is_none() && r.draft.favorite;
                 let previous = if update_profile {
                     r.draft.original.clone()
@@ -542,7 +601,8 @@ impl Client {
                 let path = profile.sftp_default_directory.clone().unwrap_or_default();
                 let initial_commands = profile.initial_commands.clone();
                 let result = this.save_connected_profile(profile, previous, update_profile, entered, new_key, cx);
-                if browse {
+                if let Some(connection) = sftp_connection {
+                    this.watch_sftp_connection(tab, connection, window, cx);
                     this.browse(tab, path, window, cx);
                 } else {
                     this.start_remote_shell(tab, initial_commands, window, cx);
@@ -634,18 +694,17 @@ impl Client {
             tab,
             async move {
                 tokio::time::timeout(Duration::from_secs(45), async {
-                    let sftp = subsystem::open_subsystem(&conn).await.map_err(|error| {
-                        yassh_gpui::i18n::t(
-                            "errors.sftpOpenError",
-                            &[("message", &error.to_string())],
-                        )
-                    })?;
-                    let path = files::realpath(&sftp, if path.is_empty() { "." } else { &path })
+                    let sftp = subsystem::open_subsystem(&conn)
                         .await
-                        .map_err(|message| {
-                            yassh_gpui::i18n::t("errors.readdirError", &[("message", &message)])
-                        })?;
-                    let entries = files::readdir_for_browser(&sftp, &path).await?;
+                        .map_err(|error| RequestError::sftp("errors.sftpOpenError", error))?;
+                    let path = sftp
+                        .canonicalize(if path.is_empty() { "." } else { &path })
+                        .await
+                        .map_err(|error| RequestError::sftp("errors.readdirError", error))?;
+                    let path = utils::remote_utf8(path)?;
+                    let entries = files::readdir_for_browser(&sftp, &path)
+                        .await
+                        .map_err(|error| RequestError::sftp("errors.readdirError", error))?;
                     let dir = Directory {
                         path,
                         entries: entries.into(),
@@ -653,7 +712,7 @@ impl Client {
                     Ok((dir, detect_os.then_some(sftp)))
                 })
                 .await
-                .map_err(|_| "common.tcpTimeout".to_owned())?
+                .map_err(|_| SshError::ConnectTimeout)?
             },
             move |this, (dir, sftp), window, cx| {
                 let remote = this.remotes.get_mut(&tab).unwrap();
@@ -664,10 +723,6 @@ impl Client {
                 remote.dir = dir;
                 if opened && this.page == Page::Remote(tab) {
                     remote.focus_sftp_content(window, cx);
-                }
-                if opened && let Phase::Ready(connection) = &remote.phase {
-                    let connection = connection.clone();
-                    this.watch_sftp_connection(tab, connection, window, cx);
                 }
                 if let Some(sftp) = sftp {
                     this.detect_server_os(tab, Some(sftp), cx);

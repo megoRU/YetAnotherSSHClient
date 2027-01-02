@@ -1,5 +1,28 @@
 use super::*;
 
+#[test]
+fn переподключение_только_при_сбое_связи() {
+    for error in [
+        SshError::ConnectTimeout,
+        SshError::Io(std::io::ErrorKind::ConnectionRefused.into()),
+        SshError::Rus(russh::Error::IO(std::io::ErrorKind::ConnectionReset.into())),
+        SshError::Rus(russh::Error::Disconnect),
+        SshError::Rus(russh::Error::KeepaliveTimeout),
+    ] {
+        assert!(error.is_connection_error());
+    }
+    for error in [
+        SshError::AuthRejected,
+        SshError::VaultLocked,
+        SshError::Cancelled,
+        SshError::Rus(russh::Error::UnknownKey),
+        SshError::Rus(russh::Error::WrongServerSig),
+        SshError::Localized(crate::i18n::t("common.tcpTimeout", &[])),
+    ] {
+        assert!(!error.is_connection_error());
+    }
+}
+
 /// Ошибка хранилища секретов показывается пользователю переводом из словаря
 /// бэкенда, а не техническим текстом: по нему UI зовёт открыть хранилище.
 #[test]

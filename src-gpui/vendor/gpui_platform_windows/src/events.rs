@@ -111,7 +111,8 @@ impl WindowsWindowInner {
             WM_CLOSE => self.handle_close_msg(),
             WM_DESTROY => self.handle_destroy_msg(),
             WM_MOUSEMOVE => self.handle_mouse_move_msg(handle, lparam, wparam),
-            WM_MOUSELEAVE | WM_NCMOUSELEAVE => self.handle_mouse_leave_msg(),
+            WM_MOUSELEAVE => self.handle_mouse_leave_msg(TME_LEAVE),
+            WM_NCMOUSELEAVE => self.handle_mouse_leave_msg(TME_LEAVE | TME_NONCLIENT),
             WM_NCMOUSEMOVE => self.handle_nc_mouse_move_msg(handle, lparam),
             // Treat double click as a second single click, since we track the double clicks ourselves.
             // If you don't interact with any elements, this will fall through to the windows default
@@ -352,6 +353,7 @@ impl WindowsWindowInner {
     }
 
     fn handle_mouse_move_msg(&self, handle: HWND, lparam: LPARAM, wparam: WPARAM) -> Option<isize> {
+        let entering = self.state.mouse_tracking.get() != Some(TME_LEAVE);
         self.start_tracking_mouse(handle, TME_LEAVE);
         self.restore_cursor_after_hide();
 
@@ -377,7 +379,7 @@ impl WindowsWindowInner {
         // repaints under the cursor (e.g. command palette opening). These are not
         // real mouse movements and should not move the editor cursor or clobber
         // selections. A real move always has a different position OR a button held.
-        if pressed_button.is_none() && new_position == self.state.mouse_position.get() {
+        if !entering && pressed_button.is_none() && new_position == self.state.mouse_position.get() {
             return Some(1);
         }
         self.state.mouse_position.set(new_position);
@@ -396,8 +398,12 @@ impl WindowsWindowInner {
         if handled { Some(0) } else { Some(1) }
     }
 
-    fn handle_mouse_leave_msg(&self) -> Option<isize> {
-        self.state.hovered.set(false);
+    fn handle_mouse_leave_msg(&self, flags: TRACKMOUSEEVENT_FLAGS) -> Option<isize> {
+        // A leave for the previous area may arrive after the next area's first move.
+        if self.state.mouse_tracking.get() != Some(flags) {
+            return Some(0);
+        }
+        self.state.mouse_tracking.set(None);
         // The next window's `WM_SETCURSOR` picks its own cursor, so we just clear
         // the flag for tight `is_cursor_visible()` semantics.
         self.state.cursor_visible.store(true, Ordering::Relaxed);
@@ -1466,24 +1472,30 @@ impl WindowsWindowInner {
     }
 
     fn start_tracking_mouse(&self, handle: HWND, flags: TRACKMOUSEEVENT_FLAGS) {
-        if !self.state.hovered.get() {
-            self.state.hovered.set(true);
-            unsafe {
-                TrackMouseEvent(&mut TRACKMOUSEEVENT {
-                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
-                    dwFlags: flags,
-                    hwndTrack: handle,
-                    dwHoverTime: HOVER_DEFAULT,
-                })
-                .log_err()
-            };
-            if let Some(mut callback) = self.state.callbacks.hovered_status_change.take() {
-                callback(true);
-                self.state
-                    .callbacks
-                    .hovered_status_change
-                    .set(Some(callback));
-            }
+        // Win32 tracks client and non-client leave events separately.
+        if self.state.mouse_tracking.get() == Some(flags) {
+            return;
+        }
+        let tracked = unsafe {
+            TrackMouseEvent(&mut TRACKMOUSEEVENT {
+                cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: flags,
+                hwndTrack: handle,
+                dwHoverTime: HOVER_DEFAULT,
+            })
+            .log_err()
+        };
+        if tracked.is_none() {
+            return;
+        }
+        if self.state.mouse_tracking.replace(Some(flags)).is_none()
+            && let Some(mut callback) = self.state.callbacks.hovered_status_change.take()
+        {
+            callback(true);
+            self.state
+                .callbacks
+                .hovered_status_change
+                .set(Some(callback));
         }
     }
 

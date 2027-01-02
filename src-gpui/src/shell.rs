@@ -649,12 +649,15 @@ impl Client {
                             })
                         })
                         .when(!window.is_window_active(), |d| d.text_color(rgb(muted)))
-                        .hover(move |d| {
-                            if name == "close" {
-                                d.bg(rgb(0xc42b1c)).text_color(rgb(0xffffff))
-                            } else {
-                                d.bg(rgb(hover)).text_color(rgb(text))
-                            }
+                        // При выходе за рамку Windows оставляет последнюю позицию внутри окна.
+                        .when(!cfg!(windows) || window.is_window_hovered(), |d| {
+                            d.hover(move |d| {
+                                if name == "close" {
+                                    d.bg(rgb(0xc42b1c)).text_color(rgb(0xffffff))
+                                } else {
+                                    d.bg(rgb(hover)).text_color(rgb(text))
+                                }
+                            })
                         })
                         .child(icon(name, 16.)),
                 );

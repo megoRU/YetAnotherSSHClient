@@ -116,42 +116,15 @@ impl Client {
             }
             .into(),
         );
-        if !failed {
-            let deadline = cx.background_executor().now() + Duration::from_secs(5);
-            remote.ssh_reconnect = Some(deadline);
-            cx.spawn_in(window, async move |this, cx| {
-                loop {
-                    cx.background_executor().timer(Duration::from_secs(1)).await;
-                    let waiting = this.update_in(cx, |this, window, cx| {
-                        let Some(remote) = this.remotes.get_mut(&tab) else {
-                            return false;
-                        };
-                        if remote.ssh_reconnect != Some(deadline) {
-                            return false;
-                        }
-                        if cx.background_executor().now() >= deadline {
-                            this.restart_ssh(tab, window, cx);
-                            return false;
-                        }
-                        cx.notify();
-                        true
-                    });
-                    if !matches!(waiting, Ok(true)) {
-                        break;
-                    }
-                }
-            })
-            .detach();
-        }
+        self.schedule_reconnect(tab, window, cx);
         cx.notify();
     }
 
-    fn restart_ssh(&mut self, tab: usize, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn restart_ssh(&mut self, tab: usize, window: &mut Window, cx: &mut Context<Self>) {
         let remote = self.remotes.get_mut(&tab).unwrap();
         if let Some(terminal) = &remote.terminal {
             terminal.update(cx, terminal::Terminal::reset);
         }
-        remote.ssh_reconnect = None;
         self.connect(tab, window, cx);
     }
 
@@ -388,7 +361,7 @@ impl Remote {
     fn ssh_connection_error(&self, c: &Client, server: SshConfig, cx: &Context<Client>) -> Div {
         let tab = self.tab;
         let closed = self.error.as_deref() == Some("terminal.closed");
-        let countdown = self.ssh_reconnect.map(|time| {
+        let countdown = self.reconnect_at.map(|time| {
             let remaining = time.saturating_duration_since(cx.background_executor().now());
             let seconds = (remaining.as_secs() + u64::from(remaining.subsec_nanos() > 0)).max(1);
             c.t("terminal.reconnectIn")
@@ -444,6 +417,7 @@ impl Remote {
                             .px(px(28.))
                             .py(px(12.))
                             .on_click(cx.listener(move |this, _, window, cx| {
+                                this.remotes.get_mut(&tab).unwrap().reconnect_at = None;
                                 this.edit_connection(server.clone(), window, cx)
                             })),
                     )

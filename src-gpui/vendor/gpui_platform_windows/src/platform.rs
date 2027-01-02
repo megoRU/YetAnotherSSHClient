@@ -1056,7 +1056,7 @@ impl Platform for WindowsPlatform {
             let Some(window) = window_from_hwnd(handle.as_raw()) else {
                 continue;
             };
-            if window.state.hovered.get() {
+            if window.state.mouse_tracking.get().is_some() {
                 unsafe { SetCursor(None) };
                 break;
             }
